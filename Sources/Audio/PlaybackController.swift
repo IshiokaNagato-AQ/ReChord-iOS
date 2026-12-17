@@ -569,7 +569,8 @@ public final class PlaybackController {
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
-            Task { @MainActor in self?.seek(to: posEvent.positionTime) }
+            let targetTime = posEvent.positionTime
+            Task { @MainActor in self?.seek(to: targetTime) }
             return .success
         }
     }

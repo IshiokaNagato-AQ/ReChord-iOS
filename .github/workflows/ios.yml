@@ -79,13 +79,19 @@ jobs:
           print(udid)
           PY
           )
-          xcodebuild test \
+          set -o pipefail
+          if ! xcodebuild test \
             -project ReChord.xcodeproj \
             -scheme ReChord \
             -configuration Debug \
             -destination "id=$SIM_UDID" \
             -derivedDataPath build-sim \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/xcodebuild-test.log; then
+            grep -E "error:|failed \(" /tmp/xcodebuild-test.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
 
       - name: Build unsigned iOS app bundle
         run: |

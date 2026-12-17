@@ -575,15 +575,15 @@ public enum AudioTagReader {
                 guard let key = item.commonKey else { continue }
                 switch key {
                 case .commonKeyTitle where result.title == nil:
-                    result.title = try? await item.load(.stringValue)
+                    result.title = await loadString(item)
                 case .commonKeyArtist where result.artist == nil:
-                    result.artist = try? await item.load(.stringValue)
+                    result.artist = await loadString(item)
                 case .commonKeyAlbumName where result.album == nil:
-                    result.album = try? await item.load(.stringValue)
+                    result.album = await loadString(item)
                 case .commonKeyArtwork where result.artworkData == nil:
-                    result.artworkData = try? await item.load(.dataValue)
+                    result.artworkData = await loadData(item)
                 case .commonKeyType where result.genre == nil:
-                    result.genre = try? await item.load(.stringValue)
+                    result.genre = await loadString(item)
                 default:
                     break
                 }
@@ -600,43 +600,53 @@ public enum AudioTagReader {
 
                     if result.albumArtist == nil,
                        identifier.contains("albumArtist") || keyString == "aART" {
-                        result.albumArtist = try? await item.load(.stringValue)
+                        result.albumArtist = await loadString(item)
                     } else if result.embeddedLyrics == nil,
                               identifier.contains("lyrics") || keyString == "©lyr" {
-                        result.embeddedLyrics = try? await item.load(.stringValue)
+                        result.embeddedLyrics = await loadString(item)
                     } else if result.year == nil,
                               identifier.contains("releaseDate") || keyString == "©day" {
-                        if let str = try? await item.load(.stringValue) {
+                        if let str = await loadString(item) {
                             result.year = parseYear(str)
                         }
                     } else if result.gapless == .none,
                               identifier.localizedCaseInsensitiveContains("iTunSMPB") || keyString == "iTunSMPB" {
-                        if let str = try? await item.load(.stringValue),
+                        if let str = await loadString(item),
                            let parsed = parseITunSMPBString(str) {
                             result.gapless = parsed
                         }
                     } else if result.trackNumber == nil,
                               identifier.contains("trackNumber") || keyString == "trkn" {
-                        if let data = try? await item.load(.dataValue), data.count >= 4 {
+                        if let data = await loadData(item), data.count >= 4 {
                             let bytes = [UInt8](data)
                             let trackNum = (Int(bytes[2]) << 8) | Int(bytes[3])
                             if trackNum > 0 { result.trackNumber = trackNum }
-                        } else if let str = try? await item.load(.stringValue) {
+                        } else if let str = await loadString(item) {
                             result.trackNumber = parseSlashInteger(str)
                         }
                     } else if result.discNumber == nil,
                               identifier.contains("discNumber") || keyString == "disk" {
-                        if let data = try? await item.load(.dataValue), data.count >= 4 {
+                        if let data = await loadData(item), data.count >= 4 {
                             let bytes = [UInt8](data)
                             let discNum = (Int(bytes[2]) << 8) | Int(bytes[3])
                             if discNum > 0 { result.discNumber = discNum }
-                        } else if let str = try? await item.load(.stringValue) {
+                        } else if let str = await loadString(item) {
                             result.discNumber = parseSlashInteger(str)
                         }
                     }
                 }
             }
         }
+    }
+
+    private static func loadString(_ item: AVMetadataItem) async -> String? {
+        guard let value = try? await item.load(.stringValue) else { return nil }
+        return value
+    }
+
+    private static func loadData(_ item: AVMetadataItem) async -> Data? {
+        guard let value = try? await item.load(.dataValue) else { return nil }
+        return value
     }
 
     // MARK: - Low-Level Binary Helpers
