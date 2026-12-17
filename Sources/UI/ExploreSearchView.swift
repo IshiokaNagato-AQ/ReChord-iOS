@@ -46,7 +46,7 @@ struct ExploreSearchView: View {
                     Button {
                         showingSpotifyImport = true
                     } label: {
-                        Label("Import Spotify Link", systemImage: "link.badge.plus")
+                        Label("Spotify", systemImage: "link.badge.plus")
                     }
                 }
             }
@@ -97,9 +97,9 @@ struct ExploreSearchView: View {
                             .frame(width: 40, height: 40)
                             .background(.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Import from Spotify Link")
+                            Text("Import from Spotify")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Paste any public Spotify playlist, album, or track to play via YouTube Music")
+                            Text("Paste a public Spotify link, or connect his Spotify account for liked songs, playlists, and history")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -278,6 +278,10 @@ struct SpotifyImportSheet: View {
     let playback: PlaybackController
     @Environment(\.dismiss) private var dismiss
 
+    @State private var spotify = SpotifyAccountStore()
+    @State private var spotifyPlaylists: [SpotifyPlaylistSummary] = []
+    @State private var isLoadingAccountTracks = false
+
     @State private var urlInput: String = ""
     @State private var isLoading = false
     @State private var isResolvingAll = false
@@ -288,6 +292,104 @@ struct SpotifyImportSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    if !spotify.isConfigured {
+                        Text("Spotify account sign-in is not set up in this build. Add a Spotify Client ID in Config/Spotify.xcconfig and rebuild.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if spotify.isConnected {
+                        if let name = spotify.accountName {
+                            LabeledContent("Connected", value: name)
+                        }
+                        Button {
+                            Task { await loadLikedTracks() }
+                        } label: {
+                            Label("Liked Songs", systemImage: "heart.fill")
+                        }
+                        Button {
+                            Task { await loadRecentlyPlayed() }
+                        } label: {
+                            Label("Recently Played", systemImage: "clock.arrow.circlepath")
+                        }
+                        Button {
+                            Task { await loadTopTracks() }
+                        } label: {
+                            Label("Top Tracks", systemImage: "chart.bar.fill")
+                        }
+                        Button {
+                            Task { await loadPlaylists() }
+                        } label: {
+                            Label("Playlists", systemImage: "music.note.list")
+                        }
+                        if isLoadingAccountTracks {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Loading from Spotify…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button(role: .destructive) {
+                            spotify.disconnect()
+                            spotifyPlaylists = []
+                        } label: {
+                            Label("Disconnect Spotify", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    } else {
+                        Button {
+                            Task { await spotify.connect() }
+                        } label: {
+                            HStack {
+                                if spotify.isBusy {
+                                    ProgressView().controlSize(.small)
+                                }
+                                Text(spotify.isBusy ? "Waiting for Spotify…" : "Connect Spotify Account")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(spotify.isBusy)
+                    }
+                    if let spotifyError = spotify.errorMessage {
+                        Text(spotifyError)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("Spotify Account")
+                } footer: {
+                    Text("Sign in with his Spotify account to load liked songs, recently played, top tracks, and playlists. Each song is matched on YouTube Music for playback.")
+                }
+
+                if !spotifyPlaylists.isEmpty {
+                    Section("Spotify Playlists") {
+                        ForEach(spotifyPlaylists) { playlist in
+                            Button {
+                                Task { await loadPlaylist(spotifyPlaylists: playlist) }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(playlist.name)
+                                            .font(.body)
+                                            .lineLimit(1)
+                                        if playlist.trackCount > 0 {
+                                            Text("\(playlist.trackCount) tracks")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if isLoadingAccountTracks {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
                 Section {
                     TextField("https://open.spotify.com/playlist/...", text: $urlInput)
                         .textInputAutocapitalization(.never)
@@ -371,14 +473,67 @@ struct SpotifyImportSheet: View {
                     }
                 }
             }
-            .navigationTitle("Import from Spotify")
+            .navigationTitle("Spotify")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Close") { dismiss() }
                 }
             }
+            .task {
+                if spotify.isConnected && spotify.accountName == nil {
+                    await spotify.loadAccountName()
+                }
+            }
         }
+    }
+
+    private func loadLikedTracks() async {
+        await loadAccountCollection(title: "Liked Songs") { try await spotify.likedTracks() }
+    }
+
+    private func loadRecentlyPlayed() async {
+        await loadAccountCollection(title: "Recently Played") { try await spotify.recentlyPlayed() }
+    }
+
+    private func loadTopTracks() async {
+        await loadAccountCollection(title: "Top Tracks") { try await spotify.topTracks() }
+    }
+
+    private func loadPlaylists() async {
+        isLoadingAccountTracks = true
+        errorMessage = nil
+        spotify.clearError()
+        do {
+            spotifyPlaylists = try await spotify.playlists()
+            if spotifyPlaylists.isEmpty {
+                errorMessage = "No playlists found on this Spotify account."
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoadingAccountTracks = false
+    }
+
+    private func loadPlaylist(spotifyPlaylists playlist: SpotifyPlaylistSummary) async {
+        await loadAccountCollection(title: playlist.name) { try await spotify.playlistTracks(id: playlist.id) }
+    }
+
+    private func loadAccountCollection(title: String, fetch: @escaping () async throws -> [SpotifyTrackReference]) async {
+        isLoadingAccountTracks = true
+        errorMessage = nil
+        spotify.clearError()
+        do {
+            let tracks = try await fetch()
+            if tracks.isEmpty {
+                errorMessage = "No tracks found in \(title)."
+            } else {
+                imported = SpotifyImportResult(collectionTitle: title, tracks: tracks)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoadingAccountTracks = false
     }
 
     private func loadSpotifyLink() async {

@@ -1,0 +1,9 @@
+// Spotify Developer app settings for "Connect Spotify Account".
+// Create a free app at https://developer.spotify.com/dashboard with the
+// redirect URI below, then paste its Client ID (not the secret) here.
+// The Client ID is public in the app binary; do not put the Client Secret here.
+
+#include "Version.xcconfig"
+
+SPOTIFY_CLIENT_ID =
+SPOTIFY_REDIRECT_URI = rechord://spotify-callback

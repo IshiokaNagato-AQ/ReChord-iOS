@@ -28,8 +28,8 @@ targets:
       - path: Sources
       - path: Resources/Assets.xcassets
     configFiles:
-      Debug: Config/Version.xcconfig
-      Release: Config/Version.xcconfig
+      Debug: Config/Spotify.xcconfig
+      Release: Config/Spotify.xcconfig
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.music.rechord
@@ -58,8 +58,8 @@ targets:
       - path: Sources
       - path: Resources/Assets.xcassets
     configFiles:
-      Debug: Config/Version.xcconfig
-      Release: Config/Version.xcconfig
+      Debug: Config/Spotify.xcconfig
+      Release: Config/Spotify.xcconfig
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rechord.preview
