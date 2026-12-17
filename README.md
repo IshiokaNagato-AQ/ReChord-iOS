@@ -13,7 +13,7 @@ The app works fully on the iPhone. No server, computer, or account on a website 
 
 On the login screen, create an account with an email and password (8+ characters). The account is saved only on that iPhone in the Keychain. The Audio tab shows the signed-in account and has a Sign Out button.
 
-The `backend/` folder is an optional self-hosted Node.js server. The app does not use it and does not need it.
+The `backend/` folder is an optional Node.js server for your home Wi-Fi. It runs on plain HTTP only (no HTTPS, domain, or website). Run `node src/server.js` in `backend/`; it prints the `http://<your-computer-IP>:8787` address. The app does not use it and does not need it.
 
 ## Sideloading (`ReChord-v<version>.ipa`)
 1. Download `ReChord-v<version>.ipa` directly from the **[Releases](https://github.com/Sea8611/ReChord-iOS/releases)** page (or from the release artifact on the latest **Actions** run).

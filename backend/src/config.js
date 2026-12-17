@@ -11,7 +11,7 @@ export function loadConfig(env = process.env) {
     ? env.JWT_SECRET
     : crypto.randomBytes(32).toString('hex');
   return {
-    host: env.HOST || '127.0.0.1',
+    host: env.HOST || '0.0.0.0',
     port: Number(env.PORT || 8787),
     jwtSecret,
     jwtSecretEphemeral: !(env.JWT_SECRET && env.JWT_SECRET.length >= 16),

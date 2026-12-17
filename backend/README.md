@@ -18,22 +18,22 @@ cd backend
 node src/server.js
 ```
 
-Defaults: `http://127.0.0.1:8787`, database at `backend/data/rechord.db`.
-In the iOS app, the Server URL field defaults to `http://127.0.0.1:8787` (works in the Simulator).
+Defaults: plain HTTP on `0.0.0.0:8787` (your computer and your home Wi-Fi), database at `backend/data/rechord.db`. No HTTPS, domain, or website is needed. On start it prints the addresses to use, for example:
 
-To test from a real iPhone on the same Wi-Fi, bind to all interfaces and enter your computer's LAN address in the app:
-
-```shell
-HOST=0.0.0.0 JWT_SECRET=change-me-to-a-long-random-string PORT=8787 node src/server.js
+```
+ReChord backend listening on http://127.0.0.1:8787 (plain HTTP, no HTTPS needed)
+On your home Wi-Fi: http://192.168.1.10:8787
 ```
 
-On Windows, use Git Bash or PowerShell with `$env:HOST="0.0.0.0"` and `$env:JWT_SECRET="..."` before `node src/server.js`.
+Phones on the same Wi-Fi can open the `http://<your-computer-LAN-IP>:8787` address. To keep it on the computer only, set `HOST=127.0.0.1`.
+
+The iOS app (v0.3.1 and newer) does not use this backend. It creates accounts on the iPhone and talks to YouTube Music directly.
 
 ## Environment variables
 
 | Name | Default | Purpose |
 | --- | --- | --- |
-| `HOST` | `127.0.0.1` | Listen address. Use `0.0.0.0` to allow phones on your LAN. |
+| `HOST` | `0.0.0.0` | Listen address. Set `127.0.0.1` to allow this computer only. |
 | `PORT` | `8787` | Listen port. |
 | `JWT_SECRET` | random per start | Signing key for tokens. Set it in production, or sessions end on restart. |
 | `DB_PATH` | `backend/data/rechord.db` | SQLite file path. |
@@ -72,6 +72,6 @@ node --test test/*.test.js
 - Spotify audio is not downloaded or streamed. Only public metadata is read.
 - Use of YouTube Music streams without a subscription or with ad blocking may conflict with YouTube's terms of service. Check your local rules.
 
-## Deploy hint
+## Notes on hosting
 
-Run it behind an HTTPS reverse proxy (Caddy, nginx) and set `JWT_SECRET` and `PUBLIC_BASE_URL` (for example `https://music-api.example.com`). Any small VPS or free VM works. Keep one instance because the stream cache is in memory.
+Run it on your own computer over plain HTTP. No HTTPS, domain, or cloud service is required. Keep one instance because the stream cache is in memory.
