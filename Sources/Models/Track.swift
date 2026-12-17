@@ -112,6 +112,8 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
     public var bitrateKbps: Int?
 
     public var artworkFileName: String?
+    public var artworkURLString: String?
+    public var youtubeVideoId: String?
     public var replayGain: ReplayGainTags?
     public var gapless: GaplessMetadata
     public var embeddedLyrics: String?
@@ -119,7 +121,7 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
 
     public init(
         id: UUID = UUID(),
-        bookmarkData: Data,
+        bookmarkData: Data = Data(),
         folderBookmarkId: UUID? = nil,
         relativePath: String,
         fileName: String,
@@ -138,6 +140,8 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
         channels: Int? = nil,
         bitrateKbps: Int? = nil,
         artworkFileName: String? = nil,
+        artworkURLString: String? = nil,
+        youtubeVideoId: String? = nil,
         replayGain: ReplayGainTags? = nil,
         gapless: GaplessMetadata = .none,
         embeddedLyrics: String? = nil,
@@ -163,10 +167,20 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
         self.channels = channels
         self.bitrateKbps = bitrateKbps
         self.artworkFileName = artworkFileName
+        self.artworkURLString = artworkURLString
+        self.youtubeVideoId = youtubeVideoId
         self.replayGain = replayGain
         self.gapless = gapless
         self.embeddedLyrics = embeddedLyrics
         self.dateAdded = dateAdded
+    }
+
+    public var isOnline: Bool {
+        youtubeVideoId != nil
+    }
+
+    public var remoteArtworkURL: URL? {
+        artworkURLString.flatMap(URL.init(string:))
     }
 
     public var effectiveAlbumArtist: String {
@@ -175,6 +189,13 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
     }
 
     public var qualitySummary: String {
+        if isOnline {
+            var parts = ["YouTube Music", format.displayBadge]
+            if let bitrateKbps, bitrateKbps > 0 {
+                parts.append("\(bitrateKbps) kbps")
+            }
+            return parts.joined(separator: " · ")
+        }
         var parts: [String] = [format.displayBadge]
         if let bitDepth, bitDepth > 0, format.isLossless {
             parts.append("\(bitDepth)-bit")
@@ -188,7 +209,7 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
     }
 
     public var isHiRes: Bool {
-        guard format.isLossless else { return false }
+        guard !isOnline, format.isLossless else { return false }
         let highRate = (sampleRateHz ?? 0) > 48_000
         let highDepth = (bitDepth ?? 0) >= 24
         return highRate || highDepth
