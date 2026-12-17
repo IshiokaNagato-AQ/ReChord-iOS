@@ -3,8 +3,8 @@
 //
 // No "v" in RECHORD_VERSION_NAME: the "v" belongs to the release tag.
 
-RECHORD_VERSION_NAME = 0.3.1
-RECHORD_VERSION_CODE = 4
+RECHORD_VERSION_NAME = 0.3.2
+RECHORD_VERSION_CODE = 5
 
 // Bump by hand before cutting each sideloaded test build ("-beta2", "-beta3",
 // ...) and blank it out before cutting a real release. Keep the leading dash.

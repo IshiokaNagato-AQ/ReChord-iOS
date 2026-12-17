@@ -281,6 +281,7 @@ struct SpotifyImportSheet: View {
     @State private var spotify = SpotifyAccountStore()
     @State private var spotifyPlaylists: [SpotifyPlaylistSummary] = []
     @State private var isLoadingAccountTracks = false
+    @State private var clientIDInput = ""
 
     @State private var urlInput: String = ""
     @State private var isLoading = false
@@ -294,9 +295,17 @@ struct SpotifyImportSheet: View {
             List {
                 Section {
                     if !spotify.isConfigured {
-                        Text("Spotify account sign-in is not set up in this build. Add a Spotify Client ID in Config/Spotify.xcconfig and rebuild.")
+                        Text("Spotify account sign-in needs a free Spotify Client ID. Enter it here, or add it in Config/Spotify.xcconfig and rebuild.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        TextField("Spotify Client ID", text: $clientIDInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Save Client ID") {
+                            spotify.saveClientID(clientIDInput)
+                            clientIDInput = ""
+                        }
+                        .disabled(clientIDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else if spotify.isConnected {
                         if let name = spotify.accountName {
                             LabeledContent("Connected", value: name)

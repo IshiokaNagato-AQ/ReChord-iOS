@@ -68,6 +68,7 @@ node --test test/*.test.js
 
 `Config/Version.xcconfig` is the single source of truth for the app version. It holds the version name, the version code, and the beta suffix, like the version extras in the Android ReChord root `build.gradle.kts`.
 
+- **Spotify account:** `Config/Spotify.xcconfig` holds the public `SPOTIFY_CLIENT_ID` and the callback `SPOTIFY_REDIRECT_URI` (`rechord://spotify-callback`). Leave the Client ID blank to let users paste it in the app.
 - **Preview builds:** push approved code to `develop`. The **ReChord Preview IPA** workflow builds the preview app, names it `ReChord-Preview-v<version>-b<run number>-<date>.ipa`, and uploads it as one unzipped artifact.
 - **Production releases:** update `RECHORD_VERSION_CODE` and `RECHORD_VERSION_NAME` in `Config/Version.xcconfig`, blank the beta suffix, write `docs/releases/v<version>.md`, and merge `develop` into `main` when authorized. The **ReChord iOS Release** workflow builds the unsigned IPA, verifies the package and version, writes `SHA256SUMS.txt`, and publishes a GitHub Release with the version tag. The IPA is unsigned because it is meant for sideloading with AltStore, SideStore, or Sideloadly.
 

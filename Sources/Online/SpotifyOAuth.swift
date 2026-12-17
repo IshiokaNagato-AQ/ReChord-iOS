@@ -64,6 +64,7 @@ public struct SpotifyAuthConfig: Sendable {
     public let redirectURI: String
 
     public static let defaultRedirectURI = "rechord://spotify-callback"
+    public static let clientIDDefaultsKey = "rechord.spotify.clientID"
     public static let scopes = [
         "user-read-private",
         "user-read-email",
@@ -83,8 +84,11 @@ public struct SpotifyAuthConfig: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let rawRedirect = (bundle.object(forInfoDictionaryKey: "SpotifyRedirectURI") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let storedID = (UserDefaults.standard.string(forKey: clientIDDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let buildID = rawID.isEmpty || rawID.contains("$(") ? storedID : rawID
         return SpotifyAuthConfig(
-            clientID: rawID,
+            clientID: buildID,
             redirectURI: rawRedirect.isEmpty ? defaultRedirectURI : rawRedirect
         )
     }
@@ -418,7 +422,7 @@ public final class SpotifyAccountStore {
     public private(set) var isBusy: Bool = false
     public private(set) var errorMessage: String?
 
-    private let config: SpotifyAuthConfig
+    private var config: SpotifyAuthConfig
     private let session: URLSession
     private var tokens: SpotifyTokens?
     private var authSession: SpotifyAuthSession?
@@ -438,6 +442,18 @@ public final class SpotifyAccountStore {
     public var isConfigured: Bool { config.isConfigured }
 
     public func clearError() {
+        errorMessage = nil
+    }
+
+    /// Saves a Spotify Client ID typed on the phone and uses it right away.
+    public func saveClientID(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Enter a Spotify Client ID."
+            return
+        }
+        UserDefaults.standard.set(trimmed, forKey: SpotifyAuthConfig.clientIDDefaultsKey)
+        config = SpotifyAuthConfig(clientID: trimmed, redirectURI: config.redirectURI)
         errorMessage = nil
     }
 
