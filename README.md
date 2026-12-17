@@ -2,7 +2,7 @@
 
 An open-source native SwiftUI audiophile music player for iOS 17+ / iPadOS 17+, inspired by [ReChord](https://github.com/dabestakoh/ReChord) (forked from [BitChord](https://github.com/kushagrasinghx/BitChord)) and built for sideloading via **AltStore**, **SideStore**, or **Sideloadly** with a free Apple ID.
 
-> **Current Status: v0.3.2-online (YouTube Music Streaming + Spotify Link Import + Local Gapless Player)**
+> **Current Status: v0.3.3-online (YouTube Music Streaming + Spotify Link Import + Local Gapless Player)**
 > - **Discover & Online Streaming:** YouTube Music Home shelves, instant song search, Radio/Up Next autoplay, public Spotify playlist/album/track link import, and an optional **Connect Spotify Account** to load Liked Songs, Recently Played, Top Tracks, and Playlists (matched & streamed via YouTube Music).
 > - **Local Hi-Res Library & Gapless Playback:** Files app folder/file import with persistent security-scoped bookmarks, FLAC/MP3/M4A-ALAC metadata & ReplayGain tag reading, gapless CoreAudio playback with MP3 LAME & AAC `iTunSMPB` encoder delay/padding trimming, background audio, and Lock Screen controls.
 >
@@ -13,7 +13,7 @@ The app works fully on the iPhone. No server, computer, or account on a website 
 
 On the login screen, create an account with an email and password (8+ characters). The account is saved only on that iPhone in the Keychain. The Audio tab shows the signed-in account and has a Sign Out button.
 
-**Spotify account (optional):** open **Discover → Spotify → Connect Spotify Account**. This uses Spotify sign-in on the phone and needs a free Spotify Client ID. Put it in `Config/Spotify.xcconfig` (`SPOTIFY_CLIENT_ID = ...`) before a build, or paste it in the Spotify sheet on the phone. In the Spotify Developer dashboard, add `rechord://spotify-callback` as a Redirect URI and add the friend's Spotify account under **User Management**. Public Spotify link import in the same sheet works without a Client ID.
+**Spotify account (optional):** open **Discover → Spotify → Connect with Spotify Login**. Sign in on Spotify's own page in the app. The app keeps the `sp_dc` cookie in the Keychain, reads the token that Spotify's web player makes for itself, and calls the same library queries as the original ReChord app. This needs no Spotify Client ID. Liked Songs, Recently Played, Top Tracks, and Playlists are matched on YouTube Music for playback. **If that method stops working:** use a free Spotify Client ID instead. Put it in `Config/Spotify.xcconfig` (`SPOTIFY_CLIENT_ID = ...`), or enter it in the Spotify sheet on the phone, then tap **Connect with Client ID**. In the Spotify Developer dashboard, add `rechord://spotify-callback` as a Redirect URI and add the friend's Spotify account under **User Management**. Public Spotify link import works without either method.
 
 The `backend/` folder is an optional Node.js server for your home Wi-Fi. It runs on plain HTTP only (no HTTPS, domain, or website). Run `node src/server.js` in `backend/`; it prints the `http://<your-computer-IP>:8787` address. The app does not use it and does not need it.
 

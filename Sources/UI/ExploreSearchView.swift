@@ -282,6 +282,7 @@ struct SpotifyImportSheet: View {
     @State private var spotifyPlaylists: [SpotifyPlaylistSummary] = []
     @State private var isLoadingAccountTracks = false
     @State private var clientIDInput = ""
+    @State private var showingWebLogin = false
 
     @State private var urlInput: String = ""
     @State private var isLoading = false
@@ -294,19 +295,7 @@ struct SpotifyImportSheet: View {
         NavigationStack {
             List {
                 Section {
-                    if !spotify.isConfigured {
-                        Text("Spotify account sign-in needs a free Spotify Client ID. Enter it here, or add it in Config/Spotify.xcconfig and rebuild.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("Spotify Client ID", text: $clientIDInput)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Save Client ID") {
-                            spotify.saveClientID(clientIDInput)
-                            clientIDInput = ""
-                        }
-                        .disabled(clientIDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    } else if spotify.isConnected {
+                    if spotify.isConnected {
                         if let name = spotify.accountName {
                             LabeledContent("Connected", value: name)
                         }
@@ -346,18 +335,37 @@ struct SpotifyImportSheet: View {
                         }
                     } else {
                         Button {
-                            Task { await spotify.connect() }
+                            showingWebLogin = true
                         } label: {
                             HStack {
                                 if spotify.isBusy {
                                     ProgressView().controlSize(.small)
                                 }
-                                Text(spotify.isBusy ? "Waiting for Spotify…" : "Connect Spotify Account")
+                                Text(spotify.isBusy ? "Connecting to Spotify…" : "Connect with Spotify Login")
                             }
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(spotify.isBusy)
+
+                        if spotify.isConfigured {
+                            Button("Connect with Client ID") {
+                                Task { await spotify.connect() }
+                            }
+                            .disabled(spotify.isBusy)
+                        } else {
+                            Text("Alternative: use a free Spotify Client ID instead of the Spotify login page.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Spotify Client ID", text: $clientIDInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Save Client ID") {
+                                spotify.saveClientID(clientIDInput)
+                                clientIDInput = ""
+                            }
+                            .disabled(clientIDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
                     }
                     if let spotifyError = spotify.errorMessage {
                         Text(spotifyError)
@@ -367,7 +375,7 @@ struct SpotifyImportSheet: View {
                 } header: {
                     Text("Spotify Account")
                 } footer: {
-                    Text("Sign in with his Spotify account to load liked songs, recently played, top tracks, and playlists. Each song is matched on YouTube Music for playback.")
+                    Text("Sign in on Spotify's own page to load liked songs, recently played, top tracks, and playlists. If that stops working, connect with a Spotify Client ID instead. Each song is matched on YouTube Music for playback.")
                 }
 
                 if !spotifyPlaylists.isEmpty {
@@ -492,6 +500,11 @@ struct SpotifyImportSheet: View {
             .task {
                 if spotify.isConnected && spotify.accountName == nil {
                     await spotify.loadAccountName()
+                }
+            }
+            .sheet(isPresented: $showingWebLogin) {
+                SpotifyWebLoginSheet { cookie in
+                    Task { await spotify.connectWithWebLogin(cookie: cookie) }
                 }
             }
         }

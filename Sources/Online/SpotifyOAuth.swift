@@ -422,19 +422,35 @@ public final class SpotifyAccountStore {
     public private(set) var isBusy: Bool = false
     public private(set) var errorMessage: String?
 
+    private enum Method {
+        case clientID
+        case web
+    }
+
     private var config: SpotifyAuthConfig
     private let session: URLSession
     private var tokens: SpotifyTokens?
     private var authSession: SpotifyAuthSession?
+    private let webTokens = SpotifyWebTokenProvider()
+    private var webCookie: String?
+    private var method: Method?
     private let accountNameKey = "rechord.spotify.accountName"
 
     public init(config: SpotifyAuthConfig = .fromBundle(), session: URLSession = .shared) {
         self.config = config
         self.session = session
         let saved = SpotifyTokenStore.read()
+        let savedCookie = SpotifyWebCookieStore.read()
         self.tokens = saved
-        self.isConnected = saved != nil
-        if saved != nil {
+        self.webCookie = savedCookie
+        if savedCookie != nil {
+            self.method = .web
+            self.isConnected = true
+        } else if saved != nil {
+            self.method = .clientID
+            self.isConnected = true
+        }
+        if self.isConnected {
             self.accountName = UserDefaults.standard.string(forKey: accountNameKey)
         }
     }
@@ -481,6 +497,7 @@ public final class SpotifyAccountStore {
             let newTokens = try await SpotifyTokenClient.exchangeCode(code, verifier: verifier, config: config, session: session)
             tokens = newTokens
             SpotifyTokenStore.save(newTokens)
+            method = .clientID
             isConnected = true
             await loadAccountName()
         } catch {
@@ -489,9 +506,36 @@ public final class SpotifyAccountStore {
         }
     }
 
+    /// Finishes the WebView login (the original ReChord method): keeps the `sp_dc` cookie
+    /// and mints one web-player token to check that it works. No Client ID is needed.
+    public func connectWithWebLogin(cookie: String) async {
+        errorMessage = nil
+        let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Spotify login did not return a session cookie."
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            _ = try await webTokens.token(cookie: trimmed, forceRefresh: true)
+            SpotifyWebCookieStore.save(trimmed)
+            webCookie = trimmed
+            method = .web
+            isConnected = true
+            await loadAccountName()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     public func disconnect() {
         tokens = nil
         SpotifyTokenStore.clear()
+        webCookie = nil
+        SpotifyWebCookieStore.clear()
+        webTokens.invalidate()
+        method = nil
         UserDefaults.standard.removeObject(forKey: accountNameKey)
         accountName = nil
         isConnected = false
@@ -500,7 +544,12 @@ public final class SpotifyAccountStore {
 
     public func loadAccountName() async {
         do {
-            let data = try await get("/v1/me")
+            let data: Data
+            if method == .web {
+                data = try await webGet("/v1/me")
+            } else {
+                data = try await get("/v1/me")
+            }
             if let name = SpotifyAPIParsers.profileDisplayName(from: data) {
                 accountName = name
                 UserDefaults.standard.set(name, forKey: accountNameKey)
@@ -511,25 +560,43 @@ public final class SpotifyAccountStore {
     }
 
     public func likedTracks() async throws -> [SpotifyTrackReference] {
-        try await pagedTracks(first: "/v1/me/tracks?limit=50", maxPages: 4)
+        if method == .web {
+            return try await SpotifyWebLibrary.likedTracks(headers: try await webAuthorizedHeaders())
+        }
+        return try await pagedTracks(first: "/v1/me/tracks?limit=50", maxPages: 4)
     }
 
     public func recentlyPlayed() async throws -> [SpotifyTrackReference] {
+        if method == .web {
+            let data = try await webGet("/v1/me/player/recently-played?limit=50")
+            return SpotifyAPIParsers.tracks(from: data)
+        }
         let data = try await get("/v1/me/player/recently-played?limit=50")
         return SpotifyAPIParsers.tracks(from: data)
     }
 
     public func topTracks() async throws -> [SpotifyTrackReference] {
+        if method == .web {
+            let data = try await webGet("/v1/me/top/tracks?limit=50&time_range=medium_term")
+            return SpotifyAPIParsers.tracks(from: data)
+        }
         let data = try await get("/v1/me/top/tracks?limit=50&time_range=medium_term")
         return SpotifyAPIParsers.tracks(from: data)
     }
 
     public func playlists() async throws -> [SpotifyPlaylistSummary] {
+        if method == .web {
+            return try await SpotifyWebLibrary.playlists(headers: try await webAuthorizedHeaders())
+        }
         let data = try await get("/v1/me/playlists?limit=50")
         return SpotifyAPIParsers.playlists(from: data)
     }
 
     public func playlistTracks(id: String) async throws -> [SpotifyTrackReference] {
+        if method == .web {
+            if id == "liked" { return try await likedTracks() }
+            return try await SpotifyWebLibrary.playlistTracks(id: id, headers: try await webAuthorizedHeaders())
+        }
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         do {
             let data = try await get("/v1/playlists/\(encoded)/items?limit=100")
@@ -538,6 +605,35 @@ public final class SpotifyAccountStore {
             let data = try await get("/v1/playlists/\(encoded)/tracks?limit=100")
             return SpotifyAPIParsers.tracks(from: data)
         }
+    }
+
+    private func webAuthorizedHeaders(forceRefresh: Bool = false) async throws -> [String: String] {
+        guard let cookie = webCookie else { throw SpotifyAccountError.notConnected }
+        let harvested = try await webTokens.token(cookie: cookie, forceRefresh: forceRefresh)
+        let clientToken = await webTokens.clientToken(for: harvested)
+        return SpotifyWebLibrary.headers(bearer: harvested.accessToken, clientToken: clientToken)
+    }
+
+    private func webGet(_ path: String, allowRetry: Bool = true) async throws -> Data {
+        let headers = try await webAuthorizedHeaders()
+        let text = path.hasPrefix("http") ? path : "https://api.spotify.com" + path
+        guard let url = URL(string: text) else { throw SpotifyAccountError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw SpotifyAccountError.invalidResponse }
+        if (http.statusCode == 401 || http.statusCode == 403), allowRetry {
+            webTokens.invalidate()
+            return try await webGet(path, allowRetry: false)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let message = SpotifyAPIParsers.errorMessage(from: data) ?? ""
+            throw SpotifyAccountError.http(status: http.statusCode, message: message)
+        }
+        return data
     }
 
     private func pagedTracks(first: String, maxPages: Int) async throws -> [SpotifyTrackReference] {
