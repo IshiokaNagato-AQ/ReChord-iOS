@@ -1,0 +1,26 @@
+# ReChord for iOS / iPadOS
+
+An open-source native SwiftUI audiophile music player for iOS 17+ / iPadOS 17+, inspired by [ReChord](https://github.com/dabestakoh/ReChord) (forked from [BitChord](https://github.com/kushagrasinghx/BitChord)) and built for sideloading via **AltStore**, **SideStore**, or **Sideloadly** with a free Apple ID.
+
+> **Current Status: Milestone M0 (Build Pipeline Verification)**
+> This milestone verifies the pinned macOS CI build, unit test execution, unsigned `.ipa` packaging (`ReChord-unsigned.ipa`), and device sideloading before local library, gapless CoreAudio playback, 12-band EQ, ReplayGain, synced lyrics, and Vinyl/Poster skins are implemented.
+
+## Sideloading (`ReChord-unsigned.ipa`)
+1. Open the latest successful **iOS Build & Test** run under the **Actions** tab.
+2. Download the **`ReChord-unsigned-ipa`** artifact and unzip it to get `ReChord-unsigned.ipa`.
+3. Sideload `ReChord-unsigned.ipa` onto your iPhone or iPad using **AltStore**, **SideStore**, or **Sideloadly**.
+   - No paid Apple Developer entitlements or TrollStore privileges are required.
+
+## Build Configuration
+- **Deployment Target:** iOS 17.0+ (iPhone & iPad)
+- **Project Generator:** [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`project.yml`)
+- **CI Runner:** Pinned `macos-26` with pinned Xcode `26.6`
+
+## License & Credits
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Full credit to upstream projects:
+- **[ReChord](https://github.com/dabestakoh/ReChord)** by `@dabestakoh` and contributors (GPL-3.0)
+- **[BitChord](https://github.com/kushagrasinghx/BitChord)** by Kushagra Singh (`@kushagrasinghx`) and contributors (GPL-3.0)
+- **[Mochy Music](https://github.com/realidkroo/Mochy-Music)** by `@realidkroo` (GPL-3.0)
+- **[Auris](https://github.com/OreoMuncher45/Auris)** by `@OreoMuncher45` (GPL-3.0)
