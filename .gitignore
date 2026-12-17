@@ -1,0 +1,24 @@
+# Xcode & XcodeGen generated artifacts
+ReChord.xcodeproj/
+*.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+DerivedData/
+build/
+build-sim/
+build-preview/
+build-ios/
+dist/
+preview-assets/
+release-assets/
+*.ipa
+*.xcresult
+*.dSYM.zip
+*.dSYM
+
+# SwiftPM / macOS
+.build/
+.swiftpm/
+.DS_Store

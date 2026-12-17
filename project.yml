@@ -1,0 +1,89 @@
+name: ReChord
+options:
+  bundleIdPrefix: com.rechord
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  xcodeVersion: "16.0"
+
+configs:
+  Debug: debug
+  Release: release
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  # Production app: built only from `main` (ReChord iOS Release workflow).
+  # Package id com.music.rechord, matching the Android production package.
+  ReChord:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+    configFiles:
+      Debug: Config/Version.xcconfig
+      Release: Config/Version.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.music.rechord
+        PRODUCT_NAME: ReChord
+        RECHORD_DISPLAY_NAME: ReChord
+        INFOPLIST_FILE: Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    scheme:
+      testTargets:
+        - ReChordTests
+      gatherCoverageData: false
+
+  # Preview app: built from `develop` (ReChord Preview IPA workflow).
+  # Package id com.rechord.preview, matching the Android dev flavor, so the
+  # preview and production apps sit side by side on the same device.
+  ReChordPreview:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+    configFiles:
+      Debug: Config/Version.xcconfig
+      Release: Config/Version.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rechord.preview
+        PRODUCT_NAME: ReChord
+        RECHORD_DISPLAY_NAME: ReChord Preview
+        INFOPLIST_FILE: Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    scheme:
+      gatherCoverageData: false
+
+  ReChordTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests/ReChordTests
+    dependencies:
+      - target: ReChord
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rechord.ios.tests
+        GENERATE_INFOPLIST_FILE: YES

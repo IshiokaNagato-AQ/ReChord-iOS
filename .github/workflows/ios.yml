@@ -1,0 +1,152 @@
+name: ReChord iOS Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rechord-ios-release
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^RECHORD_VERSION_NAME[[:space:]]*=[[:space:]]*([^[:space:]]+).*$/\1/p' Config/Version.xcconfig | head -n 1)"
+          beta="$(sed -nE 's/^RECHORD_BETA_SUFFIX[[:space:]]*=[[:space:]]*(.*)$/\1/p' Config/Version.xcconfig | head -n 1 | tr -d '[:space:]')"
+          test -n "$version"
+          if [ -n "$beta" ]; then
+            echo "::error::Release requires a blank beta suffix; found $beta"
+            exit 1
+          fi
+          echo "RECHORD_VERSION=$version" >> "$GITHUB_ENV"
+          code="$(sed -nE 's/^RECHORD_VERSION_CODE[[:space:]]*=[[:space:]]*([0-9]+).*$/\1/p' Config/Version.xcconfig | head -n 1)"
+          [[ "$code" =~ ^[1-9][0-9]*$ ]]
+          echo "RECHORD_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          echo "RECHORD_RELEASE_TITLE=ReChord $version" >> "$GITHUB_ENV"
+          echo "RECHORD_TAG=v$version" >> "$GITHUB_ENV"
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen || true
+          fi
+          if ! xcodegen --version >/dev/null 2>&1; then
+            echo "Falling back to XcodeGen GitHub release binary..."
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.artifactbundle.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+            XCODEGEN_BIN=$(find /tmp/xcodegen -type f -name xcodegen | head -n 1)
+            chmod +x "$XCODEGEN_BIN"
+            sudo ln -sf "$XCODEGEN_BIN" /usr/local/bin/xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate --spec project.yml
+
+      - name: Build Release app
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project ReChord.xcodeproj \
+            -scheme ReChord \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify package, version and architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="build-ios/Build/Products/Release-iphoneos/ReChord.app"
+          test -d "$APP_PATH"
+          plist="$APP_PATH/Info.plist"
+          bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist")
+          if [ "$bundle_id" != "com.music.rechord" ]; then
+            echo "::error::Bundle identifier mismatch: $bundle_id"
+            exit 1
+          fi
+          actual_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")
+          actual_code=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
+          if [ "$actual_version" != "$RECHORD_VERSION" ]; then
+            echo "::error::Version mismatch: expected $RECHORD_VERSION, found $actual_version"
+            exit 1
+          fi
+          if [ "$actual_code" != "$RECHORD_VERSION_CODE" ]; then
+            echo "::error::Version code mismatch: expected $RECHORD_VERSION_CODE, found $actual_code"
+            exit 1
+          fi
+          lipo -info "$APP_PATH/ReChord"
+          if ! lipo -info "$APP_PATH/ReChord" | grep -q "arm64"; then
+            echo "::error::Release binary is not arm64"
+            exit 1
+          fi
+          rm -rf "$APP_PATH/_CodeSignature" dist release-assets
+          mkdir -p dist/Payload release-assets
+          cp -R "$APP_PATH" dist/Payload/ReChord.app
+          target="release-assets/ReChord-$RECHORD_TAG.ipa"
+          (cd dist && zip -qry "../$target" Payload)
+          test -s "$target"
+          (cd release-assets && shasum -a 256 *.ipa > SHA256SUMS.txt)
+          echo "Verified: $target"
+
+      - name: Upload release IPA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReChord-${{ env.RECHORD_TAG }}-ipa
+          path: release-assets/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish GitHub Release and version tag
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="docs/releases/$RECHORD_TAG.md"
+          if [ ! -f "$notes" ]; then
+            echo "::error::Missing release notes: $notes"
+            exit 1
+          fi
+          release_notes="$(mktemp)"
+          trap 'rm -f "$release_notes"' EXIT
+          cat "$notes" > "$release_notes"
+          if ! grep -Fq "GNU GPL-3.0" "$release_notes"; then
+            printf '\n---\nLicensed under **GNU GPL-3.0** — an iOS port of [ReChord](https://github.com/dabestakoh/ReChord). Full Corresponding Source for `%s` is available in this tag ([LICENSE](https://github.com/%s/blob/%s/LICENSE) · [NOTICE](https://github.com/%s/blob/%s/NOTICE)).\n' \
+              "$RECHORD_TAG" "$GITHUB_REPOSITORY" "$RECHORD_TAG" "$GITHUB_REPOSITORY" "$RECHORD_TAG" >> "$release_notes"
+          fi
+          if gh release view "$RECHORD_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # A previously published build is immutable, but its release notes
+            # can be clarified without changing the IPA or tag.
+            gh release edit "$RECHORD_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$RECHORD_RELEASE_TITLE" --notes-file "$release_notes"
+            echo "Updated existing release notes; IPA assets unchanged."
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$RECHORD_TAG" >/dev/null 2>&1; then
+            echo "::error::Tag $RECHORD_TAG exists without a release. Manual review required."
+            exit 1
+          fi
+          gh release create "$RECHORD_TAG" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$RECHORD_RELEASE_TITLE" \
+            --notes-file "$release_notes" \
+            --latest

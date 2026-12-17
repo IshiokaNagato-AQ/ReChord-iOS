@@ -1,0 +1,52 @@
+ReChord for iOS/iPadOS is licensed under the GNU General Public License v3.0 (GPL-3.0).
+See LICENSE for the full license text.
+
+This NOTICE file records upstream projects and inspirations credited by this port,
+in accordance with GNU GPL-3.0 sections 4 and 5.
+
+================================================================================
+ReChord (Android) — GNU GPL-3.0 (Primary Upstream Reference)
+================================================================================
+Source:    https://github.com/dabestakoh/ReChord
+Author:    @dabestakoh and contributors
+License:   GNU General Public License v3.0 (GPL-3.0)
+
+ReChord for iOS/iPadOS is a standalone SwiftUI port inspired by and modeled on
+ReChord's audiophile music player design and architecture.
+
+================================================================================
+BitChord — GNU GPL-3.0 (Upstream Foundation of ReChord)
+================================================================================
+Source:    https://github.com/kushagrasinghx/BitChord
+Copyright: Copyright (C) BitChord Project / Kushagra Singh (@kushagrasinghx)
+           and contributors
+License:   GNU General Public License v3.0 (GPL-3.0)
+
+BitChord is the upstream foundation upon which ReChord is built.
+
+================================================================================
+Mochy Music — GNU GPL-3.0 (Design Inspiration)
+================================================================================
+Source:    https://github.com/realidkroo/Mochy-Music
+Author:    @realidkroo
+License:   GNU General Public License v3.0 (GPL-3.0)
+
+Original creator and design inspiration for the Vinyl and Poster Now Playing
+skin concepts in ReChord.
+
+================================================================================
+Auris — GNU GPL-3.0 (Behavioral Inspiration)
+================================================================================
+Source:    https://github.com/OreoMuncher45/Auris
+Author:    @OreoMuncher45
+License:   GNU General Public License v3.0 (GPL-3.0)
+
+Original inspiration for ReChord's Audio Fidelity UI and startup optimization
+concepts.
+
+================================================================================
+Milestone M0 Provenance Note
+================================================================================
+Milestone M0 contains only clean-room SwiftUI scaffolding, XcodeGen project
+configuration, unit tests, and CI build workflows. No AGPL-3.0 or LGPL code or
+third-party binaries are included.

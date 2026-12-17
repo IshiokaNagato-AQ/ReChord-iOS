@@ -1,0 +1,20 @@
+// Single source of truth for the ReChord iOS version. This plays the role of
+// the version extras in the Android ReChord root build.gradle.kts.
+//
+// No "v" in RECHORD_VERSION_NAME: the "v" belongs to the release tag.
+
+RECHORD_VERSION_NAME = 0.3.0
+RECHORD_VERSION_CODE = 3
+
+// Bump by hand before cutting each sideloaded test build ("-beta2", "-beta3",
+// ...) and blank it out before cutting a real release. Keep the leading dash.
+// The suffix marks the version as a pre-release, so testers still get the
+// update prompt once the matching clean release is published.
+
+RECHORD_BETA_SUFFIX =
+
+// Xcode build settings derive from the values above. The release workflows
+// read the three values directly from this file.
+
+MARKETING_VERSION = $(RECHORD_VERSION_NAME)$(RECHORD_BETA_SUFFIX)
+CURRENT_PROJECT_VERSION = $(RECHORD_VERSION_CODE)
