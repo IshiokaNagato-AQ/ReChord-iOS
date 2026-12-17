@@ -2,8 +2,9 @@
 
 An open-source native SwiftUI audiophile music player for iOS 17+ / iPadOS 17+, inspired by [ReChord](https://github.com/dabestakoh/ReChord) (forked from [BitChord](https://github.com/kushagrasinghx/BitChord)) and built for sideloading via **AltStore**, **SideStore**, or **Sideloadly** with a free Apple ID.
 
-> **Current Status: Milestones M1 & M2 (Local Library + Gapless CoreAudio Playback)**
-> Includes Files app folder/file import with persistent security-scoped bookmarks, FLAC/MP3/M4A-ALAC metadata & ReplayGain tag reading, gapless CoreAudio playback with MP3 LAME & AAC `iTunSMPB` encoder delay/padding trimming, background audio, Lock Screen controls, Queue management, and Default Now Playing with live CoreAudio output transparency.
+> **Current Status: v0.3.0-online (YouTube Music Streaming + Spotify Link Import + Local Gapless Player)**
+> - **Discover & Online Streaming:** YouTube Music Home shelves, instant song search, Radio/Up Next autoplay, and public Spotify playlist/album/track link import (matched & streamed via YouTube Music).
+> - **Local Hi-Res Library & Gapless Playback:** Files app folder/file import with persistent security-scoped bookmarks, FLAC/MP3/M4A-ALAC metadata & ReplayGain tag reading, gapless CoreAudio playback with MP3 LAME & AAC `iTunSMPB` encoder delay/padding trimming, background audio, and Lock Screen controls.
 >
 > *Upcoming: M3 (12-band EQ, preamp, limiter & ReplayGain DSP) and M4 (Vinyl & Poster skins + synced lyrics).*
 

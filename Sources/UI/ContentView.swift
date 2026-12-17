@@ -24,6 +24,11 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             TabView {
+                ExploreSearchView(playback: model.playback)
+                    .tabItem {
+                        Label("Discover", systemImage: "sparkles")
+                    }
+
                 LibraryView(libraryStore: model.libraryStore, playback: model.playback)
                     .tabItem {
                         Label("Library", systemImage: "music.note.list")

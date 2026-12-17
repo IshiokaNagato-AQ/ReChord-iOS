@@ -11,14 +11,18 @@ struct MiniPlayerBar: View {
     var body: some View {
         if let track = playback.currentTrack {
             HStack(spacing: 12) {
-                ArtworkView(image: libraryStore.artworkImage(for: track.artworkFileName), cornerRadius: 8)
-                    .frame(width: 42, height: 42)
+                ArtworkView(
+                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    remoteURL: track.remoteArtworkURL,
+                    cornerRadius: 8
+                )
+                .frame(width: 42, height: 42)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Text(track.artist)
+                    Text(playback.isLoadingStream ? "Connecting stream…" : track.artist)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -26,14 +30,19 @@ struct MiniPlayerBar: View {
 
                 Spacer(minLength: 8)
 
-                Button {
-                    playback.togglePlayPause()
-                } label: {
-                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
+                if playback.isLoadingStream {
+                    ProgressView()
                         .frame(width: 36, height: 36)
+                } else {
+                    Button {
+                        playback.togglePlayPause()
+                    } label: {
+                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title3)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 Button {
                     playback.nextTrack()
@@ -97,6 +106,7 @@ struct NowPlayingView: View {
 
                     ArtworkView(
                         image: libraryStore.artworkImage(for: track.artworkFileName),
+                        remoteURL: track.remoteArtworkURL,
                         cornerRadius: 20
                     )
                     .aspectRatio(1, contentMode: .fit)
@@ -122,9 +132,9 @@ struct NowPlayingView: View {
                         showingAudioSheet = true
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "waveform")
+                            Image(systemName: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform")
                                 .font(.caption2.bold())
-                            Text("\(track.qualitySummary)  →  \(playback.audioSnapshot.formattedSampleRate) · \(playback.audioSnapshot.portTypeDescription)")
+                            Text("\(sourceBadge(for: track))  →  \(playback.audioSnapshot.formattedSampleRate) · \(playback.audioSnapshot.portTypeDescription)")
                                 .font(.caption2.weight(.medium))
                                 .lineLimit(1)
                         }
@@ -178,11 +188,17 @@ struct NowPlayingView: View {
                                 .font(.title2)
                         }
 
-                        Button {
-                            playback.togglePlayPause()
-                        } label: {
-                            Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.system(size: 64))
+                        if playback.isLoadingStream {
+                            ProgressView()
+                                .scaleEffect(1.4)
+                                .frame(width: 64, height: 64)
+                        } else {
+                            Button {
+                                playback.togglePlayPause()
+                            } label: {
+                                Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                    .font(.system(size: 64))
+                            }
                         }
 
                         Button {
@@ -213,8 +229,12 @@ struct NowPlayingView: View {
                 }
                 .padding(.horizontal, 24)
                 .sheet(isPresented: $showingAudioSheet) {
-                    AudioPipelineSheet(track: track, snapshot: playback.audioSnapshot)
-                        .presentationDetents([.medium])
+                    AudioPipelineSheet(
+                        track: track,
+                        streamInfo: playback.activeStreamInfo,
+                        snapshot: playback.audioSnapshot
+                    )
+                    .presentationDetents([.medium])
                 }
             } else {
                 VStack(spacing: 12) {
@@ -225,25 +245,50 @@ struct NowPlayingView: View {
             }
         }
     }
+
+    private func sourceBadge(for track: Track) -> String {
+        if let stream = playback.activeStreamInfo {
+            if stream.isHLS {
+                return "YouTube Music · HLS"
+            }
+            if let kbps = stream.bitrateKbps {
+                return "YouTube Music · AAC \(kbps) kbps"
+            }
+            return "YouTube Music · AAC"
+        }
+        return track.qualitySummary
+    }
 }
 
 private struct AudioPipelineSheet: View {
     let track: Track
+    let streamInfo: ResolvedAudioStream?
     let snapshot: AudioSessionSnapshot
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Source File") {
-                    LabeledContent("Format", value: track.qualitySummary)
-                    if let sr = track.sampleRateHz {
-                        LabeledContent("Source Sample Rate", value: AudioSessionSnapshot.formatSampleRateHz(Double(sr)))
-                    }
-                    if let depth = track.bitDepth {
-                        LabeledContent("Bit Depth", value: "\(depth)-bit")
-                    }
-                    if track.gapless.encoderDelayFrames > 0 || track.gapless.encoderPaddingFrames > 0 {
-                        LabeledContent("Gapless Trim", value: "Delay \(track.gapless.encoderDelayFrames) / Pad \(track.gapless.encoderPaddingFrames) frames")
+                Section(track.isOnline ? "Online Stream" : "Source File") {
+                    if let streamInfo {
+                        LabeledContent("Source", value: "YouTube Music (\(streamInfo.clientName))")
+                        LabeledContent("Transport", value: streamInfo.isHLS ? "HLS Manifest" : "Direct M4A/AAC")
+                        if let kbps = streamInfo.bitrateKbps {
+                            LabeledContent("Bitrate", value: "\(kbps) kbps")
+                        }
+                        if let sr = streamInfo.sampleRateHz {
+                            LabeledContent("Stream Sample Rate", value: AudioSessionSnapshot.formatSampleRateHz(Double(sr)))
+                        }
+                    } else {
+                        LabeledContent("Format", value: track.qualitySummary)
+                        if let sr = track.sampleRateHz {
+                            LabeledContent("Source Sample Rate", value: AudioSessionSnapshot.formatSampleRateHz(Double(sr)))
+                        }
+                        if let depth = track.bitDepth {
+                            LabeledContent("Bit Depth", value: "\(depth)-bit")
+                        }
+                        if track.gapless.encoderDelayFrames > 0 || track.gapless.encoderPaddingFrames > 0 {
+                            LabeledContent("Gapless Trim", value: "Delay \(track.gapless.encoderDelayFrames) / Pad \(track.gapless.encoderPaddingFrames) frames")
+                        }
                     }
                 }
                 Section("Actual CoreAudio Output") {

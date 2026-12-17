@@ -244,7 +244,7 @@ struct TrackRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkView(image: artwork, cornerRadius: 8)
+            ArtworkView(image: artwork, remoteURL: track.remoteArtworkURL, cornerRadius: 8)
                 .frame(width: 48, height: 48)
                 .overlay {
                     if isCurrent {
