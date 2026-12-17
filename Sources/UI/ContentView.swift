@@ -29,6 +29,11 @@ struct ContentView: View {
                         Label("Discover", systemImage: "sparkles")
                     }
 
+                SpotifySyncedPlaylistsView(playback: model.playback)
+                    .tabItem {
+                        Label("Spotify", systemImage: "music.note.house.fill")
+                    }
+
                 LibraryView(libraryStore: model.libraryStore, playback: model.playback)
                     .tabItem {
                         Label("Library", systemImage: "music.note.list")

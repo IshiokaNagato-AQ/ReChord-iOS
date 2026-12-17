@@ -56,22 +56,18 @@ struct ExploreSearchView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Group {
-                        if spotifyConnected {
-                            Button {
-                                showingSpotifyPlaylists = true
-                            } label: {
-                                Label("My Playlists", systemImage: "music.note.list")
-                            }
-                        } else if spotifyConnecting {
-                            ProgressView()
-                        } else {
-                            Button {
-                                spotifyConnecting = true
-                            } label: {
-                                Label("Connect Spotify", systemImage: "arrow.clockwise.circle")
-                            }
-                        }
+                    Button {
+                        spotifyConnecting = true
+                    } label: {
+                        Label("Connect Spotify", systemImage: "arrow.clockwise.circle")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        spotifyConnecting = true
+                        Task { await fetchSpotifyPlaylists() }
+                    } label: {
+                        Label("My Playlists", systemImage: "music.note.list")
                     }
                 }
             }
@@ -309,6 +305,11 @@ struct ExploreSearchView: View {
             searchError = error.localizedDescription
         }
         isSearching = false
+    }
+
+    private func fetchSpotifyPlaylists() async {
+        spotifyConnecting = false
+        showingSpotifyPlaylists = true
     }
 }
 

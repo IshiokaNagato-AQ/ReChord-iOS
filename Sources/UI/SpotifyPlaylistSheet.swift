@@ -9,7 +9,8 @@ struct SpotifyPlaylistSheet: View {
     @State private var loadingPlaylists = false
     @State private var spotifyAuthError: String?
     @State private var spotifyPlaylists: [SpotifyPlaylist] = []
-    @State private var showingPlaylistDetail: SpotifyPlaylist?
+    @State private var showingPlaylistDetail = false
+    @State private var selectedPlaylist: SpotifyPlaylist?
 
     var body: some View {
         NavigationStack {
@@ -28,7 +29,7 @@ struct SpotifyPlaylistSheet: View {
                             .foregroundStyle(.primary)
 
                         Button("Reconnect Spotify") {
-                            showingSpotifyConnection = true
+                            dismiss()
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -42,8 +43,8 @@ struct SpotifyPlaylistSheet: View {
                         Text("No playlists found")
                             .font(.title3)
 
-                        Button("Connect Spotify") {
-                            showingSpotifyConnection = true
+                        Button("Reconnect Spotify") {
+                            dismiss()
                         }
                         .buttonStyle(.bordered)
                     }
@@ -51,7 +52,8 @@ struct SpotifyPlaylistSheet: View {
                 } else {
                     List(spotifyPlaylists) { playlist in
                         Button {
-                            Task { await loadPlaylistTracks(playlist) }
+                            selectedPlaylist = playlist
+                            showingPlaylistDetail = true
                         } label: {
                             HStack {
                                 ArtworkView(
@@ -85,8 +87,10 @@ struct SpotifyPlaylistSheet: View {
                     Button("Close") { dismiss() }
                 }
             }
-            .sheet(item: $showingPlaylistDetail) { playlist in
-                SpotifyPlaylistDetailView(playlist: playlist, playback: playback)
+            .sheet(isPresented: $showingPlaylistDetail) {
+                if let playlist = selectedPlaylist {
+                    SpotifyPlaylistDetailView(playlist: playlist, playback: playback)
+                }
             }
             .task {
                 await loadPlaylists()
@@ -94,30 +98,11 @@ struct SpotifyPlaylistSheet: View {
         }
     }
 
-    @State private var showingSpotifyConnection = false
-
     private func loadPlaylists() async {
         loadingPlaylists = true
         spotifyAuthError = nil
         do {
             spotifyPlaylists = try await SpotifyAPIClient.shared.fetchUserPlaylists()
-        } catch {
-            spotifyAuthError = error.localizedDescription
-        }
-        loadingPlaylists = false
-    }
-
-    private func loadPlaylistTracks(_ playlist: SpotifyPlaylist) async {
-        loadingPlaylists = true
-        do {
-            let tracks = try await SpotifyAPIClient.shared.fetchAllPlaylistTracks(playlistId: playlist.id)
-            let playlistDetail = SpotifyPlaylistDetail(
-                id: playlist.id,
-                name: playlist.name,
-                tracks: tracks
-            )
-            showingPlaylistDetail = nil
-            showingPlaylistDetail = playlistDetail
         } catch {
             spotifyAuthError = error.localizedDescription
         }
