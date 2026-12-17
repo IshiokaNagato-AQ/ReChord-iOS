@@ -1,0 +1,156 @@
+// ReChord for iOS/iPadOS — GNU GPL-3.0
+// See LICENSE and NOTICE for full license text and upstream credits.
+
+import Foundation
+import XCTest
+@testable import ReChord
+
+final class OnlineBackendTests: XCTestCase {
+
+    func testPlayerParserPrefersHighestBitrateAudioMP4OverWebMForIOS() throws {
+        let json: [String: Any] = [
+            "playabilityStatus": ["status": "OK"],
+            "streamingData": [
+                "adaptiveFormats": [
+                    [
+                        "itag": 251,
+                        "url": "https://example.googlevideo.com/videoplayback?itag=251",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160_000,
+                        "audioSampleRate": "48000",
+                    ],
+                    [
+                        "itag": 139,
+                        "url": "https://example.googlevideo.com/videoplayback?itag=139",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "bitrate": 48_000,
+                        "audioSampleRate": "22050",
+                    ],
+                    [
+                        "itag": 140,
+                        "url": "https://example.googlevideo.com/videoplayback?itag=140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 130_000,
+                        "audioSampleRate": "44100",
+                    ],
+                ]
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let client = YouTubeMusicClient.streamClients[0]
+
+        let resolved = YouTubeMusicClient.parsePlayerResponse(data: data, client: client)
+        XCTAssertNotNil(resolved)
+        XCTAssertEqual(resolved?.url.absoluteString, "https://example.googlevideo.com/videoplayback?itag=140")
+        XCTAssertEqual(resolved?.bitrateKbps, 130)
+        XCTAssertEqual(resolved?.sampleRateHz, 44_100)
+        XCTAssertEqual(resolved?.isHLS, false)
+        XCTAssertEqual(resolved?.clientName, client.clientName)
+        XCTAssertEqual(resolved?.headers["User-Agent"], client.userAgent)
+    }
+
+    func testPlayerParserFallsBackToHLSManifest() throws {
+        let json: [String: Any] = [
+            "streamingData": [
+                "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/example.m3u8"
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let client = YouTubeMusicClient.streamClients[0]
+
+        let resolved = YouTubeMusicClient.parsePlayerResponse(data: data, client: client)
+        XCTAssertNotNil(resolved)
+        XCTAssertEqual(resolved?.isHLS, true)
+        XCTAssertEqual(resolved?.url.absoluteString, "https://manifest.googlevideo.com/api/manifest/hls_variant/example.m3u8")
+    }
+
+    func testSearchResponseParsesSongMetadataAndUpgradesArtwork() throws {
+        let json: [String: Any] = [
+            "contents": [
+                "musicShelfRenderer": [
+                    "title": ["runs": [["text": "Songs"]]],
+                    "contents": [
+                        [
+                            "musicResponsiveListItemRenderer": [
+                                "playlistItemData": ["videoId": "dQw4w9WgXcQ"],
+                                "thumbnail": [
+                                    "musicThumbnailRenderer": [
+                                        "thumbnail": [
+                                            "thumbnails": [
+                                                ["url": "https://lh3.googleusercontent.com/abc123=w60-h60-l90-rj", "width": 60],
+                                                ["url": "https://lh3.googleusercontent.com/abc123=w120-h120-l90-rj", "width": 120],
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                "flexColumns": [
+                                    [
+                                        "musicResponsiveListItemFlexColumnRenderer": [
+                                            "text": ["runs": [["text": "Never Gonna Give You Up"]]]
+                                        ]
+                                    ],
+                                    [
+                                        "musicResponsiveListItemFlexColumnRenderer": [
+                                            "text": [
+                                                "runs": [
+                                                    ["text": "Rick Astley"],
+                                                    ["text": " • "],
+                                                    ["text": "Whenever You Need Somebody"],
+                                                    ["text": " • "],
+                                                    ["text": "3:33"],
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                ],
+                            ]
+                        ]
+                    ],
+                ]
+            ]
+        ]
+
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let tracks = YouTubeMusicClient.parseSearchResponse(data: data)
+
+        XCTAssertEqual(tracks.count, 1)
+        XCTAssertEqual(tracks[0].youtubeVideoId, "dQw4w9WgXcQ")
+        XCTAssertEqual(tracks[0].title, "Never Gonna Give You Up")
+        XCTAssertEqual(tracks[0].artist, "Rick Astley")
+        XCTAssertEqual(tracks[0].album, "Whenever You Need Somebody")
+        XCTAssertEqual(tracks[0].durationSeconds, 213, accuracy: 0.01)
+        XCTAssertEqual(tracks[0].artworkURLString, "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj")
+        XCTAssertTrue(tracks[0].isOnline)
+    }
+
+    func testSpotifyURLParsing() {
+        XCTAssertEqual(
+            SpotifyImportService.parseSpotifyURL("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"),
+            SpotifyImportService.ParsedSpotifyLink(kind: "playlist", id: "37i9dQZF1DXcBWIGoYBM5M")
+        )
+        XCTAssertEqual(
+            SpotifyImportService.parseSpotifyURL("https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT"),
+            SpotifyImportService.ParsedSpotifyLink(kind: "track", id: "4cOdK2wGLETKBW3PvgPWqT")
+        )
+        XCTAssertNil(SpotifyImportService.parseSpotifyURL("https://example.com/playlist/123"))
+    }
+
+    func testSpotifyEmbedHTMLPlaylistParsing() {
+        let html = """
+        <html><head></head><body>
+        <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"state":{"data":{"entity":{"name":"Late Night Drive","trackList":[{"title":"Nightcall","subtitle":"Kavinsky","duration":258000},{"title":"Midnight City","subtitle":"M83","duration":243000}]}}}}}}
+        </script>
+        </body></html>
+        """
+
+        let result = SpotifyImportService.parseEmbedHTML(html)
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.collectionTitle, "Late Night Drive")
+        XCTAssertEqual(result?.tracks.count, 2)
+        XCTAssertEqual(result?.tracks[0].title, "Nightcall")
+        XCTAssertEqual(result?.tracks[0].artist, "Kavinsky")
+        XCTAssertEqual(result?.tracks[0].durationSeconds ?? 0, 258.0, accuracy: 0.01)
+        XCTAssertEqual(result?.tracks[1].searchQuery, "Midnight City M83")
+    }
+}
