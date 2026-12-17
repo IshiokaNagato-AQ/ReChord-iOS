@@ -16,6 +16,12 @@ struct ExploreSearchView: View {
     @State private var homeError: String?
 
     @State private var showingSpotifyImport = false
+@State private var spotifyConnecting = false
+@State private var spotifyConnected = false
+@State private var spotifyAuthError: String?
+@State private var showingSpotifyPlaylists = false
+@State private var spotifyPlaylists: [SpotifyPlaylist] = []
+@State private var loadingSpotifyPlaylists = false
 
     private let quickChips = [
         "Top Hits", "OPM Classics", "Lo-Fi Beats", "J-Pop", "R&B Chill", "Acoustic",
@@ -49,9 +55,43 @@ struct ExploreSearchView: View {
                         Label("Import Spotify Link", systemImage: "link.badge.plus")
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Group {
+                        if spotifyConnected {
+                            Button {
+                                showingSpotifyPlaylists = true
+                            } label: {
+                                Label("My Playlists", systemImage: "music.note.list")
+                            }
+                        } else if spotifyConnecting {
+                            ProgressView()
+                        } else {
+                            Button {
+                                spotifyConnecting = true
+                            } label: {
+                                Label("Connect Spotify", systemImage: "arrow.clockwise.circle")
+                            }
+                        }
+                    }
+                }
             }
             .sheet(isPresented: $showingSpotifyImport) {
                 SpotifyImportSheet(playback: playback)
+            }
+            .onChange(of: spotifyConnecting) { _, newValue in
+                if newValue {
+                    Task {
+                        do {
+                            try await SpotifyAuthService.shared.signOut()
+                        } catch {}
+                        spotifyAuthError = nil
+                        if let authURL = SpotifyAuthService.shared.makeAuthorizationURL(state: UUID().uuidString) {
+                            // In a real iOS app this opens ASWebAuthenticationSession.
+                            // Here we surface the URL so the user can open it in Safari.
+                            spotifyAuthError = "Open this URL in Safari to authorize Spotify:\n\(authURL.absoluteString)"
+                        }
+                    }
+                }
             }
             .task {
                 if shelves.isEmpty {
