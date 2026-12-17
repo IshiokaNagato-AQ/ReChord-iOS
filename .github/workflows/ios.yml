@@ -1,0 +1,123 @@
+name: iOS Build & Test
+
+on:
+  push:
+    branches:
+      - main
+      - 'm0-*'
+      - 'feat/**'
+      - 'fix/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  XCODE_APP: /Applications/Xcode_26.6.app
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  build-and-test:
+    name: Test & Build Unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select pinned Xcode version
+        run: |
+          test -d "$XCODE_APP" || { echo "Pinned Xcode not found at $XCODE_APP"; ls -la /Applications | grep Xcode; exit 1; }
+          sudo xcode-select -s "$DEVELOPER_DIR"
+          sw_vers
+          xcodebuild -version
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate --spec project.yml
+
+      - name: Run unit tests on iOS Simulator
+        run: |
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          candidates.sort(reverse=True)
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          runtime, name, udid = candidates[0]
+          print(f"Selected simulator: {name} ({runtime}) [{udid}]", file=sys.stderr)
+          print(udid)
+          PY
+          )
+          xcodebuild test \
+            -project ReChord.xcodeproj \
+            -scheme ReChord \
+            -configuration Debug \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build unsigned iOS app bundle
+        run: |
+          xcodebuild build \
+            -project ReChord.xcodeproj \
+            -scheme ReChord \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: Package ReChord-unsigned.ipa and verify bundle
+        run: |
+          APP_PATH="build-ios/Build/Products/Release-iphoneos/ReChord.app"
+          test -d "$APP_PATH"
+          lipo -info "$APP_PATH/ReChord"
+          rm -rf "$APP_PATH/_CodeSignature" dist ReChord-unsigned.ipa
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/ReChord.app
+          (cd dist && zip -qry ../ReChord-unsigned.ipa Payload)
+
+          IPA_BYTES=$(stat -f%z ReChord-unsigned.ipa)
+          IPA_HUMAN=$(du -h ReChord-unsigned.ipa | awk '{print $1}')
+          IPA_SHA256=$(shasum -a 256 ReChord-unsigned.ipa | awk '{print $1}')
+
+          echo "Built ReChord-unsigned.ipa: ${IPA_HUMAN} (${IPA_BYTES} bytes)"
+          echo "SHA-256: ${IPA_SHA256}"
+
+          {
+            echo "## ReChord-unsigned.ipa"
+            echo "- **Runner:** \`macos-26\`"
+            echo "- **Xcode:** \`$(xcodebuild -version | tr '\n' ' ')\`"
+            echo "- **Size:** \`${IPA_HUMAN}\` (\`${IPA_BYTES}\` bytes)"
+            echo "- **SHA-256:** \`${IPA_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReChord-unsigned-ipa
+          path: ReChord-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
