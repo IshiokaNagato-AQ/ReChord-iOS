@@ -286,7 +286,7 @@ public final class LibraryStore {
 
     // MARK: - Pure Grouping & Sorting Helpers (Unit Tested)
 
-    public static func sortAlbumTracks(_ tracks: [Track]) -> [Track] {
+    nonisolated public static func sortAlbumTracks(_ tracks: [Track]) -> [Track] {
         tracks.sorted { lhs, rhs in
             let ld = lhs.discNumber ?? 1
             let rd = rhs.discNumber ?? 1
@@ -298,13 +298,13 @@ public final class LibraryStore {
         }
     }
 
-    public static func sortSongsDefault(_ tracks: [Track]) -> [Track] {
+    nonisolated public static func sortSongsDefault(_ tracks: [Track]) -> [Track] {
         tracks.sorted { lhs, rhs in
             lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
     }
 
-    public static func groupAlbums(from tracks: [Track]) -> [AlbumGroup] {
+    nonisolated public static func groupAlbums(from tracks: [Track]) -> [AlbumGroup] {
         let grouped = Dictionary(grouping: tracks) { track in
             "\(track.album.lowercased())||\(track.effectiveAlbumArtist.lowercased())"
         }
@@ -327,7 +327,7 @@ public final class LibraryStore {
         }
     }
 
-    public static func groupArtists(from tracks: [Track]) -> [ArtistGroup] {
+    nonisolated public static func groupArtists(from tracks: [Track]) -> [ArtistGroup] {
         let grouped = Dictionary(grouping: tracks) { $0.effectiveAlbumArtist.lowercased() }
         return grouped.map { key, items in
             let name = items[0].effectiveAlbumArtist
@@ -344,7 +344,7 @@ public final class LibraryStore {
         }
     }
 
-    private static func fnv1a64Hex(_ data: Data) -> String {
+    nonisolated private static func fnv1a64Hex(_ data: Data) -> String {
         var hash: UInt64 = 14_695_981_039_346_656_037
         for byte in data {
             hash ^= UInt64(byte)
