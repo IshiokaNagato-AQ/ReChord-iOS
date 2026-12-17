@@ -70,7 +70,7 @@ final class SpotifyWebTests: XCTestCase {
         XCTAssertTrue(variables["folderUri"] is NSNull)
     }
 
-    func testPlaylistPageParsing() {
+    func testPlaylistPageParsing() throws {
         let json = """
         {"data":{"me":{"libraryV3":{"totalCount":75,"items":[
           {"item":{"__typename":"Playlist","_uri":"spotify:playlist:pl1","data":{"__typename":"Playlist","name":"Road Trip","tracks":{"totalCount":12}}}},
@@ -78,43 +78,45 @@ final class SpotifyWebTests: XCTestCase {
           {"item":{"__typename":"Playlist","_uri":"spotify:playlist:pl2","data":{"__typename":"Playlist","name":"","tracks":{"totalCount":0}}}}
         ]}}}}
         """
-        let root = (try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]) ?? [:]
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let page = SpotifyWebParsers.parsePlaylistPage(root: root)
         XCTAssertEqual(page.items.count, 1)
-        XCTAssertEqual(page.items[0], SpotifyPlaylistSummary(id: "pl1", name: "Road Trip", trackCount: 12))
+        XCTAssertEqual(page.items.first, SpotifyPlaylistSummary(id: "pl1", name: "Road Trip", trackCount: 12))
         XCTAssertEqual(page.total, 75)
         XCTAssertEqual(page.rawCount, 3)
     }
 
-    func testLikedPageParsing() {
+    func testLikedPageParsing() throws {
         let json = """
         {"data":{"me":{"library":{"tracks":{"totalCount":2,"items":[
           {"track":{"_uri":"spotify:track:t1","data":{"name":"Liked Song","trackDuration":{"totalMilliseconds":210000},"artists":{"items":[{"profile":{"name":"Artist A"}},{"profile":{"name":"Artist B"}}]}}}},
           {"track":{"_uri":"spotify:track:t2","data":{"name":"Second Song","duration":{"totalMilliseconds":1000},"artists":{"items":[{"profile":{"name":"Artist C"}}]}}}}
-        ]}}}}
+        ]}}}}}
         """
-        let root = (try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]) ?? [:]
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let page = SpotifyWebParsers.parseLikedPage(root: root)
         XCTAssertEqual(page.items.count, 2)
-        XCTAssertEqual(page.items[0].title, "Liked Song")
-        XCTAssertEqual(page.items[0].artist, "Artist A, Artist B")
-        XCTAssertEqual(page.items[0].durationSeconds, 210, accuracy: 0.01)
-        XCTAssertEqual(page.items[0].searchQuery, "Liked Song Artist A, Artist B")
+        let first = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(first.title, "Liked Song")
+        XCTAssertEqual(first.artist, "Artist A, Artist B")
+        XCTAssertEqual(first.durationSeconds, 210, accuracy: 0.01)
+        XCTAssertEqual(first.searchQuery, "Liked Song Artist A, Artist B")
         XCTAssertEqual(page.total, 2)
     }
 
-    func testPlaylistTrackPageParsing() {
+    func testPlaylistTrackPageParsing() throws {
         let json = """
         {"data":{"playlistV2":{"content":{"totalCount":1,"items":[
           {"itemV2":{"data":{"uri":"spotify:track:p1","name":"Playlist Song","duration":{"totalMilliseconds":180000},"artists":{"items":[{"profile":{"name":"Playlist Artist"}}]}}}},
           {"itemV2":{"data":{"uri":"spotify:track:p2","name":"","duration":{"totalMilliseconds":0},"artists":{"items":[]}}}}
         ]}}}}
         """
-        let root = (try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]) ?? [:]
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let page = SpotifyWebParsers.parseTrackPage(root: root)
         XCTAssertEqual(page.items.count, 1)
-        XCTAssertEqual(page.items[0].title, "Playlist Song")
-        XCTAssertEqual(page.items[0].artist, "Playlist Artist")
+        let first = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(first.title, "Playlist Song")
+        XCTAssertEqual(first.artist, "Playlist Artist")
         XCTAssertEqual(page.total, 1)
         XCTAssertEqual(page.rawCount, 2)
     }
