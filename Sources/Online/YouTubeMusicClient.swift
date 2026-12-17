@@ -87,6 +87,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
     /// Client fallback chain ordered for iOS-native direct `audio/mp4` + HLS support without JS ciphering.
+    /// Only iOS clients are used on iOS; the Android VR client requires a Google account login
+    /// (LOGIN_REQUIRED), so it is excluded to avoid login walls on this platform.
     public static let streamClients: [StreamClientIdentity] = [
         StreamClientIdentity(
             clientName: "IOS",
@@ -99,16 +101,6 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             deviceModel: "iPhone16,2"
         ),
         StreamClientIdentity(
-            clientName: "ANDROID_VR",
-            clientId: "28",
-            clientVersion: "1.65.10",
-            userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            osName: "Android",
-            osVersion: "12L",
-            deviceMake: "Oculus",
-            deviceModel: "Quest 3"
-        ),
-        StreamClientIdentity(
             clientName: "IOS",
             clientId: "5",
             clientVersion: "21.26.4",
@@ -117,16 +109,6 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osVersion: "18.3.2.22D82",
             deviceMake: "Apple",
             deviceModel: "iPhone16,2"
-        ),
-        StreamClientIdentity(
-            clientName: "ANDROID_VR",
-            clientId: "28",
-            clientVersion: "1.43.32",
-            userAgent: "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
-            osName: "Android",
-            osVersion: "12",
-            deviceMake: "Oculus",
-            deviceModel: "Quest 3"
         ),
     ]
 
