@@ -79,6 +79,7 @@ jobs:
           print(udid)
           PY
           )
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
           set -o pipefail
           if ! xcodebuild test \
             -project ReChord.xcodeproj \
@@ -92,6 +93,24 @@ jobs:
             done
             exit 1
           fi
+
+      - name: Launch app and take a screenshot
+        run: |
+          mkdir -p sim-results
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcrun simctl install "$SIM_UDID" build-sim/Build/Products/Debug-iphonesimulator/ReChord.app
+          xcrun simctl launch "$SIM_UDID" com.rechord.ios
+          sleep 15
+          xcrun simctl io "$SIM_UDID" screenshot sim-results/screen.png
+          xcrun simctl spawn "$SIM_UDID" log show --last 1m --predicate 'process == "ReChord"' > sim-results/app.log
+
+      - name: Upload simulator results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios27-simulator-results
+          path: sim-results/
 
       - name: Build unsigned iOS app bundle
         run: |
