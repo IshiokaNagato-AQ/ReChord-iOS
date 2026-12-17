@@ -284,7 +284,7 @@ public enum SpotifyWebParsers {
         var tracks: [SpotifyTrackReference] = []
         var seen = Set<String>()
         for element in rawItems {
-            guard let itemData = dict(dict(element)?["itemV2"]?["data"]),
+            guard let itemData = dict(dict(dict(element)?["itemV2"])?["data"]),
                   let track = makeTrack(from: itemData, uri: string(itemData["uri"]) ?? string(itemData["_uri"])),
                   seen.insert(track.id).inserted
             else {
