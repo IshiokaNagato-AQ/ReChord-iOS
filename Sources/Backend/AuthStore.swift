@@ -4,7 +4,8 @@
 import Foundation
 import Observation
 
-/// Owns the signed-in account and points the music client at the backend.
+/// Owns the signed-in account. Accounts live only on this iPhone in the Keychain,
+/// and the music client talks to YouTube Music directly. No server is needed.
 @MainActor
 @Observable
 public final class AuthStore {
@@ -12,54 +13,54 @@ public final class AuthStore {
     public private(set) var isRestoring: Bool = true
     public private(set) var isBusy: Bool = false
     public private(set) var errorMessage: String?
-    public var serverURLText: String
 
-    private var token: String?
-    private let defaultsKey = "rechord.backendURL"
+    private var accounts: [LocalAccount]
 
     public init() {
-        self.serverURLText = UserDefaults.standard.string(forKey: "rechord.backendURL") ?? "http://127.0.0.1:8787"
-        self.token = KeychainTokenStore.read()
+        self.accounts = LocalAccountStore.loadAccounts()
+        if let id = LocalAccountStore.currentUserID(),
+           let account = accounts.first(where: { $0.id == id }) {
+            self.user = BackendUser(id: account.id, email: account.email, displayName: account.displayName)
+        }
     }
 
     public var isAuthenticated: Bool { user != nil }
 
-    /// Checks a stored token against the backend on launch.
+    /// Finishes the launch check. The saved session was already read from the Keychain in `init`.
     public func restore() async {
         defer { isRestoring = false }
-        guard let savedToken = token,
-              let baseURL = BackendClient.normalizedBaseURL(serverURLText)
-        else {
-            return
-        }
-        do {
-            let response: BackendUserResponse = try await BackendClient.request(
-                baseURL: baseURL,
-                token: savedToken,
-                path: "/api/auth/me"
-            )
-            YouTubeMusicClient.shared.configureBackend(baseURL: baseURL, token: savedToken)
-            user = response.user
-        } catch {
-            KeychainTokenStore.clear()
-            token = nil
-        }
+        YouTubeMusicClient.shared.configureBackend(baseURL: nil, token: nil)
     }
 
     public func login(email: String, password: String) async {
-        await authenticate(
-            path: "/api/auth/login",
-            body: ["email": email, "password": password]
-        )
+        errorMessage = nil
+        let normalized = LocalAuthRules.normalizeEmail(email)
+        guard let account = accounts.first(where: { $0.email == normalized }),
+              LocalAuthRules.verifyPassword(password, account: account)
+        else {
+            errorMessage = "Wrong email or password."
+            return
+        }
+        signIn(account)
     }
 
     public func register(email: String, password: String, displayName: String) async {
-        var body: [String: Any] = ["email": email, "password": password]
-        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedName.isEmpty {
-            body["displayName"] = trimmedName
+        errorMessage = nil
+        let normalized = LocalAuthRules.normalizeEmail(email)
+        if let problem = LocalAuthRules.validateRegistration(email: normalized, password: password) {
+            errorMessage = problem
+            return
         }
-        await authenticate(path: "/api/auth/register", body: body)
+        if accounts.contains(where: { $0.email == normalized }) {
+            errorMessage = "An account with this email already exists on this iPhone."
+            return
+        }
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmedName.isEmpty ? String(normalized.split(separator: "@").first ?? "") : String(trimmedName.prefix(60))
+        let account = LocalAuthRules.makeAccount(email: normalized, password: password, displayName: name)
+        accounts.append(account)
+        LocalAccountStore.saveAccounts(accounts)
+        signIn(account)
     }
 
     public func clearError() {
@@ -67,38 +68,15 @@ public final class AuthStore {
     }
 
     public func logout() {
-        KeychainTokenStore.clear()
-        token = nil
+        LocalAccountStore.setCurrentUserID(nil)
         user = nil
         errorMessage = nil
         YouTubeMusicClient.shared.configureBackend(baseURL: nil, token: nil)
     }
 
-    private func authenticate(path: String, body: [String: Any]) async {
-        errorMessage = nil
-        guard let baseURL = BackendClient.normalizedBaseURL(serverURLText) else {
-            errorMessage = BackendError.invalidServerURL.localizedDescription
-            return
-        }
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            let response: BackendAuthResponse = try await BackendClient.request(
-                baseURL: baseURL,
-                token: nil,
-                method: "POST",
-                path: path,
-                body: body
-            )
-            let normalized = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            serverURLText = normalized
-            UserDefaults.standard.set(normalized, forKey: defaultsKey)
-            token = response.token
-            KeychainTokenStore.save(response.token)
-            YouTubeMusicClient.shared.configureBackend(baseURL: baseURL, token: response.token)
-            user = response.user
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+    private func signIn(_ account: LocalAccount) {
+        LocalAccountStore.setCurrentUserID(account.id)
+        user = BackendUser(id: account.id, email: account.email, displayName: account.displayName)
+        YouTubeMusicClient.shared.configureBackend(baseURL: nil, token: nil)
     }
 }

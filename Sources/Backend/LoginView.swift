@@ -64,13 +64,6 @@ struct LoginView: View {
                     .padding(.top, 56)
 
                     VStack(spacing: 14) {
-                        fieldLabel("Server URL")
-                        TextField("http://192.168.1.10:8787", text: Bindable(auth).serverURLText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .textFieldStyle(.roundedBorder)
-
                         fieldLabel("Email")
                         TextField("you@example.com", text: $email)
                             .textInputAutocapitalization(.never)
@@ -120,7 +113,7 @@ struct LoginView: View {
                     .font(.footnote)
                     .disabled(auth.isBusy)
 
-                    Text("The server is the ReChord backend in the `backend` folder. On a phone, use your computer's LAN address, like http://192.168.1.10:8787.")
+                    Text("Your account is saved on this iPhone only. Nothing is sent to a server.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

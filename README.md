@@ -8,18 +8,12 @@ An open-source native SwiftUI audiophile music player for iOS 17+ / iPadOS 17+, 
 >
 > *Upcoming: M3 (12-band EQ, preamp, limiter & ReplayGain DSP) and M4 (Vinyl & Poster skins + synced lyrics).*
 
-## Account & Backend (`backend/`)
-The app now signs in to a self-hosted Node.js backend that serves YouTube Music (home, search, radio, stream proxy) and Spotify link import through authenticated endpoints. Only Node.js 22.5+ is needed; there are no npm dependencies.
+## Account (On-Device)
+The app works fully on the iPhone. No server, computer, or account on a website is needed. Discover, search, radio, streams, and Spotify link import go directly from the app to YouTube Music and Spotify.
 
-1. Start the server on your computer:
-   ```shell
-   cd backend
-   node src/server.js
-   ```
-2. Run the app. On the login screen, enter the server URL (`http://127.0.0.1:8787` in the Simulator; `http://<your-computer-LAN-IP>:8787` on a phone, with the server started as `HOST=0.0.0.0`).
-3. Create an account, then sign in. The Audio tab shows the signed-in account and has a Sign Out button.
+On the login screen, create an account with an email and password (8+ characters). The account is saved only on that iPhone in the Keychain. The Audio tab shows the signed-in account and has a Sign Out button.
 
-See `backend/README.md` for endpoints, environment variables, and deployment notes.
+The `backend/` folder is an optional self-hosted Node.js server. The app does not use it and does not need it.
 
 ## Sideloading (`ReChord-v<version>.ipa`)
 1. Download `ReChord-v<version>.ipa` directly from the **[Releases](https://github.com/Sea8611/ReChord-iOS/releases)** page (or from the release artifact on the latest **Actions** run).

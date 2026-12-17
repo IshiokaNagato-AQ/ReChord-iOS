@@ -19,7 +19,7 @@ When contributing:
 The iOS app requires:
 - **Mac with Xcode**: Xcode 16 or newer (iOS 17.0+ deployment target).
 - **XcodeGen**: install with `brew install xcodegen`.
-- **Node.js**: 24 or newer for the backend in `backend/`.
+- **Node.js** (optional): 24 or newer, only for the backend in `backend/`. The app does not need it.
 
 ## Build and Test Commands
 
@@ -50,7 +50,7 @@ xcodebuild test -project ReChord.xcodeproj -scheme ReChord -configuration Debug 
   -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO
 ```
 
-Run the backend:
+Run the backend (optional):
 
 ```bash
 cd backend

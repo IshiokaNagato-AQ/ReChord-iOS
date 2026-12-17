@@ -25,7 +25,7 @@ struct AudioSettingsView: View {
                             LabeledContent("Name", value: user.displayName)
                         }
                     }
-                    LabeledContent("Server", value: auth.serverURLText)
+                    LabeledContent("Account Storage", value: "On this iPhone")
                     Button(role: .destructive) {
                         playback.stop()
                         auth.logout()
