@@ -2,8 +2,10 @@
 
 An open-source native SwiftUI audiophile music player for iOS 17+ / iPadOS 17+, inspired by [ReChord](https://github.com/dabestakoh/ReChord) (forked from [BitChord](https://github.com/kushagrasinghx/BitChord)) and built for sideloading via **AltStore**, **SideStore**, or **Sideloadly** with a free Apple ID.
 
-> **Current Status: Milestone M0 (Build Pipeline Verification)**
-> This milestone verifies the pinned macOS CI build, unit test execution, unsigned `.ipa` packaging (`ReChord-unsigned.ipa`), and device sideloading before local library, gapless CoreAudio playback, 12-band EQ, ReplayGain, synced lyrics, and Vinyl/Poster skins are implemented.
+> **Current Status: Milestones M1 & M2 (Local Library + Gapless CoreAudio Playback)**
+> Includes Files app folder/file import with persistent security-scoped bookmarks, FLAC/MP3/M4A-ALAC metadata & ReplayGain tag reading, gapless CoreAudio playback with MP3 LAME & AAC `iTunSMPB` encoder delay/padding trimming, background audio, Lock Screen controls, Queue management, and Default Now Playing with live CoreAudio output transparency.
+>
+> *Upcoming: M3 (12-band EQ, preamp, limiter & ReplayGain DSP) and M4 (Vinyl & Poster skins + synced lyrics).*
 
 ## Sideloading (`ReChord-unsigned.ipa`)
 1. Download `ReChord-unsigned.ipa` directly from the **[Releases](https://github.com/IshiokaNagato-AQ/ReChord-iOS/releases)** page (or from the **`ReChord-unsigned-ipa`** artifact on the latest **Actions** run).

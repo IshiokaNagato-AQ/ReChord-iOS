@@ -1,0 +1,72 @@
+// ReChord for iOS/iPadOS — GNU GPL-3.0
+// See LICENSE and NOTICE for full license text and upstream credits.
+
+import SwiftUI
+import UIKit
+
+struct AudioSettingsView: View {
+    let libraryStore: LibraryStore
+    let playback: PlaybackController
+
+    private var appVersion: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "2"
+        return "v\(version) (\(build))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Active CoreAudio Output") {
+                    LabeledContent("Output Route", value: playback.audioSnapshot.routeSummary)
+                    LabeledContent("Actual Sample Rate", value: playback.audioSnapshot.formattedSampleRate)
+                    LabeledContent("Channels", value: playback.audioSnapshot.formattedChannels)
+                    LabeledContent("IO Buffer", value: playback.audioSnapshot.formattedBufferDuration)
+                    Button("Refresh Audio Route") {
+                        playback.refreshAudioSnapshot()
+                    }
+                }
+
+                Section("Imported Folders (\(libraryStore.folders.count))") {
+                    if libraryStore.folders.isEmpty {
+                        Text("No folders linked yet. Import a folder from the Library tab.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(libraryStore.folders) { folder in
+                            HStack {
+                                Label(folder.displayName, systemImage: "folder.fill")
+                                Spacer()
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    libraryStore.removeFolder(folder)
+                                } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                            }
+                        }
+                        Button {
+                            Task { await libraryStore.rescanFolders() }
+                        } label: {
+                            Label("Rescan All Folders", systemImage: "arrow.clockwise")
+                        }
+                    }
+                }
+
+                Section("About & License") {
+                    LabeledContent("Build", value: appVersion)
+                    LabeledContent("Device", value: "\(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
+                    LabeledContent("License", value: "GNU GPL-3.0")
+                    Text("Inspired by ReChord (dabestakoh/ReChord), built on BitChord (kushagrasinghx/BitChord), with credits to Mochy Music and Auris.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Audio & Settings")
+            .safeAreaInset(edge: .bottom) {
+                Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
+            }
+        }
+    }
+}
