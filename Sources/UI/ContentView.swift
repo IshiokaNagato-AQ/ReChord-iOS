@@ -97,7 +97,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("M0 Checklist", systemImage: "checkmark.seal.fill")
                 .font(.headline)
-            statusRow("iOS 17+ native SwiftUI build", passed: true)
+            statusRow("iOS 17–27+ SwiftUI (UIScene lifecycle)", passed: true)
             statusRow("Free Apple ID safe (no paid entitlements)", passed: true)
             statusRow("Background audio mode declared", passed: true)
             statusRow("Files app document support enabled", passed: true)

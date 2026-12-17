@@ -12,9 +12,9 @@ An open-source native SwiftUI audiophile music player for iOS 17+ / iPadOS 17+, 
    - No paid Apple Developer entitlements or TrollStore privileges are required.
 
 ## Build Configuration
-- **Deployment Target:** iOS 17.0+ (iPhone & iPad)
+- **Deployment Target:** iOS 17.0+ (built with iOS 27.2 SDK; compatible with iOS 17–27+ on iPhone & iPad)
 - **Project Generator:** [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`project.yml`)
-- **CI Runner:** Pinned `macos-26` with pinned Xcode `26.6`
+- **CI Runner:** Pinned `xcode-27` with pinned Xcode `27.2`
 
 ## License & Credits
 Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

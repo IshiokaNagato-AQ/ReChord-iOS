@@ -20,13 +20,13 @@ permissions:
   contents: read
 
 env:
-  XCODE_APP: /Applications/Xcode_26.6.app
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  XCODE_APP: /Applications/Xcode_27.2.app
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
 jobs:
   build-and-test:
-    name: Test & Build Unsigned IPA
-    runs-on: macos-26
+    name: Test & Build Unsigned IPA (iOS 27 SDK)
+    runs-on: xcode-27
     timeout-minutes: 30
 
     steps:
@@ -43,27 +43,36 @@ jobs:
       - name: Install XcodeGen and generate Xcode project
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen || true
+          fi
+          if ! xcodegen --version >/dev/null 2>&1; then
+            echo "Falling back to XcodeGen GitHub release binary..."
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.artifactbundle.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+            XCODEGEN_BIN=$(find /tmp/xcodegen -type f -name xcodegen | head -n 1)
+            chmod +x "$XCODEGEN_BIN"
+            sudo ln -sf "$XCODEGEN_BIN" /usr/local/bin/xcodegen
           fi
           xcodegen --version
           xcodegen generate --spec project.yml
 
-      - name: Run unit tests on iOS Simulator
+      - name: Run unit tests on iOS 27 Simulator
         run: |
           SIM_UDID=$(python3 - <<'PY'
           import json, subprocess, sys
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
           candidates = []
           for runtime, devices in data.get("devices", {}).items():
-              if "iOS" not in runtime:
+              if "iOS-27" not in runtime and "iOS" not in runtime:
                   continue
+              is_ios27 = "iOS-27" in runtime
               for d in devices:
                   if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      candidates.append((runtime, d["name"], d["udid"]))
+                      candidates.append((is_ios27, runtime, d["name"], d["udid"]))
           candidates.sort(reverse=True)
           if not candidates:
               sys.exit("No available iPhone simulator found")
-          runtime, name, udid = candidates[0]
+          _, runtime, name, udid = candidates[0]
           print(f"Selected simulator: {name} ({runtime}) [{udid}]", file=sys.stderr)
           print(udid)
           PY
@@ -108,7 +117,7 @@ jobs:
 
           {
             echo "## ReChord-unsigned.ipa"
-            echo "- **Runner:** \`macos-26\`"
+            echo "- **Runner:** \`xcode-27\`"
             echo "- **Xcode:** \`$(xcodebuild -version | tr '\n' ' ')\`"
             echo "- **Size:** \`${IPA_HUMAN}\` (\`${IPA_BYTES}\` bytes)"
             echo "- **SHA-256:** \`${IPA_SHA256}\`"
