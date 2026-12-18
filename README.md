@@ -26,3 +26,4 @@ Full credit to upstream projects:
 - **[BitChord](https://github.com/kushagrasinghx/BitChord)** by Kushagra Singh (`@kushagrasinghx`) and contributors (GPL-3.0)
 - **[Mochy Music](https://github.com/realidkroo/Mochy-Music)** by `@realidkroo` (GPL-3.0)
 - **[Auris](https://github.com/OreoMuncher45/Auris)** by `@OreoMuncher45` (GPL-3.0)
+- **[YumaPlayer](https://github.com/MuwMx/YumaPlayer)** by `@MuwMx` and contributors (GPL-3.0) — Spotify account linking protocol reference and adapted code

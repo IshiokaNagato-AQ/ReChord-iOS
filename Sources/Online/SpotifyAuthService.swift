@@ -1,149 +1,261 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
+// Spotify login flow modeled on YumaPlayer (MuwMx/YumaPlayer, GPL-3.0).
 
 import Foundation
 
-/// Spotify OAuth2 client credentials flow for authorizing access to a user's Spotify account.
-/// Requires a registered Spotify app with a redirect URI configured in the Spotify Developer Dashboard.
-public final class SpotifyAuthService {
+/// Authorization pair sent to Spotify API requests: user access token + Android client token.
+public struct SpotifyAuthorization: Sendable {
+    public let accessToken: String
+    public let clientToken: String
+
+    public init(accessToken: String, clientToken: String) {
+        self.accessToken = accessToken
+        self.clientToken = clientToken
+    }
+}
+
+/// Native Spotify account linking without a developer app.
+/// The user signs in inside the app with an email verification code or password.
+public final class SpotifyAuthService: @unchecked Sendable {
     public static let shared = SpotifyAuthService()
 
-    // These should be configured in the Spotify Developer Dashboard for your app.
-    // Replace with your own values before connecting an account.
-    public static let clientId = "YOUR_SPOTIFY_CLIENT_ID"
-    public static let redirectURI = "rechord://spotify-callback"
-    public static let scopes = "playlist-read-private playlist-read-collaborative user-library-read"
+    private let store = SpotifyTokenStore.shared
+    private let clientTokenClient = SpotifyClientTokenClient()
+    private let login5Client = SpotifyLogin5Client()
+    private let lock = NSLock()
+    private var cachedClientGrant: SpotifyClientTokenGrant?
+    private var cachedLoginGrant: SpotifyLoginGrant?
 
-    private let tokenEndpoint = "https://accounts.spotify.com/api/token"
-    private let authorizeEndpoint = "https://accounts.spotify.com/authorize"
+    private init() {}
 
     public var isAuthenticated: Bool {
-        SpotifyTokenStore.shared.isAuthenticated
+        store.hasCredential || store.validAccessToken != nil
     }
 
-    /// Builds the Spotify Accounts authorization URL for the authorization code flow.
-    public func makeAuthorizationURL(state: String) -> URL? {
-        var components = URLComponents(string: authorizeEndpoint)
-        components?.queryItems = [
-            URLQueryItem(name: "client_id", value: Self.clientId),
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "redirect_uri", value: Self.redirectURI),
-            URLQueryItem(name: "scope", value: Self.scopes),
-            URLQueryItem(name: "state", value: state),
-            URLQueryItem(name: "show_dialog", value: "true"),
-        ]
-        return components?.url
+    /// Spotify username saved from the login credential (used as a fallback account label).
+    public var accountName: String {
+        store.credentialUsername ?? ""
     }
 
-    /// Exchanges an authorization code for an access + refresh token.
-    public func exchangeCode(_ code: String) async throws {
-        guard let url = URL(string: tokenEndpoint) else {
-            throw SpotifyAuthError.invalidTokenEndpoint
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    // MARK: - Session Restore
 
-        let body = [
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": Self.redirectURI,
-            "client_id": Self.clientId,
-        ]
-        request.httpBody = body.map { "\($0.key)=\($0.value)" }.joined(separator: "&").data(using: .utf8)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw SpotifyAuthError.invalidResponse
+    /// Restores a saved session on launch. Refreshes the access token from the saved credential when needed.
+    @discardableResult
+    public func restoreSession() async -> Bool {
+        let login = currentLoginGrant()
+        let client = currentClientGrant()
+        if let login, login.isValid, let client, client.isValid {
+            return true
         }
-        guard (200...299).contains(http.statusCode) else {
-            throw SpotifyAuthError.httpError(http.statusCode)
+        guard let credential = store.storedCredential else {
+            return store.validAccessToken != nil
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SpotifyAuthError.invalidResponse
+        do {
+            let clientGrant = try await ensureClientToken()
+            let grant = try await login5Client.restoreWithCredential(
+                clientToken: clientGrant.token,
+                deviceId: store.deviceId,
+                userAgent: SpotifyAndroidIdentity.userAgent,
+                saved: credential
+            )
+            save(grant: grant, clientToken: clientGrant)
+            return true
+        } catch SpotifyAuthError.notAuthenticated {
+            signOut()
+            return false
+        } catch {
+            // Keep the saved credential on network errors so the user can retry.
+            return store.validAccessToken != nil
         }
-        guard let accessToken = json["access_token"] as? String else {
-            throw SpotifyAuthError.invalidResponse
-        }
-        let refreshToken = json["refresh_token"] as? String
-        let expiresIn = (json["expires_in"] as? Int) ?? 3600
-
-        SpotifyTokenStore.shared.store(accessToken, refreshToken: refreshToken, expiresIn: expiresIn)
     }
 
-    /// Refreshes an expired access token using the stored refresh token.
-    public func refreshAccessToken() async throws {
-        guard let refreshToken = SpotifyTokenStore.shared.currentRefreshToken else {
-            throw SpotifyAuthError.notAuthenticated
-        }
-        guard let url = URL(string: tokenEndpoint) else {
-            throw SpotifyAuthError.invalidTokenEndpoint
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    // MARK: - Login
 
-        let body = [
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken,
-            "client_id": Self.clientId,
-        ]
-        request.httpBody = body.map { "\($0.key)=\($0.value)" }.joined(separator: "&").data(using: .utf8)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw SpotifyAuthError.invalidResponse
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw SpotifyAuthError.httpError(http.statusCode)
-        }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SpotifyAuthError.invalidResponse
-        }
-        guard let accessToken = json["access_token"] as? String else {
-            throw SpotifyAuthError.invalidResponse
-        }
-        let newRefreshToken = json["refresh_token"] as? String ?? refreshToken
-        let expiresIn = (json["expires_in"] as? Int) ?? 3600
-
-        SpotifyTokenStore.shared.store(accessToken, refreshToken: newRefreshToken, expiresIn: expiresIn)
+    /// Signs in with a Spotify email verification code.
+    /// `onCodeChallenge` is called with the number of digits Spotify expects and returns the code.
+    public func loginWithEmailCode(
+        email: String,
+        onCodeChallenge: @escaping (Int) async throws -> String
+    ) async throws {
+        let client = try await ensureClientToken()
+        let grant = try await login5Client.loginWithEmailCode(
+            clientToken: client.token,
+            deviceId: store.deviceId,
+            userAgent: SpotifyAndroidIdentity.userAgent,
+            email: email,
+            onCodeChallenge: onCodeChallenge
+        )
+        save(grant: grant, clientToken: client)
     }
 
-    /// Clears stored tokens (logout).
+    /// Signs in with a Spotify email/username and password.
+    public func loginWithPassword(
+        usernameOrEmail: String,
+        password: String,
+        onCodeChallenge: @escaping (Int) async throws -> String
+    ) async throws {
+        let client = try await ensureClientToken()
+        let grant = try await login5Client.loginWithPassword(
+            clientToken: client.token,
+            deviceId: store.deviceId,
+            userAgent: SpotifyAndroidIdentity.userAgent,
+            usernameOrEmail: usernameOrEmail,
+            password: password,
+            onCodeChallenge: onCodeChallenge
+        )
+        save(grant: grant, clientToken: client)
+    }
+
     public func signOut() {
-        SpotifyTokenStore.shared.clear()
+        lock.lock()
+        cachedClientGrant = nil
+        cachedLoginGrant = nil
+        lock.unlock()
+        store.clearSession()
     }
 
-    /// Ensures a valid access token is available, refreshing if needed.
-    public func ensureValidToken() async throws -> String {
-        if SpotifyTokenStore.shared.isAuthenticated,
-           let token = SpotifyTokenStore.shared.currentAccessToken {
-            return token
+    // MARK: - Authorization for API Requests
+
+    /// Returns a valid access token + client token, refreshing the login grant when expired.
+    public func ensureAuthorization() async throws -> SpotifyAuthorization {
+        if let login = currentLoginGrant(), login.isValid,
+           let client = currentClientGrant(), client.isValid {
+            return SpotifyAuthorization(accessToken: login.accessToken, clientToken: client.token)
+        }
+        if let login = currentLoginGrant(), login.isValid {
+            let client = try await ensureClientToken()
+            return SpotifyAuthorization(accessToken: login.accessToken, clientToken: client.token)
         }
         try await refreshAccessToken()
-        guard let token = SpotifyTokenStore.shared.currentAccessToken else {
+        guard let login = currentLoginGrant(), login.isValid else {
             throw SpotifyAuthError.notAuthenticated
         }
-        return token
+        let client = try await ensureClientToken()
+        return SpotifyAuthorization(accessToken: login.accessToken, clientToken: client.token)
+    }
+
+    public func ensureValidToken() async throws -> String {
+        try await ensureAuthorization().accessToken
+    }
+
+    public func refreshAccessToken() async throws {
+        guard let credential = store.storedCredential else {
+            throw SpotifyAuthError.notAuthenticated
+        }
+        let client = try await ensureClientToken()
+        lock.lock()
+        cachedLoginGrant = nil
+        lock.unlock()
+        let grant = try await login5Client.restoreWithCredential(
+            clientToken: client.token,
+            deviceId: store.deviceId,
+            userAgent: SpotifyAndroidIdentity.userAgent,
+            saved: credential
+        )
+        save(grant: grant, clientToken: client)
+    }
+
+    // MARK: - Private
+
+    private func currentClientGrant() -> SpotifyClientTokenGrant? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cachedClientGrant, cachedClientGrant.isValid {
+            return cachedClientGrant
+        }
+        if let cached = store.cachedClientToken() {
+            let grant = SpotifyClientTokenGrant(token: cached.token, validUntil: cached.expiresAt, domains: [])
+            cachedClientGrant = grant
+            return grant
+        }
+        return nil
+    }
+
+    private func currentLoginGrant() -> SpotifyLoginGrant? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cachedLoginGrant, cachedLoginGrant.isValid {
+            return cachedLoginGrant
+        }
+        if let cached = store.cachedAccessGrant() {
+            let grant = SpotifyLoginGrant(accessToken: cached.token, expiresAt: cached.expiresAt, credential: nil)
+            cachedLoginGrant = grant
+            return grant
+        }
+        return nil
+    }
+
+    private func ensureClientToken() async throws -> SpotifyClientTokenGrant {
+        if let existing = currentClientGrant(), existing.isValid {
+            return existing
+        }
+        let grant = try await clientTokenClient.acquire(deviceId: store.deviceId)
+        lock.lock()
+        cachedClientGrant = grant
+        lock.unlock()
+        store.saveGrants(
+            accessToken: nil,
+            accessExpiresAt: nil,
+            clientToken: grant.token,
+            clientTokenExpiresAt: grant.validUntil,
+            credential: nil
+        )
+        return grant
+    }
+
+    private func save(grant: SpotifyLoginGrant, clientToken: SpotifyClientTokenGrant) {
+        lock.lock()
+        cachedLoginGrant = grant
+        cachedClientGrant = clientToken
+        lock.unlock()
+        store.saveGrants(
+            accessToken: grant.accessToken,
+            accessExpiresAt: grant.expiresAt,
+            clientToken: clientToken.token,
+            clientTokenExpiresAt: clientToken.validUntil,
+            credential: grant.credential
+        )
     }
 }
 
 public enum SpotifyAuthError: Error, LocalizedError {
     case notAuthenticated
-    case invalidTokenEndpoint
-    case invalidResponse
-    case httpError(Int)
+    case invalidCredentials
+    case invalidVerificationCode
+    case noAccount
+    case tooManyAttempts
+    case rateLimited
+    case cancelled
+    case unsupportedChallenge
+    case protocolRefused
+    case server(String)
+    case network(String)
 
     public var errorDescription: String? {
         switch self {
         case .notAuthenticated:
-            return "Not authenticated with Spotify. Connect your account first."
-        case .invalidTokenEndpoint:
-            return "Invalid Spotify token endpoint."
-        case .invalidResponse:
-            return "Spotify returned an invalid response."
-        case .httpError(let code):
-            return "Spotify auth request failed (HTTP \(code))."
+            return "Not connected to Spotify. Sign in first."
+        case .invalidCredentials:
+            return "Invalid Spotify email, username, or password."
+        case .invalidVerificationCode:
+            return "Invalid or expired verification code."
+        case .noAccount:
+            return "No Spotify account found for this email."
+        case .tooManyAttempts:
+            return "Too many attempts. Please try again later."
+        case .rateLimited:
+            return "Spotify rate limited this request. Please try again later."
+        case .cancelled:
+            return "Spotify sign-in was cancelled."
+        case .unsupportedChallenge:
+            return "Spotify requested an extra verification step that is not supported. Try email code sign-in instead."
+        case .protocolRefused:
+            return "Spotify rejected the sign-in protocol version. Please try again."
+        case .server(let message):
+            return message
+        case .network(let message):
+            return "Network error: \(message)"
         }
     }
 }

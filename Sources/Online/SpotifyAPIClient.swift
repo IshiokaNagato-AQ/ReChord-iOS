@@ -2,8 +2,10 @@
 // See LICENSE and NOTICE for full license text and upstream credits.
 
 import Foundation
+import UIKit
 
-/// Authenticated Spotify Web API client for reading the user's playlists and tracks.
+/// Authenticated Spotify API client for reading the user's profile, playlists, and liked songs.
+/// Uses the native login5 access token with Android client headers (no developer app required).
 public final class SpotifyAPIClient {
     public static let shared = SpotifyAPIClient()
 
@@ -14,56 +16,67 @@ public final class SpotifyAPIClient {
         self.session = session
     }
 
-    /// Fetches the current user's playlists (requires `playlist-read-private` scope).
-    public func fetchUserPlaylists(limit: Int = 50) async throws -> [SpotifyPlaylist] {
-        let token = try await SpotifyAuthService.shared.ensureValidToken()
-        var components = URLComponents(string: "\(baseURL)/me/playlists")
-        components?.queryItems = [
-            URLQueryItem(name: "limit", value: String(limit)),
-        ]
-        guard let url = components?.url else {
+    /// Fetches the current user's profile (display name and avatar).
+    public func fetchCurrentUser() async throws -> SpotifyUserProfile {
+        guard let url = URL(string: "\(baseURL)/me") else {
             throw SpotifyAPIError.invalidURL
         }
-        let data = try await authenticatedGet(url: url, token: token)
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let items = root["items"] as? [[String: Any]]
-        else {
+        let data = try await authenticatedGet(url: url)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw SpotifyAPIError.invalidResponse
         }
-        return items.compactMap { SpotifyPlaylist(json: $0) }
+        return SpotifyUserProfile(json: root)
     }
 
-    /// Fetches tracks from a playlist (paginated).
-    public func fetchPlaylistTracks(playlistId: String, limit: Int = 100, offset: Int = 0) async throws -> [SpotifyTrackReference] {
-        let token = try await SpotifyAuthService.shared.ensureValidToken()
-        var components = URLComponents(string: "\(baseURL)/playlists/\(playlistId)/tracks")
-        components?.queryItems = [
-            URLQueryItem(name: "limit", value: String(limit)),
-            URLQueryItem(name: "offset", value: String(offset)),
-            URLQueryItem(name: "fields", value: "items(track(name,artists(name),duration_ms)),next"),
-        ]
-        guard let url = components?.url else {
-            throw SpotifyAPIError.invalidURL
+    /// Fetches the current user's playlists, following pagination up to `maxPlaylists`.
+    public func fetchUserPlaylists(maxPlaylists: Int = 200) async throws -> [SpotifyPlaylist] {
+        let pageSize = 50
+        var all: [SpotifyPlaylist] = []
+        var offset = 0
+        while all.count < maxPlaylists {
+            var components = URLComponents(string: "\(baseURL)/me/playlists")
+            components?.queryItems = [
+                URLQueryItem(name: "limit", value: String(pageSize)),
+                URLQueryItem(name: "offset", value: String(offset)),
+            ]
+            guard let url = components?.url else {
+                throw SpotifyAPIError.invalidURL
+            }
+            let data = try await authenticatedGet(url: url)
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let items = root["items"] as? [[String: Any]]
+            else {
+                throw SpotifyAPIError.invalidResponse
+            }
+            all.append(contentsOf: items.compactMap { SpotifyPlaylist(json: $0) })
+            guard items.count == pageSize, root["next"] is String else { break }
+            offset += pageSize
         }
-        let data = try await authenticatedGet(url: url, token: token)
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let items = root["items"] as? [[String: Any]]
-        else {
-            throw SpotifyAPIError.invalidResponse
-        }
-        return items.compactMap { item in
-            guard let track = item["track"] as? [String: Any],
-                  let name = track["name"] as? String, !name.isEmpty
-            else { return nil }
-            let artists = (track["artists"] as? [[String: Any]])?
-                .compactMap { $0["name"] as? String }
-                .joined(separator: ", ") ?? ""
-            let durationMs = (track["duration_ms"] as? Int) ?? 0
-            return SpotifyTrackReference(
-                id: "\(playlistId)-\(name)",
-                title: name,
-                artist: artists,
-                durationSeconds: Double(durationMs) / 1000.0
+        return Array(all.prefix(maxPlaylists))
+    }
+
+    /// Fetches a page of tracks from a playlist.
+    /// Tries the `/items` endpoint first and falls back to `/tracks` for older accounts.
+    public func fetchPlaylistTracks(
+        playlistId: String,
+        limit: Int = 50,
+        offset: Int = 0
+    ) async throws -> [SpotifyTrackReference] {
+        do {
+            return try await fetchPlaylistPage(
+                endpoint: "items",
+                trackKey: "item",
+                playlistId: playlistId,
+                limit: limit,
+                offset: offset
+            )
+        } catch SpotifyAPIError.httpError(let code) where code == 400 || code == 403 || code == 404 {
+            return try await fetchPlaylistPage(
+                endpoint: "tracks",
+                trackKey: "track",
+                playlistId: playlistId,
+                limit: limit,
+                offset: offset
             )
         }
     }
@@ -72,7 +85,7 @@ public final class SpotifyAPIClient {
     public func fetchAllPlaylistTracks(playlistId: String, maxTracks: Int = 500) async throws -> [SpotifyTrackReference] {
         var allTracks: [SpotifyTrackReference] = []
         var offset = 0
-        let pageSize = 100
+        let pageSize = 50
         while offset < maxTracks {
             let page = try await fetchPlaylistTracks(playlistId: playlistId, limit: pageSize, offset: offset)
             allTracks.append(contentsOf: page)
@@ -82,51 +95,174 @@ public final class SpotifyAPIClient {
         return Array(allTracks.prefix(maxTracks))
     }
 
-    /// Fetches the current user's profile (requires `user-read-private` scope for email, but basic profile works with public scope).
-    public func fetchCurrentUser() async throws -> SpotifyUserProfile {
-        let token = try await SpotifyAuthService.shared.ensureValidToken()
-        guard let url = URL(string: "\(baseURL)/me") else {
+    /// Fetches a page of the user's Liked Songs (`/me/tracks`).
+    public func fetchSavedTracks(limit: Int = 50, offset: Int = 0) async throws -> [SpotifyTrackReference] {
+        var components = URLComponents(string: "\(baseURL)/me/tracks")
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: String(min(limit, 50))),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        guard let url = components?.url else {
             throw SpotifyAPIError.invalidURL
         }
-        let data = try await authenticatedGet(url: url, token: token)
+        let data = try await authenticatedGet(url: url)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["items"] as? [[String: Any]]
+        else {
+            throw SpotifyAPIError.invalidResponse
+        }
+        return items.enumerated().compactMap { index, item in
+            guard let track = (item["track"] as? [String: Any]) ?? (item["item"] as? [String: Any]) else {
+                return nil
+            }
+            return Self.parseTrack(track, idPrefix: "liked", index: offset + index)
+        }
+    }
+
+    /// Total number of Liked Songs for the user.
+    public func fetchSavedTrackCount() async throws -> Int {
+        guard let url = URL(string: "\(baseURL)/me/tracks?limit=1") else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await authenticatedGet(url: url)
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw SpotifyAPIError.invalidResponse
         }
-        return SpotifyUserProfile(json: root)
+        return (root["total"] as? Int) ?? 0
+    }
+
+    /// Fetches all Liked Songs, following pagination up to `maxTracks`.
+    public func fetchAllSavedTracks(maxTracks: Int = 500) async throws -> [SpotifyTrackReference] {
+        var allTracks: [SpotifyTrackReference] = []
+        var offset = 0
+        let pageSize = 50
+        while offset < maxTracks {
+            let page = try await fetchSavedTracks(limit: pageSize, offset: offset)
+            allTracks.append(contentsOf: page)
+            if page.count < pageSize { break }
+            offset += pageSize
+        }
+        return Array(allTracks.prefix(maxTracks))
+    }
+
+    // MARK: - Playlist Page Parsing
+
+    private func fetchPlaylistPage(
+        endpoint: String,
+        trackKey: String,
+        playlistId: String,
+        limit: Int,
+        offset: Int
+    ) async throws -> [SpotifyTrackReference] {
+        let fields = "items(\(trackKey)(name,artists(name),duration_ms,album(images))),next"
+        var components = URLComponents(string: "\(baseURL)/playlists/\(playlistId)/\(endpoint)")
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: String(min(limit, 50))),
+            URLQueryItem(name: "offset", value: String(offset)),
+            URLQueryItem(name: "fields", value: fields),
+        ]
+        guard let url = components?.url else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await authenticatedGet(url: url)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["items"] as? [[String: Any]]
+        else {
+            throw SpotifyAPIError.invalidResponse
+        }
+        return items.enumerated().compactMap { index, item in
+            let track = (item["item"] as? [String: Any]) ?? (item["track"] as? [String: Any])
+            guard let track else { return nil }
+            return Self.parseTrack(track, idPrefix: playlistId, index: offset + index)
+        }
+    }
+
+    private static func parseTrack(_ track: [String: Any], idPrefix: String, index: Int) -> SpotifyTrackReference? {
+        guard let name = track["name"] as? String, !name.isEmpty else { return nil }
+        let artists = (track["artists"] as? [[String: Any]])?
+            .compactMap { $0["name"] as? String }
+            .joined(separator: ", ") ?? ""
+        let durationMs = (track["duration_ms"] as? Int) ?? 0
+        let albumImages = (track["album"] as? [String: Any])?["images"] as? [[String: Any]]
+        let artworkURL = albumImages?.compactMap { $0["url"] as? String }.first
+        return SpotifyTrackReference(
+            id: "\(idPrefix)-\(index)-\(name)",
+            title: name,
+            artist: artists,
+            durationSeconds: Double(durationMs) / 1000.0,
+            artworkURLString: artworkURL
+        )
     }
 
     // MARK: - Private
 
-    private func authenticatedGet(url: URL, token: String) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 15
-
-        let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode == 401 {
-                // Token expired; try once refresh then retry.
+    private func authenticatedGet(url: URL) async throws -> Data {
+        let authorization = try await SpotifyAuthService.shared.ensureAuthorization()
+        let (data, response) = try await sendGet(url: url, authorization: authorization)
+        guard let http = response as? HTTPURLResponse else {
+            return data
+        }
+        if http.statusCode == 401 {
+            do {
                 try await SpotifyAuthService.shared.refreshAccessToken()
-                guard let newToken = SpotifyTokenStore.shared.currentAccessToken else {
+            } catch {
+                throw SpotifyAPIError.unauthorized
+            }
+            let refreshed = try await SpotifyAuthService.shared.ensureAuthorization()
+            let (retryData, retryResponse) = try await sendGet(url: url, authorization: refreshed)
+            if let retryHTTP = retryResponse as? HTTPURLResponse,
+               !(200...299).contains(retryHTTP.statusCode) {
+                if retryHTTP.statusCode == 401 {
                     throw SpotifyAPIError.unauthorized
                 }
-                var retry = URLRequest(url: url)
-                retry.httpMethod = "GET"
-                retry.setValue("Bearer \(newToken)", forHTTPHeaderField: "Authorization")
-                retry.timeoutInterval = 15
-                let (retryData, retryResponse) = try await session.data(for: retry)
-                if let retryHTTP = retryResponse as? HTTPURLResponse,
-                   !(200...299).contains(retryHTTP.statusCode) {
-                    throw SpotifyAPIError.httpError(retryHTTP.statusCode)
-                }
-                return retryData
+                throw SpotifyAPIError.httpError(retryHTTP.statusCode)
             }
-            if !(200...299).contains(http.statusCode) {
-                throw SpotifyAPIError.httpError(http.statusCode)
-            }
+            return retryData
+        }
+        if !(200...299).contains(http.statusCode) {
+            throw SpotifyAPIError.httpError(http.statusCode)
         }
         return data
+    }
+
+    private func sendGet(url: URL, authorization: SpotifyAuthorization) async throws -> (Data, URLResponse) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.setValue("Bearer \(authorization.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(authorization.clientToken, forHTTPHeaderField: "client-token")
+        request.setValue(SpotifyAndroidIdentity.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(SpotifyAndroidIdentity.platform, forHTTPHeaderField: "App-Platform")
+        request.setValue(SpotifyAndroidIdentity.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
+        request.setValue(SpotifyAndroidIdentity.clientId, forHTTPHeaderField: "X-Client-Id")
+        request.setValue(Locale.current.identifier.replacingOccurrences(of: "_", with: "-"), forHTTPHeaderField: "Accept-Language")
+        return try await session.data(for: request)
+    }
+}
+
+public struct SpotifyTrackReference: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let artist: String
+    public let durationSeconds: Double
+    public let artworkURLString: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        title: String,
+        artist: String,
+        durationSeconds: Double = 0,
+        artworkURLString: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.durationSeconds = durationSeconds
+        self.artworkURLString = artworkURLString
+    }
+
+    public var searchQuery: String {
+        "\(title) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -140,13 +276,22 @@ public struct SpotifyPlaylist: Identifiable, Hashable, Sendable {
     public let artworkURLString: String?
     public let artworkImage: UIImage? { nil }
 
-    public init(id: String, name: String, description: String? = nil, trackCount: Int = 0, owner: String = "", isCollaborative: Bool = false) {
+    public init(
+        id: String,
+        name: String,
+        description: String? = nil,
+        trackCount: Int = 0,
+        owner: String = "",
+        isCollaborative: Bool = false,
+        artworkURLString: String? = nil
+    ) {
         self.id = id
         self.name = name
         self.description = description
         self.trackCount = trackCount
         self.owner = owner
         self.isCollaborative = isCollaborative
+        self.artworkURLString = artworkURLString
     }
 
     init?(json: [String: Any]) {
@@ -159,6 +304,8 @@ public struct SpotifyPlaylist: Identifiable, Hashable, Sendable {
         self.trackCount = (json["tracks"] as? [String: Any])?["total"] as? Int ?? 0
         self.owner = (json["owner"] as? [String: Any])?["display_name"] as? String ?? ""
         self.isCollaborative = json["collaborative"] as? Bool ?? false
+        let images = json["images"] as? [[String: Any]]
+        self.artworkURLString = images?.compactMap { $0["url"] as? String }.first
     }
 }
 
@@ -168,6 +315,7 @@ public struct SpotifyUserProfile: Sendable {
     public let email: String?
     public let country: String?
     public let product: String?
+    public let avatarURLString: String?
 
     init(json: [String: Any]) {
         self.id = json["id"] as? String ?? ""
@@ -175,6 +323,8 @@ public struct SpotifyUserProfile: Sendable {
         self.email = json["email"] as? String
         self.country = json["country"] as? String
         self.product = json["product"] as? String
+        let images = json["images"] as? [[String: Any]]
+        self.avatarURLString = images?.compactMap { $0["url"] as? String }.first
     }
 }
 
@@ -191,7 +341,7 @@ public enum SpotifyAPIError: Error, LocalizedError {
         case .invalidResponse:
             return "Spotify API returned an invalid response."
         case .unauthorized:
-            return "Spotify authorization failed. Reconnect your account."
+            return "Spotify authorization failed. Sign in again."
         case .httpError(let code):
             return "Spotify API request failed (HTTP \(code))."
         }
