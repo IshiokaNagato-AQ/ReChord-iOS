@@ -274,7 +274,7 @@ public struct SpotifyPlaylist: Identifiable, Hashable, Sendable {
     public let owner: String
     public let isCollaborative: Bool
     public let artworkURLString: String?
-    public let artworkImage: UIImage? { nil }
+    public var artworkImage: UIImage? { nil }
 
     public init(
         id: String,
