@@ -15,7 +15,7 @@ struct RootView: View {
                         .foregroundStyle(.white)
                 }
             } else if auth.isAuthenticated {
-                ContentView(auth: auth)
+                ContentView()
             } else {
                 LoginView(auth: auth)
             }

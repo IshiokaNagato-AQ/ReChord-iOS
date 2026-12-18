@@ -7,7 +7,6 @@ import UIKit
 struct AudioSettingsView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
-    let auth: AuthStore
     @State private var appLog = AppLog.shared
     @State private var copiedLogs = false
 
@@ -20,22 +19,6 @@ struct AudioSettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Account") {
-                    if let user = auth.user {
-                        LabeledContent("Signed In As", value: user.email)
-                        if !user.displayName.isEmpty {
-                            LabeledContent("Name", value: user.displayName)
-                        }
-                    }
-                    LabeledContent("Account Storage", value: "On this iPhone")
-                    Button(role: .destructive) {
-                        playback.stop()
-                        auth.logout()
-                    } label: {
-                        Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
-                }
-
                 Section("Active CoreAudio Output") {
                     LabeledContent("Output Route", value: playback.audioSnapshot.routeSummary)
                     LabeledContent("Actual Sample Rate", value: playback.audioSnapshot.formattedSampleRate)

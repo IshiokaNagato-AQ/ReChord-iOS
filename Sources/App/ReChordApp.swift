@@ -7,7 +7,7 @@ import SwiftUI
 struct ReChordApp: App {
     var body: some Scene {
         WindowGroup {
-            RootView()
+            ContentView()
                 .preferredColorScheme(.dark)
         }
     }

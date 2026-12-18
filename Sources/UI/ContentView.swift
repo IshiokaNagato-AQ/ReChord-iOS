@@ -18,7 +18,6 @@ final class AppModel {
 }
 
 struct ContentView: View {
-    let auth: AuthStore
     @State private var model = AppModel()
     @State private var showingNowPlaying = false
 
@@ -40,7 +39,7 @@ struct ContentView: View {
                         Label("Queue", systemImage: "list.bullet")
                     }
 
-                AudioSettingsView(libraryStore: model.libraryStore, playback: model.playback, auth: auth)
+                AudioSettingsView(libraryStore: model.libraryStore, playback: model.playback)
                     .tabItem {
                         Label("Audio", systemImage: "hifispeaker.fill")
                     }
@@ -60,6 +59,6 @@ struct ContentView: View {
 }
 
 #Preview {
-    ContentView(auth: AuthStore())
+    ContentView()
         .preferredColorScheme(.dark)
 }
