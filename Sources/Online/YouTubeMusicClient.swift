@@ -68,6 +68,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     private let session: URLSession
     private var backendBaseURL: URL?
     private var backendToken: String?
+    private let visitorLock = NSLock()
+    private var cachedVisitorData: String?
+    private var visitorDataFetchedAt: Date?
 
     /// True when requests are routed through the ReChord account backend.
     public var isUsingBackend: Bool { backendBaseURL != nil }
@@ -312,7 +315,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     // MARK: - Stream Resolution (iOS-Native AAC/M4A or HLS)
 
     /// Probes the stream with a bounded byte range using the exact headers our chunked loader
-    /// will send, rejecting non-2xx responses and HTML error pages.
+    /// will send, rejecting non-2xx responses, HTML error pages, and 1 MB PO-token-capped URLs.
     private func probeStream(_ stream: ResolvedAudioStream) async -> Bool {
         var req = URLRequest(url: stream.url)
         req.httpMethod = "GET"
@@ -321,8 +324,15 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             req.setValue(value, forHTTPHeaderField: key)
         }
         if !stream.isHLS {
-            // Bounded range matching OnlineStreamResourceLoader's chunked requests (never open-ended bytes=0-).
-            req.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+            // If the track is larger than 1 MB, probe past the 1,048,576-byte boundary so we
+            // immediately reject PO-token-capped streams (e.g., IOS without pot=) that 403 after 1 MB.
+            let clen = URLComponents(url: stream.url, resolvingAgainstBaseURL: false)?
+                .queryItems?
+                .first(where: { $0.name == "clen" })?
+                .value
+                .flatMap(Int64.init) ?? 0
+            let probeRange = clen > 1_200_000 ? "bytes=1100000-1104095" : "bytes=0-65535"
+            req.setValue(probeRange, forHTTPHeaderField: "Range")
         }
 
         do {
@@ -388,10 +398,11 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             }
         }
 
-        // 2) On-device client chain
+        // 2) On-device client chain (with fresh YouTube visitorData so VISIONOS & native clients pass bot checks)
+        let visitorData = await fetchVisitorDataIfNeeded()
         for client in Self.streamClients {
             do {
-                let data = try await postPlayer(videoId: videoId, client: client)
+                let data = try await postPlayer(videoId: videoId, client: client, visitorData: visitorData)
                 let candidates = Self.parsePlayerCandidates(data: data, client: client)
                 if !candidates.isEmpty {
                     for stream in candidates {
@@ -500,7 +511,50 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         return data
     }
 
-    private func postPlayer(videoId: String, client: StreamClientIdentity) async throws -> Data {
+    /// Fetches and caches an unauthenticated YouTube `visitorData` token from `/youtubei/v1/visitor_id`.
+    /// Required by `VISIONOS` (and helpful for other clients) to avoid `Sign in to confirm you're not a bot`.
+    private func fetchVisitorDataIfNeeded() async -> String? {
+        visitorLock.lock()
+        let existing = cachedVisitorData
+        let fetchedAt = visitorDataFetchedAt
+        visitorLock.unlock()
+
+        if let existing, let fetchedAt, Date().timeIntervalSince(fetchedAt) < 6 * 3600 {
+            return existing
+        }
+
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false") else {
+            return existing
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["context": webRemixContext()])
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let responseContext = root["responseContext"] as? [String: Any],
+                  let vd = responseContext["visitorData"] as? String, !vd.isEmpty
+            else {
+                return existing
+            }
+            visitorLock.lock()
+            cachedVisitorData = vd
+            visitorDataFetchedAt = Date()
+            visitorLock.unlock()
+            AppLog.log("YT-Stream", "Fetched visitorData (\(vd.prefix(12))...)")
+            return vd
+        } catch {
+            AppLog.log("YT-Stream", "visitorData fetch error: \(error.localizedDescription)")
+            return existing
+        }
+    }
+
+    private func postPlayer(videoId: String, client: StreamClientIdentity, visitorData: String?) async throws -> Data {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
             throw YouTubeMusicError.invalidResponse
         }
@@ -511,6 +565,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             "hl": locale.language.languageCode?.identifier ?? "en",
             "gl": locale.region?.identifier ?? "US",
         ]
+        if let visitorData, !visitorData.isEmpty { clientDict["visitorData"] = visitorData }
         if let osName = client.osName { clientDict["osName"] = osName }
         if let osVersion = client.osVersion { clientDict["osVersion"] = osVersion }
         if let make = client.deviceMake { clientDict["deviceMake"] = make }
@@ -531,6 +586,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        if let visitorData, !visitorData.isEmpty {
+            request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await session.data(for: request)
