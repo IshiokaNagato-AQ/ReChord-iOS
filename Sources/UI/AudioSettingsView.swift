@@ -54,6 +54,14 @@ struct AudioSettingsView: View {
                     }
                 }
 
+                Section("Diagnostics") {
+                    NavigationLink {
+                        DiagnosticsLogView()
+                    } label: {
+                        Label("Backend Logs", systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+
                 Section("About & License") {
                     LabeledContent("Build", value: appVersion)
                     LabeledContent("Device", value: "\(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")

@@ -38,6 +38,15 @@ public final class PlaybackController {
     private let onlinePlayer = AVPlayer()
     private var isUsingOnlinePlayer = false
     private var onlineEndObserver: NSObjectProtocol?
+    private var onlineFailObserver: NSObjectProtocol?
+    private var onlineStallObserver: NSObjectProtocol?
+    private var onlineStatusObservation: NSKeyValueObservation?
+    private var onlineTimeControlObservation: NSKeyValueObservation?
+    private var onlineWatchdogTask: Task<Void, Never>?
+    private var onlineDownloadTask: Task<Void, Never>?
+    private var onlineTempFileURL: URL?
+    private var onlineIsLocalFallback = false
+    private var onlinePlaybackStarted = false
     private var onlineResolveTask: Task<Void, Never>?
     private var remoteArtworkCache: [URL: UIImage] = [:]
 
@@ -333,29 +342,31 @@ public final class PlaybackController {
         onlineResolveTask = Task { [weak self] in
             guard let self else { return }
             do {
+                DiagnosticLog.shared.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
                 let stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
                 guard self.generation == expectedGen else { return }
+                DiagnosticLog.shared.log(
+                    "Playback",
+                    "Stream ready: \(stream.mimeType) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")"
+                )
 
                 self.activeStreamInfo = stream
+                if self.engine.isRunning {
+                    self.engine.stop()
+                }
                 self.configureAudioSession(preferredSampleRate: stream.sampleRateHz.map(Double.init))
                 try self.activateSessionIfNeeded()
+                self.logAudioSessionState(label: "online start")
 
-                let asset = AVURLAsset(
-                    url: stream.url,
-                    options: ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
-                )
-                let item = AVPlayerItem(asset: asset)
+                await self.preflightStream(stream)
 
-                self.onlineEndObserver = NotificationCenter.default.addObserver(
-                    forName: .AVPlayerItemDidPlayToEndTime,
-                    object: item,
-                    queue: .main
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.generation == expectedGen else { return }
-                        self.handleOnlineTrackEnded()
-                    }
+                var assetOptions: [String: Any] = [:]
+                if let userAgent = stream.headers["User-Agent"] {
+                    assetOptions[AVURLAssetHTTPUserAgentKey] = userAgent
                 }
+                let asset = AVURLAsset(url: stream.url, options: assetOptions.isEmpty ? nil : assetOptions)
+                let item = AVPlayerItem(asset: asset)
+                self.prepareOnlineItem(item, track: track, expectedGen: expectedGen)
 
                 self.onlinePlayer.replaceCurrentItem(with: item)
                 if seekSeconds > 0 {
@@ -365,17 +376,223 @@ public final class PlaybackController {
 
                 self.isLoadingStream = false
                 if autoPlay {
+                    self.onlinePlayer.isMuted = false
+                    self.onlinePlayer.volume = 1.0
                     self.onlinePlayer.play()
                     self.isPlaying = true
+                    self.scheduleOnlineWatchdog(track: track, expectedGen: expectedGen)
                 }
                 self.refreshAudioSnapshot()
                 self.updateNowPlayingInfo()
                 self.fetchRemoteArtworkIfNeeded(for: track, expectedGen: expectedGen)
             } catch {
+                DiagnosticLog.shared.log("Playback", "Online playback error for videoId=\(videoId): \(error.localizedDescription)")
                 guard self.generation == expectedGen else { return }
                 self.isLoadingStream = false
                 self.isPlaying = false
                 self.playbackError = error.localizedDescription
+            }
+        }
+    }
+
+    private func logAudioSessionState(label: String) {
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs
+            .map { "\($0.portType.rawValue):\($0.portName)" }
+            .joined(separator: ",")
+        DiagnosticLog.shared.log(
+            "Audio",
+            "\(label): category=\(session.category.rawValue) sampleRate=\(session.sampleRate) outputs=[\(outputs)] outputVolume=\(session.outputVolume) playerVolume=\(onlinePlayer.volume) muted=\(onlinePlayer.isMuted)"
+        )
+    }
+
+    private func preflightStream(_ stream: ResolvedAudioStream) async {
+        var request = URLRequest(url: stream.url)
+        request.timeoutInterval = 10
+        request.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        for (key, value) in stream.headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let http = response as? HTTPURLResponse
+            let contentType = http?.value(forHTTPHeaderField: "Content-Type") ?? "-"
+            let contentRange = http?.value(forHTTPHeaderField: "Content-Range") ?? "-"
+            DiagnosticLog.shared.log(
+                "YT-Stream",
+                "Preflight HTTP \(http?.statusCode ?? 0) bytes=\(data.count) type=\(contentType) range=\(contentRange) host=\(response.url?.host ?? "-")"
+            )
+        } catch {
+            DiagnosticLog.shared.log("YT-Stream", "Preflight failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func prepareOnlineItem(_ item: AVPlayerItem, track: Track, expectedGen: UInt64) {
+        removeOnlineObservers()
+
+        onlineEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == expectedGen else { return }
+                self.handleOnlineTrackEnded()
+            }
+        }
+
+        onlineFailObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            let underlying = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let message = underlying?.localizedDescription ?? "unknown AVPlayer error"
+            DiagnosticLog.shared.log("Playback", "AVPlayer failed to play \"\(track.title)\": \(message)")
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == expectedGen else { return }
+                self.isLoadingStream = false
+                self.isPlaying = false
+                self.playbackError = "Playback failed: \(message)"
+            }
+        }
+
+        onlineStallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { _ in
+            DiagnosticLog.shared.log("Playback", "AVPlayer stalled on \"\(track.title)\"")
+        }
+
+        onlineStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            let status = item.status
+            let errorDescription = item.error?.localizedDescription ?? "none"
+            let logEvent = item.errorLog()?.events.last
+            let logText = logEvent.map { "\($0.errorDomain) \($0.errorStatusCode) \($0.errorComment ?? "")" } ?? "none"
+            DiagnosticLog.shared.log("Playback", "AVPlayerItem status=\(status.rawValue) error=\(errorDescription) errorLog=\(logText)")
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == expectedGen, status == .failed else { return }
+                if self.onlineIsLocalFallback {
+                    self.isLoadingStream = false
+                    self.isPlaying = false
+                    self.playbackError = "Playback failed: \(errorDescription)"
+                } else {
+                    DiagnosticLog.shared.log("Playback", "Streaming URL failed; downloading audio locally for \"\(track.title)\"")
+                    self.startDownloadFallback(track: track, expectedGen: expectedGen)
+                }
+            }
+        }
+
+        onlineTimeControlObservation = onlinePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let status = player.timeControlStatus
+            let reason = player.reasonForWaitingToPlay?.rawValue ?? "none"
+            DiagnosticLog.shared.log("Playback", "AVPlayer timeControl=\(status.rawValue) waitReason=\(reason)")
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == expectedGen, status == .playing else { return }
+                self.onlinePlaybackStarted = true
+                self.onlineWatchdogTask?.cancel()
+                self.onlineWatchdogTask = nil
+            }
+        }
+    }
+
+    private func removeOnlineObservers() {
+        if let observer = onlineEndObserver {
+            NotificationCenter.default.removeObserver(observer)
+            onlineEndObserver = nil
+        }
+        if let observer = onlineFailObserver {
+            NotificationCenter.default.removeObserver(observer)
+            onlineFailObserver = nil
+        }
+        if let observer = onlineStallObserver {
+            NotificationCenter.default.removeObserver(observer)
+            onlineStallObserver = nil
+        }
+        onlineStatusObservation?.invalidate()
+        onlineStatusObservation = nil
+        onlineTimeControlObservation?.invalidate()
+        onlineTimeControlObservation = nil
+    }
+
+    private func scheduleOnlineWatchdog(track: Track, expectedGen: UInt64) {
+        onlineWatchdogTask?.cancel()
+        onlineWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            guard let self, self.generation == expectedGen else { return }
+            guard !self.onlinePlaybackStarted, !self.onlineIsLocalFallback else { return }
+            let item = self.onlinePlayer.currentItem
+            let status = item?.status.rawValue ?? -1
+            let error = item?.error?.localizedDescription ?? "none"
+            let reason = self.onlinePlayer.reasonForWaitingToPlay?.rawValue ?? "none"
+            DiagnosticLog.shared.log(
+                "Playback",
+                "No playback after 5s (itemStatus=\(status) timeControl=\(self.onlinePlayer.timeControlStatus.rawValue) waitReason=\(reason) error=\(error)); downloading audio locally"
+            )
+            self.startDownloadFallback(track: track, expectedGen: expectedGen)
+        }
+    }
+
+    private func startDownloadFallback(track: Track, expectedGen: UInt64) {
+        guard !onlineIsLocalFallback else { return }
+        guard let stream = activeStreamInfo else { return }
+        onlineIsLocalFallback = true
+        onlineWatchdogTask?.cancel()
+        onlineWatchdogTask = nil
+        let seek = max(0, currentTimeSeconds)
+        DiagnosticLog.shared.log("Playback", "Downloading stream for \"\(track.title)\" (\(stream.mimeType))")
+        onlineDownloadTask?.cancel()
+        onlineDownloadTask = Task { [weak self] in
+            do {
+                var request = URLRequest(url: stream.url)
+                request.timeoutInterval = 60
+                for (key, value) in stream.headers {
+                    request.setValue(value, forHTTPHeaderField: key)
+                }
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let self, self.generation == expectedGen else { return }
+                let http = response as? HTTPURLResponse
+                let statusCode = http?.statusCode ?? 0
+                guard (200...299).contains(statusCode), data.count > 1024 else {
+                    let snippet = String(data: data.prefix(200), encoding: .utf8) ?? ""
+                    DiagnosticLog.shared.log("Playback", "Download failed HTTP \(statusCode) bytes=\(data.count) body=\"\(snippet)\"")
+                    self.isLoadingStream = false
+                    self.isPlaying = false
+                    self.playbackError = "Stream download failed (HTTP \(statusCode))."
+                    return
+                }
+                let fileURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("rechord-\(track.youtubeVideoId ?? "stream").m4a")
+                try data.write(to: fileURL, options: .atomic)
+                if let old = self.onlineTempFileURL, old != fileURL {
+                    try? FileManager.default.removeItem(at: old)
+                }
+                self.onlineTempFileURL = fileURL
+                DiagnosticLog.shared.log("Playback", "Downloaded \(data.count) bytes; playing local file")
+
+                let item = AVPlayerItem(url: fileURL)
+                self.prepareOnlineItem(item, track: track, expectedGen: expectedGen)
+                self.onlinePlayer.replaceCurrentItem(with: item)
+                if seek > 0 {
+                    let target = CMTime(seconds: seek, preferredTimescale: 1000)
+                    await self.onlinePlayer.seek(to: target)
+                }
+                self.isLoadingStream = false
+                self.onlinePlayer.isMuted = false
+                self.onlinePlayer.volume = 1.0
+                self.onlinePlayer.play()
+                self.isPlaying = true
+                self.logAudioSessionState(label: "local fallback play")
+                self.refreshAudioSnapshot()
+                self.updateNowPlayingInfo()
+            } catch {
+                DiagnosticLog.shared.log("Playback", "Download fallback error: \(error.localizedDescription)")
+                guard let self, self.generation == expectedGen else { return }
+                self.isLoadingStream = false
+                self.isPlaying = false
+                self.playbackError = "Playback failed: \(error.localizedDescription)"
             }
         }
     }
@@ -392,12 +609,19 @@ public final class PlaybackController {
     }
 
     private func teardownOnlinePlayer() {
-        if let observer = onlineEndObserver {
-            NotificationCenter.default.removeObserver(observer)
-            onlineEndObserver = nil
-        }
+        removeOnlineObservers()
+        onlineWatchdogTask?.cancel()
+        onlineWatchdogTask = nil
+        onlineDownloadTask?.cancel()
+        onlineDownloadTask = nil
         onlinePlayer.pause()
         onlinePlayer.replaceCurrentItem(with: nil)
+        if let temp = onlineTempFileURL {
+            try? FileManager.default.removeItem(at: temp)
+            onlineTempFileURL = nil
+        }
+        onlineIsLocalFallback = false
+        onlinePlaybackStarted = false
     }
 
     private func fetchRemoteArtworkIfNeeded(for track: Track, expectedGen: UInt64) {
@@ -701,7 +925,12 @@ public final class PlaybackController {
                 try? session.setPreferredSampleRate(preferredSampleRate)
             }
             try session.setActive(true)
+            DiagnosticLog.shared.log(
+                "Audio",
+                "configureAudioSession ok: category=\(session.category.rawValue) sampleRate=\(session.sampleRate)"
+            )
         } catch {
+            DiagnosticLog.shared.log("Audio", "configureAudioSession failed: \(error.localizedDescription)")
             playbackError = error.localizedDescription
         }
         refreshAudioSnapshot()

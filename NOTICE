@@ -45,8 +45,23 @@ Original inspiration for ReChord's Audio Fidelity UI and startup optimization
 concepts.
 
 ================================================================================
+YumaPlayer — GNU GPL-3.0 (Protocol Reference / Adapted Code)
+================================================================================
+Source:    https://github.com/MuwMx/YumaPlayer
+Author:    MuwMix (@MuwMx) and contributors
+License:   GNU General Public License v3.0 (GPL-3.0)
+
+The Spotify account linking in this port (Android client-token request, login5
+email-code/password sign-in, protobuf helpers, and Hashcash solver) is adapted
+to Swift from YumaPlayer's Spotify authentication modules, including work
+credited by YumaPlayer to ArchiveTune (@Rukamori, GPL-3.0).
+
+The internal Spotify library fallback (spclient rootlist, collection v2 paging,
+and extended-metadata hydration for playlists and Liked Songs) is adapted to
+Swift from YumaPlayer's Spotify library query modules (GPL-3.0).
+
+================================================================================
 Milestone M0 Provenance Note
 ================================================================================
-Milestone M0 contains only clean-room SwiftUI scaffolding, XcodeGen project
-configuration, unit tests, and CI build workflows. No AGPL-3.0 or LGPL code or
-third-party binaries are included.
+No AGPL-3.0 or LGPL code or third-party binaries are included. All adapted
+GPL-3.0 code remains under GPL-3.0 with upstream credits preserved above.
