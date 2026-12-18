@@ -253,7 +253,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             req.setValue(value, forHTTPHeaderField: key)
         }
         if !stream.isHLS {
-            req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+            // Use open-ended Range matching AVPlayer's actual request; googlevideo allows
+            // bytes=0-1 on PO-token-gated IOS URLs but returns HTTP 403 on bytes=0-.
+            req.setValue("bytes=0-", forHTTPHeaderField: "Range")
         }
 
         do {
@@ -322,14 +324,17 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         for client in Self.streamClients {
             do {
                 let data = try await postPlayer(videoId: videoId, client: client)
-                if let stream = Self.parsePlayerResponse(data: data, client: client) {
-                    let host = stream.url.host ?? "-"
-                    AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) candidate → \(stream.mimeType) \(stream.bitrateKbps ?? 0)kbps \(stream.sampleRateHz ?? 0)Hz hls=\(stream.isHLS) host=\(host)")
-                    if await probeStream(stream) {
-                        AppLog.log("YT-Stream", "Selected \(client.clientName) \(client.clientVersion)")
-                        return stream
+                let candidates = Self.parsePlayerCandidates(data: data, client: client)
+                if !candidates.isEmpty {
+                    for stream in candidates {
+                        let host = stream.url.host ?? "-"
+                        AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) candidate → \(stream.mimeType) \(stream.bitrateKbps ?? 0)kbps \(stream.sampleRateHz ?? 0)Hz hls=\(stream.isHLS) host=\(host)")
+                        if await probeStream(stream) {
+                            AppLog.log("YT-Stream", "Selected \(client.clientName) \(client.clientVersion) (hls=\(stream.isHLS))")
+                            return stream
+                        }
+                        lastReason = "\(client.clientName): URL rejected by googlevideo"
                     }
-                    lastReason = "\(client.clientName): URL rejected by googlevideo"
                     continue
                 }
                 if let status = Self.extractPlayabilityReason(data: data) {
@@ -469,11 +474,17 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     // MARK: - Pure JSON Parsers (Unit Tested)
 
     public static func parsePlayerResponse(data: Data, client: StreamClientIdentity) -> ResolvedAudioStream? {
+        parsePlayerCandidates(data: data, client: client).first
+    }
+
+    public static func parsePlayerCandidates(data: Data, client: StreamClientIdentity) -> [ResolvedAudioStream] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let streamingData = root["streamingData"] as? [String: Any]
         else {
-            return nil
+            return []
         }
+
+        var candidates: [ResolvedAudioStream] = []
 
         // 1. Prefer highest-bitrate direct iOS-native audio/mp4 (AAC) adaptive format.
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
@@ -506,14 +517,14 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 }
             }
             if let best = bestAudioMP4?.stream {
-                return best
+                candidates.append(best)
             }
         }
 
         // 2. Fallback to HLS manifest URL (natively supported by iOS AVPlayer, commonly returned by IOS client).
         if let hlsString = streamingData["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hlsString) {
-            return ResolvedAudioStream(
+            candidates.append(ResolvedAudioStream(
                 url: hlsURL,
                 headers: client.mediaHeaders,
                 mimeType: "application/vnd.apple.mpegurl",
@@ -521,7 +532,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 sampleRateHz: nil,
                 clientName: client.clientName,
                 isHLS: true
-            )
+            ))
         }
 
         // 3. Last resort: progressive mp4 format (muxed audio+video; AVPlayer plays audio cleanly).
@@ -535,7 +546,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     continue
                 }
                 let bitrate = (fmt["bitrate"] as? Int) ?? 0
-                return ResolvedAudioStream(
+                candidates.append(ResolvedAudioStream(
                     url: url,
                     headers: client.mediaHeaders,
                     mimeType: mimeType,
@@ -543,11 +554,12 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     sampleRateHz: nil,
                     clientName: client.clientName,
                     isHLS: false
-                )
+                ))
+                break
             }
         }
 
-        return nil
+        return candidates
     }
 
     public static func extractPlayabilityReason(data: Data) -> String? {
