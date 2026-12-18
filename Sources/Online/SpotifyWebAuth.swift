@@ -368,13 +368,28 @@ public enum SpotifyWebParsers {
     }
 }
 
-/// Receives `/api/token` bodies from the hidden web player.
-final class SpotifyHarvestHandler: NSObject, WKScriptMessageHandler {
+/// Receives `/api/token` bodies from the hidden web player and reports load failures.
+final class SpotifyHarvestHandler: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var continuation: CheckedContinuation<SpotifyHarvestedToken, Error>?
     var onFinish: (() -> Void)?
 
     func start(_ continuation: CheckedContinuation<SpotifyHarvestedToken, Error>) {
         self.continuation = continuation
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failWithNavigationError(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failWithNavigationError(error)
+    }
+
+    private func failWithNavigationError(_ error: Error) {
+        let ns = error as NSError
+        // Cancelled loads happen during normal redirects; ignore them.
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        fail(SpotifyAccountError.webLoginFailed("Could not load Spotify. Check your internet connection and try again."))
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -433,6 +448,13 @@ final class SpotifyWebTokenProvider {
     }
 
     private func harvestViaWebView(cookie: String) async throws -> SpotifyHarvestedToken {
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow })
+        else {
+            throw SpotifyAccountError.webLoginFailed("Could not open a hidden window to finish Spotify login. Try again.")
+        }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         let controller = WKUserContentController()
@@ -464,25 +486,24 @@ final class SpotifyWebTokenProvider {
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: configuration)
         webView.isUserInteractionEnabled = false
         webView.alpha = 0.01
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first(where: { $0.isKeyWindow })
-        window?.addSubview(webView)
+        webView.navigationDelegate = handler
+        window.addSubview(webView)
 
         defer {
+            handler.onFinish = nil
             controller.removeScriptMessageHandler(forName: "spotifyToken")
+            controller.removeAllUserScripts()
+            webView.navigationDelegate = nil
             webView.stopLoading()
             webView.removeFromSuperview()
         }
 
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SpotifyHarvestedToken, Error>) in
             handler.start(continuation)
-            let timeout = Task { @MainActor in
+            let timeout = Task { @MainActor [weak handler] in
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
-                if !Task.isCancelled {
-                    handler.fail(SpotifyAccountError.invalidCallback)
-                }
+                guard !Task.isCancelled else { return }
+                handler?.fail(SpotifyAccountError.webLoginTimeout)
             }
             handler.onFinish = { timeout.cancel() }
             webView.load(URLRequest(url: SpotifyWebSupport.webPlayerURL))

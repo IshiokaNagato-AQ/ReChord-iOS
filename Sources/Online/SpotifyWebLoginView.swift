@@ -8,6 +8,7 @@ import WebKit
 /// once Spotify sends the page back to open.spotify.com.
 struct SpotifyWebLoginView: UIViewRepresentable {
     @Binding var isLoading: Bool
+    @Binding var errorMessage: String?
     let onConnected: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -16,7 +17,8 @@ struct SpotifyWebLoginView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        // Private session: the app keeps only the sp_dc cookie in the Keychain.
+        configuration.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
@@ -59,6 +61,7 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             DispatchQueue.main.async {
                 self.parent.isLoading = true
+                self.parent.errorMessage = nil
             }
         }
 
@@ -85,14 +88,20 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            DispatchQueue.main.async {
-                self.parent.isLoading = false
-            }
+            showFailure(error)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            showFailure(error)
+        }
+
+        private func showFailure(_ error: Error) {
+            let ns = error as NSError
+            // Blocked redirects and cancelled loads are normal; do not show an error for them.
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
             DispatchQueue.main.async {
                 self.parent.isLoading = false
+                self.parent.errorMessage = "Could not load Spotify. Check your internet connection and try again."
             }
         }
     }
@@ -103,20 +112,44 @@ struct SpotifyWebLoginSheet: View {
     let onConnected: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var isLoading = true
+    @State private var errorMessage: String?
+    @State private var reloadID = UUID()
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color(red: 0.07, green: 0.07, blue: 0.07)
                     .ignoresSafeArea()
-                SpotifyWebLoginView(isLoading: $isLoading, onConnected: { cookie in
-                    onConnected(cookie)
-                    dismiss()
-                })
+                SpotifyWebLoginView(
+                    isLoading: $isLoading,
+                    errorMessage: $errorMessage,
+                    onConnected: { cookie in
+                        onConnected(cookie)
+                        dismiss()
+                    }
+                )
+                .id(reloadID)
                 if isLoading {
                     ProgressView("Loading Spotify…")
                         .padding(20)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                if let errorMessage {
+                    VStack(spacing: 12) {
+                        Text(errorMessage)
+                            .font(.callout)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.primary)
+                        Button("Try Again") {
+                            self.errorMessage = nil
+                            isLoading = true
+                            reloadID = UUID()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(20)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(24)
                 }
             }
             .navigationTitle("Connect Spotify")

@@ -27,6 +27,9 @@ public enum SpotifyAccountError: Error, LocalizedError {
     case notConnected
     case http(status: Int, message: String)
     case invalidResponse
+    case webLoginTimeout
+    case webLoginFailed(String)
+    case webSessionExpired
 
     public var errorDescription: String? {
         switch self {
@@ -42,6 +45,12 @@ public enum SpotifyAccountError: Error, LocalizedError {
             return message.isEmpty ? "Spotify returned HTTP \(status)." : message
         case .invalidResponse:
             return "Spotify returned an unreadable response."
+        case .webLoginTimeout:
+            return "Spotify did not finish loading in time. Check your internet connection and try again."
+        case .webLoginFailed(let message):
+            return message
+        case .webSessionExpired:
+            return "Your Spotify login has expired. Disconnect and connect your Spotify account again."
         }
     }
 }
@@ -561,7 +570,9 @@ public final class SpotifyAccountStore {
 
     public func likedTracks() async throws -> [SpotifyTrackReference] {
         if method == .web {
-            return try await SpotifyWebLibrary.likedTracks(headers: try await webAuthorizedHeaders())
+            return try await webLibrary { headers in
+                try await SpotifyWebLibrary.likedTracks(headers: headers)
+            }
         }
         return try await pagedTracks(first: "/v1/me/tracks?limit=50", maxPages: 4)
     }
@@ -586,7 +597,9 @@ public final class SpotifyAccountStore {
 
     public func playlists() async throws -> [SpotifyPlaylistSummary] {
         if method == .web {
-            return try await SpotifyWebLibrary.playlists(headers: try await webAuthorizedHeaders())
+            return try await webLibrary { headers in
+                try await SpotifyWebLibrary.playlists(headers: headers)
+            }
         }
         let data = try await get("/v1/me/playlists?limit=50")
         return SpotifyAPIParsers.playlists(from: data)
@@ -595,7 +608,9 @@ public final class SpotifyAccountStore {
     public func playlistTracks(id: String) async throws -> [SpotifyTrackReference] {
         if method == .web {
             if id == "liked" { return try await likedTracks() }
-            return try await SpotifyWebLibrary.playlistTracks(id: id, headers: try await webAuthorizedHeaders())
+            return try await webLibrary { headers in
+                try await SpotifyWebLibrary.playlistTracks(id: id, headers: headers)
+            }
         }
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         do {
@@ -604,6 +619,16 @@ public final class SpotifyAccountStore {
         } catch SpotifyAccountError.http(let status, _) where status == 404 || status == 400 {
             let data = try await get("/v1/playlists/\(encoded)/tracks?limit=100")
             return SpotifyAPIParsers.tracks(from: data)
+        }
+    }
+
+    /// Runs a web-library call and tries once more with a fresh bearer token when Spotify answers 401.
+    private func webLibrary<T>(_ call: ([String: String]) async throws -> T) async throws -> T {
+        do {
+            return try await call(try await webAuthorizedHeaders())
+        } catch SpotifyAccountError.http(let status, _) where status == 401 {
+            webTokens.invalidate()
+            return try await call(try await webAuthorizedHeaders(forceRefresh: true))
         }
     }
 
@@ -628,6 +653,9 @@ public final class SpotifyAccountStore {
         if (http.statusCode == 401 || http.statusCode == 403), allowRetry {
             webTokens.invalidate()
             return try await webGet(path, allowRetry: false)
+        }
+        if http.statusCode == 401, !allowRetry {
+            throw SpotifyAccountError.webSessionExpired
         }
         guard (200...299).contains(http.statusCode) else {
             let message = SpotifyAPIParsers.errorMessage(from: data) ?? ""
