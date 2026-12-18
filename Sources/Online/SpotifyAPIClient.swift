@@ -240,32 +240,6 @@ public final class SpotifyAPIClient {
     }
 }
 
-public struct SpotifyTrackReference: Identifiable, Equatable, Hashable, Sendable {
-    public let id: String
-    public let title: String
-    public let artist: String
-    public let durationSeconds: Double
-    public let artworkURLString: String?
-
-    public init(
-        id: String = UUID().uuidString,
-        title: String,
-        artist: String,
-        durationSeconds: Double = 0,
-        artworkURLString: String? = nil
-    ) {
-        self.id = id
-        self.title = title
-        self.artist = artist
-        self.durationSeconds = durationSeconds
-        self.artworkURLString = artworkURLString
-    }
-
-    public var searchQuery: String {
-        "\(title) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
 public struct SpotifyPlaylist: Identifiable, Hashable, Sendable {
     public let id: String
     public let name: String
