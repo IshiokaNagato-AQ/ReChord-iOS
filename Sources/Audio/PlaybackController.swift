@@ -38,6 +38,7 @@ public final class PlaybackController {
     private let onlinePlayer = AVPlayer()
     private var isUsingOnlinePlayer = false
     private var onlineEndObserver: NSObjectProtocol?
+    private var onlineFailObserver: NSObjectProtocol?
     private var onlineResolveTask: Task<Void, Never>?
     private var remoteArtworkCache: [URL: UIImage] = [:]
 
@@ -333,8 +334,13 @@ public final class PlaybackController {
         onlineResolveTask = Task { [weak self] in
             guard let self else { return }
             do {
+                DiagnosticLog.shared.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
                 let stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
                 guard self.generation == expectedGen else { return }
+                DiagnosticLog.shared.log(
+                    "Playback",
+                    "Stream ready: \(stream.mimeType) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")"
+                )
 
                 self.activeStreamInfo = stream
                 self.configureAudioSession(preferredSampleRate: stream.sampleRateHz.map(Double.init))
@@ -357,6 +363,25 @@ public final class PlaybackController {
                     }
                 }
 
+                if let oldFail = self.onlineFailObserver {
+                    NotificationCenter.default.removeObserver(oldFail)
+                }
+                self.onlineFailObserver = NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemFailedToPlayToEndTime,
+                    object: item,
+                    queue: .main
+                ) { [weak self] notification in
+                    let underlying = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                    let message = underlying?.localizedDescription ?? "unknown AVPlayer error"
+                    DiagnosticLog.shared.log("Playback", "AVPlayer failed to play \"\(track.title)\": \(message)")
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == expectedGen else { return }
+                        self.isLoadingStream = false
+                        self.isPlaying = false
+                        self.playbackError = "Playback failed: \(message)"
+                    }
+                }
+
                 self.onlinePlayer.replaceCurrentItem(with: item)
                 if seekSeconds > 0 {
                     let target = CMTime(seconds: seekSeconds, preferredTimescale: 1000)
@@ -372,6 +397,7 @@ public final class PlaybackController {
                 self.updateNowPlayingInfo()
                 self.fetchRemoteArtworkIfNeeded(for: track, expectedGen: expectedGen)
             } catch {
+                DiagnosticLog.shared.log("Playback", "Online playback error for videoId=\(videoId): \(error.localizedDescription)")
                 guard self.generation == expectedGen else { return }
                 self.isLoadingStream = false
                 self.isPlaying = false
@@ -395,6 +421,10 @@ public final class PlaybackController {
         if let observer = onlineEndObserver {
             NotificationCenter.default.removeObserver(observer)
             onlineEndObserver = nil
+        }
+        if let observer = onlineFailObserver {
+            NotificationCenter.default.removeObserver(observer)
+            onlineFailObserver = nil
         }
         onlinePlayer.pause()
         onlinePlayer.replaceCurrentItem(with: nil)

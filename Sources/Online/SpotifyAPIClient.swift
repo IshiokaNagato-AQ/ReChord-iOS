@@ -26,8 +26,10 @@ public final class SpotifyAPIClient {
         do {
             return try await fetchCurrentUserREST()
         } catch {
+            DiagnosticLog.shared.log("Spotify-API", "Profile REST failed: \(error.localizedDescription); trying spclient")
             if let username = spclientUsername(),
                let profile = try? await spclient.profile(username: username) {
+                DiagnosticLog.shared.log("Spotify-API", "Profile loaded via spclient")
                 return profile
             }
             throw error
@@ -52,10 +54,14 @@ public final class SpotifyAPIClient {
         do {
             return try await fetchUserPlaylistsREST(maxPlaylists: maxPlaylists)
         } catch {
+            DiagnosticLog.shared.log("Spotify-API", "Playlists REST failed: \(error.localizedDescription); trying spclient")
             if let username = spclientUsername() {
                 do {
-                    return try await spclient.userPlaylists(username: username, maxPlaylists: maxPlaylists)
+                    let result = try await spclient.userPlaylists(username: username, maxPlaylists: maxPlaylists)
+                    DiagnosticLog.shared.log("Spotify-API", "Playlists loaded via spclient: \(result.count)")
+                    return result
                 } catch {
+                    DiagnosticLog.shared.log("Spotify-API", "Playlists spclient failed: \(error.localizedDescription)")
                     // Fall through and report the original Web API error.
                 }
             }
@@ -99,9 +105,13 @@ public final class SpotifyAPIClient {
         do {
             return try await fetchPlaylistTracksREST(playlistId: playlistId, limit: limit, offset: offset)
         } catch {
+            DiagnosticLog.shared.log("Spotify-API", "Playlist tracks REST failed (\(playlistId)): \(error.localizedDescription); trying spclient")
             do {
-                return try await spclient.playlistTracks(playlistId: playlistId, limit: limit, offset: offset)
+                let tracks = try await spclient.playlistTracks(playlistId: playlistId, limit: limit, offset: offset)
+                DiagnosticLog.shared.log("Spotify-API", "Playlist tracks loaded via spclient: \(tracks.count)")
+                return tracks
             } catch {
+                DiagnosticLog.shared.log("Spotify-API", "Playlist tracks spclient failed: \(error.localizedDescription)")
                 throw error
             }
         }
@@ -153,10 +163,14 @@ public final class SpotifyAPIClient {
         do {
             return try await fetchSavedTracksREST(limit: limit, offset: offset)
         } catch {
+            DiagnosticLog.shared.log("Spotify-API", "Liked Songs REST failed: \(error.localizedDescription); trying spclient")
             if let username = spclientUsername() {
                 do {
-                    return try await spclient.savedTracks(username: username, limit: limit, offset: offset)
+                    let tracks = try await spclient.savedTracks(username: username, limit: limit, offset: offset)
+                    DiagnosticLog.shared.log("Spotify-API", "Liked Songs loaded via spclient: \(tracks.count)")
+                    return tracks
                 } catch {
+                    DiagnosticLog.shared.log("Spotify-API", "Liked Songs spclient failed: \(error.localizedDescription)")
                     // Fall through and report the original Web API error.
                 }
             }
@@ -192,11 +206,15 @@ public final class SpotifyAPIClient {
         do {
             return try await fetchSavedTrackCountREST()
         } catch {
+            DiagnosticLog.shared.log("Spotify-API", "Liked Songs count REST failed: \(error.localizedDescription); trying spclient")
             if let username = spclientUsername() {
                 do {
                     let uris = try await spclient.savedTrackURIs(username: username)
-                    return uris.filter { $0.hasPrefix("spotify:track:") }.count
+                    let count = uris.filter { $0.hasPrefix("spotify:track:") }.count
+                    DiagnosticLog.shared.log("Spotify-API", "Liked Songs count loaded via spclient: \(count)")
+                    return count
                 } catch {
+                    DiagnosticLog.shared.log("Spotify-API", "Liked Songs count spclient failed: \(error.localizedDescription)")
                     // Fall through and report the original Web API error.
                 }
             }
@@ -229,10 +247,14 @@ public final class SpotifyAPIClient {
             }
             return Array(allTracks.prefix(maxTracks))
         } catch {
+            DiagnosticLog.shared.log("Spotify-API", "All Liked Songs REST failed: \(error.localizedDescription); trying spclient")
             if let username = spclientUsername() {
                 do {
-                    return try await spclient.hydratedSavedTracks(username: username, maxTracks: maxTracks)
+                    let tracks = try await spclient.hydratedSavedTracks(username: username, maxTracks: maxTracks)
+                    DiagnosticLog.shared.log("Spotify-API", "All Liked Songs loaded via spclient: \(tracks.count)")
+                    return tracks
                 } catch {
+                    DiagnosticLog.shared.log("Spotify-API", "All Liked Songs spclient failed: \(error.localizedDescription)")
                     // Fall through and report the original Web API error.
                 }
             }
@@ -298,9 +320,11 @@ public final class SpotifyAPIClient {
         let authorization = try await SpotifyAuthService.shared.ensureAuthorization()
         let (data, response) = try await sendGet(url: url, authorization: authorization)
         guard let http = response as? HTTPURLResponse else {
+            DiagnosticLog.shared.log("Spotify-API", "GET \(url.path): no HTTP response")
             return data
         }
         if http.statusCode == 401 {
+            DiagnosticLog.shared.log("Spotify-API", "GET \(url.path) HTTP 401; refreshing token")
             do {
                 try await SpotifyAuthService.shared.refreshAccessToken()
             } catch {
@@ -310,16 +334,20 @@ public final class SpotifyAPIClient {
             let (retryData, retryResponse) = try await sendGet(url: url, authorization: refreshed)
             if let retryHTTP = retryResponse as? HTTPURLResponse,
                !(200...299).contains(retryHTTP.statusCode) {
+                DiagnosticLog.shared.log("Spotify-API", "GET \(url.path) retry HTTP \(retryHTTP.statusCode)")
                 if retryHTTP.statusCode == 401 {
                     throw SpotifyAPIError.unauthorized
                 }
                 throw SpotifyAPIError.httpError(retryHTTP.statusCode)
             }
+            DiagnosticLog.shared.log("Spotify-API", "GET \(url.path) HTTP \((retryResponse as? HTTPURLResponse)?.statusCode ?? 0) after refresh")
             return retryData
         }
         if !(200...299).contains(http.statusCode) {
+            DiagnosticLog.shared.log("Spotify-API", "GET \(url.path) HTTP \(http.statusCode)")
             throw SpotifyAPIError.httpError(http.statusCode)
         }
+        DiagnosticLog.shared.log("Spotify-API", "GET \(url.path) HTTP \(http.statusCode) (\(data.count) bytes)")
         return data
     }
 

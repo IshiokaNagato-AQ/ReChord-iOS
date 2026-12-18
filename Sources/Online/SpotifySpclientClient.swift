@@ -42,6 +42,7 @@ final class SpotifySpclientClient {
             throw SpotifyAPIError.invalidURL
         }
         let authorization = try await SpotifyAuthService.shared.ensureAuthorization()
+        DiagnosticLog.shared.log("Spotify-Spclient", "\(method) \(pathWithQuery)")
         let (data, response) = try await perform(
             url: url,
             method: method,
@@ -53,6 +54,7 @@ final class SpotifySpclientClient {
         guard let http = response as? HTTPURLResponse else {
             return data
         }
+        DiagnosticLog.shared.log("Spotify-Spclient", "\(method) \(pathWithQuery) HTTP \(http.statusCode) (\(data.count) bytes)")
         if http.statusCode == 401 {
             do {
                 try await SpotifyAuthService.shared.refreshAccessToken()
@@ -71,6 +73,7 @@ final class SpotifySpclientClient {
             guard let retryHTTP = retryResponse as? HTTPURLResponse else {
                 return retryData
             }
+            DiagnosticLog.shared.log("Spotify-Spclient", "Retry \(method) \(pathWithQuery) HTTP \(retryHTTP.statusCode)")
             if retryHTTP.statusCode == 401 {
                 throw SpotifyAPIError.unauthorized
             }
@@ -80,6 +83,7 @@ final class SpotifySpclientClient {
             return retryData
         }
         if !(200...299).contains(http.statusCode) {
+            DiagnosticLog.shared.log("Spotify-Spclient", "\(method) \(pathWithQuery) failed HTTP \(http.statusCode)")
             throw SpotifyAPIError.httpError(http.statusCode)
         }
         return data

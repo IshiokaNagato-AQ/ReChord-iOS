@@ -206,8 +206,10 @@ struct SpotifyPlaylistDetailView: View {
     private func resolveToOnlineTrack(_ ref: SpotifyTrackReference) async throws -> Track {
         let candidates = try await YouTubeMusicClient.shared.searchSongs(query: ref.searchQuery)
         guard let best = bestMatch(for: ref, in: candidates), let videoId = best.youtubeVideoId else {
+            DiagnosticLog.shared.log("Spotify-Match", "No YouTube Music match for \"\(ref.title)\" by \(ref.artist)")
             throw SpotifyMatchError.noMatch(ref.title)
         }
+        DiagnosticLog.shared.log("Spotify-Match", "\"\(ref.title)\" → \(videoId) (\"\(best.title)\")")
         return Track(
             bookmarkData: Data(),
             relativePath: "spotify://\(playlist.id)/\(ref.id)",

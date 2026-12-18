@@ -78,15 +78,22 @@ public final class SpotifyAuthService: @unchecked Sendable {
         email: String,
         onCodeChallenge: @escaping (Int) async throws -> String
     ) async throws {
-        let client = try await ensureClientToken()
-        let grant = try await login5Client.loginWithEmailCode(
-            clientToken: client.token,
-            deviceId: store.deviceId,
-            userAgent: SpotifyAndroidIdentity.userAgent,
-            email: email,
-            onCodeChallenge: onCodeChallenge
-        )
-        save(grant: grant, clientToken: client)
+        DiagnosticLog.shared.log("Spotify-Auth", "Email code sign-in started")
+        do {
+            let client = try await ensureClientToken()
+            let grant = try await login5Client.loginWithEmailCode(
+                clientToken: client.token,
+                deviceId: store.deviceId,
+                userAgent: SpotifyAndroidIdentity.userAgent,
+                email: email,
+                onCodeChallenge: onCodeChallenge
+            )
+            save(grant: grant, clientToken: client)
+            DiagnosticLog.shared.log("Spotify-Auth", "Email code sign-in succeeded (account=\(grant.username ?? "unknown"))")
+        } catch {
+            DiagnosticLog.shared.log("Spotify-Auth", "Email code sign-in failed: \(error.localizedDescription)")
+            throw error
+        }
     }
 
     /// Signs in with a Spotify email/username and password.
@@ -95,16 +102,23 @@ public final class SpotifyAuthService: @unchecked Sendable {
         password: String,
         onCodeChallenge: @escaping (Int) async throws -> String
     ) async throws {
-        let client = try await ensureClientToken()
-        let grant = try await login5Client.loginWithPassword(
-            clientToken: client.token,
-            deviceId: store.deviceId,
-            userAgent: SpotifyAndroidIdentity.userAgent,
-            usernameOrEmail: usernameOrEmail,
-            password: password,
-            onCodeChallenge: onCodeChallenge
-        )
-        save(grant: grant, clientToken: client)
+        DiagnosticLog.shared.log("Spotify-Auth", "Password sign-in started")
+        do {
+            let client = try await ensureClientToken()
+            let grant = try await login5Client.loginWithPassword(
+                clientToken: client.token,
+                deviceId: store.deviceId,
+                userAgent: SpotifyAndroidIdentity.userAgent,
+                usernameOrEmail: usernameOrEmail,
+                password: password,
+                onCodeChallenge: onCodeChallenge
+            )
+            save(grant: grant, clientToken: client)
+            DiagnosticLog.shared.log("Spotify-Auth", "Password sign-in succeeded (account=\(grant.username ?? "unknown"))")
+        } catch {
+            DiagnosticLog.shared.log("Spotify-Auth", "Password sign-in failed: \(error.localizedDescription)")
+            throw error
+        }
     }
 
     public func signOut() {
@@ -113,6 +127,7 @@ public final class SpotifyAuthService: @unchecked Sendable {
             cachedLoginGrant = nil
         }
         store.clearSession()
+        DiagnosticLog.shared.log("Spotify-Auth", "Signed out")
     }
 
     // MARK: - Authorization for API Requests
@@ -212,6 +227,7 @@ public final class SpotifyAuthService: @unchecked Sendable {
     }
 
     private func save(grant: SpotifyLoginGrant, clientToken: SpotifyClientTokenGrant) {
+        DiagnosticLog.shared.log("Spotify-Auth", "Session saved (account=\(grant.username ?? "unknown"), token valid until \(grant.expiresAt))")
         withLock {
             cachedLoginGrant = grant
             cachedClientGrant = clientToken

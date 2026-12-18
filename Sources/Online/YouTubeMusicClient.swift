@@ -76,6 +76,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         public let osVersion: String?
         public let deviceMake: String?
         public let deviceModel: String?
+        public let androidSdkVersion: Int?
 
         public var mediaHeaders: [String: String] {
             ["User-Agent": userAgent]
@@ -86,10 +87,21 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     public static let webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
-    /// Client fallback chain ordered for iOS-native direct `audio/mp4` + HLS support without JS ciphering.
-    /// Only iOS clients are used on iOS; the Android VR client requires a Google account login
-    /// (LOGIN_REQUIRED), so it is excluded to avoid login walls on this platform.
+    /// Client fallback chain ordered for direct `audio/mp4` (AAC) + HLS support without JS ciphering.
+    /// The ANDROID 20.x client is tried first because the IOS client now often returns SABR-only
+    /// `adaptiveFormats` without direct URLs or an HLS manifest (playability `OK`, but no playable stream).
     public static let streamClients: [StreamClientIdentity] = [
+        StreamClientIdentity(
+            clientName: "ANDROID",
+            clientId: "3",
+            clientVersion: "20.10.38",
+            userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            osName: "Android",
+            osVersion: "14",
+            deviceMake: nil,
+            deviceModel: nil,
+            androidSdkVersion: 34
+        ),
         StreamClientIdentity(
             clientName: "IOS",
             clientId: "5",
@@ -98,7 +110,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osName: "iPhone",
             osVersion: "18.5.22F76",
             deviceMake: "Apple",
-            deviceModel: "iPhone16,2"
+            deviceModel: "iPhone16,2",
+            androidSdkVersion: nil
         ),
         StreamClientIdentity(
             clientName: "IOS",
@@ -108,7 +121,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osName: "iPhone",
             osVersion: "18.3.2.22D82",
             deviceMake: "Apple",
-            deviceModel: "iPhone16,2"
+            deviceModel: "iPhone16,2",
+            androidSdkVersion: nil
         ),
     ]
 
@@ -130,6 +144,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         ]
         let data = try await postWebRemix(endpoint: "search", body: body)
         let songs = Self.parseSearchResponse(data: data)
+        DiagnosticLog.shared.log("YT-API", "Search \"\(trimmed)\": \(songs.count) songs (filtered)")
         if !songs.isEmpty {
             return songs
         }
@@ -139,7 +154,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             "query": trimmed,
         ]
         let broadData = try await postWebRemix(endpoint: "search", body: broadBody)
-        return Self.parseSearchResponse(data: broadData)
+        let broadSongs = Self.parseSearchResponse(data: broadData)
+        DiagnosticLog.shared.log("YT-API", "Search \"\(trimmed)\": \(broadSongs.count) songs (unfiltered fallback)")
+        return broadSongs
     }
 
     /// Loads YouTube Music Home shelves (`FEmusic_home`), falling back to Explore (`FEmusic_explore`).
@@ -178,20 +195,38 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     /// Resolves a direct iOS-playable audio stream (`audio/mp4` AAC or HLS) for `videoId`.
     public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
         var lastReason = "no client succeeded"
+        DiagnosticLog.shared.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients")
         for client in Self.streamClients {
             do {
                 let data = try await postPlayer(videoId: videoId, client: client)
                 if let stream = Self.parsePlayerResponse(data: data, client: client) {
+                    DiagnosticLog.shared.log(
+                        "YT-Stream",
+                        "\(client.clientName) \(client.clientVersion) OK → \(stream.mimeType) \(stream.bitrateKbps.map { "\($0)kbps" } ?? "-") \(stream.sampleRateHz.map { "\($0)Hz" } ?? "-") hls=\(stream.isHLS) host=\(stream.url.host ?? "-")"
+                    )
                     return stream
                 }
-                if let status = Self.extractPlayabilityReason(data: data) {
-                    lastReason = "\(client.clientName): \(status)"
-                }
+                let status = Self.extractPlayabilityReason(data: data) ?? "no playabilityStatus"
+                let hasStreamingData = Self.hasStreamingData(data: data)
+                let detail = hasStreamingData ? "\(status) (no direct URL or HLS in streamingData)" : "\(status) (no streamingData)"
+                DiagnosticLog.shared.log("YT-Stream", "\(client.clientName) \(client.clientVersion) no stream: \(detail)")
+                lastReason = "\(client.clientName): \(detail)"
             } catch {
+                DiagnosticLog.shared.log("YT-Stream", "\(client.clientName) \(client.clientVersion) failed: \(error.localizedDescription)")
                 lastReason = "\(client.clientName): \(error.localizedDescription)"
             }
         }
+        DiagnosticLog.shared.log("YT-Stream", "All clients failed for videoId=\(videoId): \(lastReason)")
         throw YouTubeMusicError.noPlayableStream(lastReason)
+    }
+
+    private static func hasStreamingData(data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let streamingData = root["streamingData"] as? [String: Any]
+        else {
+            return false
+        }
+        return !streamingData.isEmpty
     }
 
     // MARK: - Networking
@@ -227,8 +262,10 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            DiagnosticLog.shared.log("YT-API", "\(endpoint) HTTP \(http.statusCode)")
             throw YouTubeMusicError.httpError(http.statusCode)
         }
+        DiagnosticLog.shared.log("YT-API", "\(endpoint) HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0) (\(data.count) bytes)")
         return data
     }
 
@@ -247,6 +284,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         if let osVersion = client.osVersion { clientDict["osVersion"] = osVersion }
         if let make = client.deviceMake { clientDict["deviceMake"] = make }
         if let model = client.deviceModel { clientDict["deviceModel"] = model }
+        if let sdk = client.androidSdkVersion { clientDict["androidSdkVersion"] = sdk }
 
         let body: [String: Any] = [
             "context": ["client": clientDict],
@@ -262,10 +300,13 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            DiagnosticLog.shared.log("YT-Player", "\(client.clientName) HTTP \(http.statusCode)")
             throw YouTubeMusicError.httpError(http.statusCode)
         }
         return data
