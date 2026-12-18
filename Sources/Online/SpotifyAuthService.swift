@@ -108,10 +108,10 @@ public final class SpotifyAuthService: @unchecked Sendable {
     }
 
     public func signOut() {
-        lock.lock()
-        cachedClientGrant = nil
-        cachedLoginGrant = nil
-        lock.unlock()
+        withLock {
+            cachedClientGrant = nil
+            cachedLoginGrant = nil
+        }
         store.clearSession()
     }
 
@@ -144,9 +144,7 @@ public final class SpotifyAuthService: @unchecked Sendable {
             throw SpotifyAuthError.notAuthenticated
         }
         let client = try await ensureClientToken()
-        lock.lock()
-        cachedLoginGrant = nil
-        lock.unlock()
+        withLock { cachedLoginGrant = nil }
         let grant = try await login5Client.restoreWithCredential(
             clientToken: client.token,
             deviceId: store.deviceId,
@@ -191,9 +189,7 @@ public final class SpotifyAuthService: @unchecked Sendable {
             return existing
         }
         let grant = try await clientTokenClient.acquire(deviceId: store.deviceId)
-        lock.lock()
-        cachedClientGrant = grant
-        lock.unlock()
+        withLock { cachedClientGrant = grant }
         store.saveGrants(
             accessToken: nil,
             accessExpiresAt: nil,
@@ -204,11 +200,17 @@ public final class SpotifyAuthService: @unchecked Sendable {
         return grant
     }
 
-    private func save(grant: SpotifyLoginGrant, clientToken: SpotifyClientTokenGrant) {
+    private func withLock<T>(_ body: () -> T) -> T {
         lock.lock()
-        cachedLoginGrant = grant
-        cachedClientGrant = clientToken
-        lock.unlock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private func save(grant: SpotifyLoginGrant, clientToken: SpotifyClientTokenGrant) {
+        withLock {
+            cachedLoginGrant = grant
+            cachedClientGrant = clientToken
+        }
         store.saveGrants(
             accessToken: grant.accessToken,
             accessExpiresAt: grant.expiresAt,
