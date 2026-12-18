@@ -41,6 +41,7 @@ public final class PlaybackController {
     private var onlineStatusObs: NSKeyValueObservation?
     private var onlineRateObs: NSKeyValueObservation?
     private var onlineFailObserver: NSObjectProtocol?
+    private var onlineResourceLoader: OnlineStreamResourceLoader?
     private var onlineResolveTask: Task<Void, Never>?
     private var remoteArtworkCache: [URL: UIImage] = [:]
 
@@ -345,10 +346,18 @@ public final class PlaybackController {
                 self.configureAudioSession(preferredSampleRate: stream.sampleRateHz.map(Double.init))
                 try self.activateSessionIfNeeded()
 
-                let asset = AVURLAsset(
-                    url: stream.url,
-                    options: ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
-                )
+                let asset: AVURLAsset
+                if stream.isHLS {
+                    var options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
+                    if let ua = stream.headers["User-Agent"] {
+                        options[AVURLAssetHTTPUserAgentKey] = ua
+                    }
+                    asset = AVURLAsset(url: stream.url, options: options)
+                } else {
+                    let loader = OnlineStreamResourceLoader(stream: stream)
+                    self.onlineResourceLoader = loader
+                    asset = loader.makeAsset()
+                }
                 let item = AVPlayerItem(asset: asset)
                 self.observeOnlineItem(item, expectedGen: expectedGen)
 
@@ -493,6 +502,8 @@ public final class PlaybackController {
 
     private func teardownOnlinePlayer() {
         clearOnlineObservers()
+        onlineResourceLoader?.invalidate()
+        onlineResourceLoader = nil
         if let observer = onlineEndObserver {
             NotificationCenter.default.removeObserver(observer)
             onlineEndObserver = nil
