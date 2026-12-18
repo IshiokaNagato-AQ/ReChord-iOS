@@ -8,6 +8,8 @@ struct AudioSettingsView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
     let auth: AuthStore
+    @State private var appLog = AppLog.shared
+    @State private var copiedLogs = false
 
     private var appVersion: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
@@ -68,6 +70,44 @@ struct AudioSettingsView: View {
                         } label: {
                             Label("Rescan All Folders", systemImage: "arrow.clockwise")
                         }
+                    }
+                }
+
+                Section("Diagnostics Log (\(appLog.entries.count))") {
+                    HStack {
+                        Button {
+                            UIPasteboard.general.string = appLog.formattedExport
+                            copiedLogs = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copiedLogs = false
+                            }
+                        } label: {
+                            Label(copiedLogs ? "Copied!" : "Copy Log", systemImage: copiedLogs ? "checkmark" : "doc.on.doc")
+                        }
+                        .disabled(appLog.entries.isEmpty)
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            appLog.clear()
+                        } label: {
+                            Label("Clear", systemImage: "trash")
+                        }
+                        .disabled(appLog.entries.isEmpty)
+                    }
+
+                    if appLog.entries.isEmpty {
+                        Text("No log entries yet. Play a track to record stream and playback diagnostics.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ScrollView(.vertical) {
+                            Text(appLog.entries.joined(separator: "\n"))
+                                .font(.system(.caption2, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 240)
                     }
                 }
 

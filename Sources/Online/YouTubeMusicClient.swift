@@ -263,12 +263,15 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             bytes.task.cancel()
             guard let http = response as? HTTPURLResponse else { return false }
             let ok = (200..<300).contains(http.statusCode)
-            if !ok {
-                print("[YT-Stream] probe \(stream.clientName) failed: HTTP \(http.statusCode)")
+            let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "-"
+            if ok {
+                AppLog.log("YT-Stream", "probe \(stream.clientName) OK: HTTP \(http.statusCode) type=\(contentType)")
+            } else {
+                AppLog.log("YT-Stream", "probe \(stream.clientName) failed: HTTP \(http.statusCode) type=\(contentType)")
             }
             return ok
         } catch {
-            print("[YT-Stream] probe \(stream.clientName) error: \(error.localizedDescription)")
+            AppLog.log("YT-Stream", "probe \(stream.clientName) error: \(error.localizedDescription)")
             return false
         }
     }
@@ -277,6 +280,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     /// Every candidate is probed from this device before being accepted.
     public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
         var lastReason = "no client succeeded"
+        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backendBaseURL != nil))")
 
         // 1) Backend (if configured), only trusted if this device can actually fetch the URL.
         if let baseURL = backendBaseURL {
@@ -299,17 +303,18 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                         isHLS: s.isHLS
                     )
                     if await probeStream(stream) {
-                        print("[YT-Stream] using backend stream (\(s.clientName))")
+                        AppLog.log("YT-Stream", "Using backend stream (\(s.clientName)) \(s.mimeType) hls=\(s.isHLS) host=\(url.host ?? "-")")
                         return stream
                     }
                     lastReason = "backend: \(s.clientName) URL rejected by googlevideo (IP-bound?)"
-                    print("[YT-Stream] \(lastReason), falling back to on-device resolve")
+                    AppLog.log("YT-Stream", "\(lastReason), falling back to on-device resolve")
                 } else {
                     lastReason = "backend: invalid stream URL"
+                    AppLog.log("YT-Stream", lastReason)
                 }
             } catch {
                 lastReason = "backend: \(error.localizedDescription)"
-                print("[YT-Stream] \(lastReason), falling back to on-device resolve")
+                AppLog.log("YT-Stream", "\(lastReason), falling back to on-device resolve")
             }
         }
 
@@ -318,8 +323,10 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             do {
                 let data = try await postPlayer(videoId: videoId, client: client)
                 if let stream = Self.parsePlayerResponse(data: data, client: client) {
+                    let host = stream.url.host ?? "-"
+                    AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) candidate → \(stream.mimeType) \(stream.bitrateKbps ?? 0)kbps \(stream.sampleRateHz ?? 0)Hz hls=\(stream.isHLS) host=\(host)")
                     if await probeStream(stream) {
-                        print("[YT-Stream] using \(client.clientName) \(client.clientVersion)")
+                        AppLog.log("YT-Stream", "Selected \(client.clientName) \(client.clientVersion)")
                         return stream
                     }
                     lastReason = "\(client.clientName): URL rejected by googlevideo"
@@ -327,11 +334,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 }
                 if let status = Self.extractPlayabilityReason(data: data) {
                     lastReason = "\(client.clientName): \(status)"
+                    AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) unplayable: \(status)")
+                } else {
+                    AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) returned no iOS-compatible stream")
                 }
             } catch {
                 lastReason = "\(client.clientName): \(error.localizedDescription)"
+                AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) error: \(error.localizedDescription)")
             }
         }
+        AppLog.log("YT-Stream", "All clients failed for videoId=\(videoId): \(lastReason)")
         throw YouTubeMusicError.noPlayableStream(lastReason)
     }
 

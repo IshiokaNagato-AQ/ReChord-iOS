@@ -335,10 +335,12 @@ public final class PlaybackController {
 
         onlineResolveTask = Task { [weak self] in
             guard let self else { return }
+            AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
             do {
                 let stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
                 guard self.generation == expectedGen else { return }
 
+                AppLog.log("Playback", "Stream ready: \(stream.mimeType) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")")
                 self.activeStreamInfo = stream
                 self.configureAudioSession(preferredSampleRate: stream.sampleRateHz.map(Double.init))
                 try self.activateSessionIfNeeded()
@@ -378,6 +380,7 @@ public final class PlaybackController {
                 self.fetchRemoteArtworkIfNeeded(for: track, expectedGen: expectedGen)
             } catch {
                 guard self.generation == expectedGen else { return }
+                AppLog.log("Playback", "Resolve failed: \(error.localizedDescription)")
                 self.isLoadingStream = false
                 self.isPlaying = false
                 self.playbackError = error.localizedDescription
@@ -407,17 +410,38 @@ public final class PlaybackController {
         }
     }
 
+    private static func describePlayerError(_ error: Error?, errorLog: AVPlayerItemErrorLog?) -> String {
+        var parts: [String] = []
+        if let ns = error as NSError? {
+            parts.append("\(ns.localizedDescription) [\(ns.domain) \(ns.code)]")
+            if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+                parts.append("underlying: \(underlying.localizedDescription) [\(underlying.domain) \(underlying.code)]")
+            }
+        } else {
+            parts.append("Stream failed to load")
+        }
+        if let event = errorLog?.events.last {
+            parts.append("errorLog: status=\(event.errorStatusCode) domain=\(event.errorDomain) comment=\(event.errorComment ?? "-")")
+        }
+        return parts.joined(separator: " | ")
+    }
+
     private func observeOnlineItem(_ item: AVPlayerItem, expectedGen: UInt64) {
         clearOnlineObservers()
 
-        // 1) Item failed to load (403, bad URL, etc.)
+        // 1) Item failed to load (403, bad URL, codec/container error, etc.)
         onlineStatusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            guard item.status == .failed else { return }
-            var message = item.error?.localizedDescription ?? "Stream failed to load"
-            if let event = item.errorLog()?.events.last {
-                message += " (HTTP \(event.errorStatusCode) \(event.errorComment ?? ""))"
+            let statusName: String
+            switch item.status {
+            case .unknown: statusName = "unknown"
+            case .readyToPlay: statusName = "readyToPlay"
+            case .failed: statusName = "failed"
+            @unknown default: statusName = "other"
             }
-            print("[Playback] item failed: \(message)")
+            AppLog.log("Playback", "item.status=\(statusName)")
+            guard item.status == .failed else { return }
+            let message = Self.describePlayerError(item.error, errorLog: item.errorLog())
+            AppLog.log("Playback", "item failed: \(message)")
             Task { @MainActor [weak self] in
                 self?.handleOnlineFailure(message, expectedGen: expectedGen)
             }
@@ -430,8 +454,8 @@ public final class PlaybackController {
             queue: .main
         ) { [weak self] note in
             let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-            let message = error?.localizedDescription ?? "Playback failed mid-stream"
-            print("[Playback] failed to play to end: \(message)")
+            let message = Self.describePlayerError(error, errorLog: (note.object as? AVPlayerItem)?.errorLog())
+            AppLog.log("Playback", "failed to play to end: \(message)")
             Task { @MainActor [weak self] in
                 self?.handleOnlineFailure(message, expectedGen: expectedGen)
             }
@@ -441,9 +465,9 @@ public final class PlaybackController {
         onlineRateObs = onlinePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             let status = player.timeControlStatus
             let reason = player.reasonForWaitingToPlay?.rawValue ?? "-"
-            print("[Playback] timeControlStatus=\(status.rawValue) waitingReason=\(reason)")
+            AppLog.log("Playback", "timeControlStatus=\(status.rawValue) waitingReason=\(reason)")
             Task { @MainActor [weak self] in
-                guard let self, self.generation == expectedGen else { return }
+                guard let self, self.generation == expectedGen, self.playbackError == nil else { return }
                 switch status {
                 case .playing:
                     self.isLoadingStream = false
@@ -460,6 +484,7 @@ public final class PlaybackController {
 
     private func handleOnlineFailure(_ message: String, expectedGen: UInt64) {
         guard generation == expectedGen else { return }
+        clearOnlineObservers()
         isLoadingStream = false
         isPlaying = false
         playbackError = message
