@@ -100,6 +100,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     /// Client fallback chain ordered for iOS-native direct `audio/mp4` + HLS support without JS ciphering.
     public static let streamClients: [StreamClientIdentity] = [
         StreamClientIdentity(
+            clientName: "ANDROID_VR",
+            clientId: "28",
+            clientVersion: "1.65.10",
+            userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            osName: "Android",
+            osVersion: "12L",
+            deviceMake: "Oculus",
+            deviceModel: "Quest 3"
+        ),
+        StreamClientIdentity(
             clientName: "IOS",
             clientId: "5",
             clientVersion: "20.11.6",
@@ -118,16 +128,6 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osVersion: "14",
             deviceMake: "Google",
             deviceModel: "Pixel 8"
-        ),
-        StreamClientIdentity(
-            clientName: "ANDROID_VR",
-            clientId: "28",
-            clientVersion: "1.65.10",
-            userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            osName: "Android",
-            osVersion: "12L",
-            deviceMake: "Oculus",
-            deviceModel: "Quest 3"
         ),
         StreamClientIdentity(
             clientName: "IOS",
@@ -243,36 +243,87 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     // MARK: - Stream Resolution (iOS-Native AAC/M4A or HLS)
 
-    /// Resolves a direct iOS-playable audio stream (`audio/mp4` AAC or HLS) for `videoId`.
-    public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
-        if let baseURL = backendBaseURL {
-            let response: BackendStreamResponse = try await backendRequest(
-                baseURL: baseURL,
-                method: "POST",
-                path: "/api/ytmusic/resolve",
-                body: ["videoId": videoId]
-            )
-            let stream = response.stream
-            guard let url = URL(string: stream.url) else {
-                throw YouTubeMusicError.invalidResponse
-            }
-            return ResolvedAudioStream(
-                url: url,
-                headers: stream.headers,
-                mimeType: stream.mimeType,
-                bitrateKbps: stream.bitrateKbps,
-                sampleRateHz: stream.sampleRateHz,
-                clientName: stream.clientName,
-                isHLS: stream.isHLS
-            )
+    /// Asks googlevideo for 2 bytes using the exact headers AVPlayer will use.
+    /// If this fails, AVPlayer would have failed too.
+    private func probeStream(_ stream: ResolvedAudioStream) async -> Bool {
+        var req = URLRequest(url: stream.url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        for (key, value) in stream.headers {
+            req.setValue(value, forHTTPHeaderField: key)
+        }
+        if !stream.isHLS {
+            req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         }
 
+        do {
+            // .bytes returns as soon as headers arrive; cancel immediately so a server
+            // that ignores Range can't make us download the whole song.
+            let (bytes, response) = try await session.bytes(for: req)
+            bytes.task.cancel()
+            guard let http = response as? HTTPURLResponse else { return false }
+            let ok = (200..<300).contains(http.statusCode)
+            if !ok {
+                print("[YT-Stream] probe \(stream.clientName) failed: HTTP \(http.statusCode)")
+            }
+            return ok
+        } catch {
+            print("[YT-Stream] probe \(stream.clientName) error: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Resolves a direct iOS-playable audio stream (`audio/mp4` AAC or HLS) for `videoId`.
+    /// Every candidate is probed from this device before being accepted.
+    public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
         var lastReason = "no client succeeded"
+
+        // 1) Backend (if configured), only trusted if this device can actually fetch the URL.
+        if let baseURL = backendBaseURL {
+            do {
+                let response: BackendStreamResponse = try await backendRequest(
+                    baseURL: baseURL,
+                    method: "POST",
+                    path: "/api/ytmusic/resolve",
+                    body: ["videoId": videoId]
+                )
+                let s = response.stream
+                if let url = URL(string: s.url) {
+                    let stream = ResolvedAudioStream(
+                        url: url,
+                        headers: s.headers,
+                        mimeType: s.mimeType,
+                        bitrateKbps: s.bitrateKbps,
+                        sampleRateHz: s.sampleRateHz,
+                        clientName: s.clientName,
+                        isHLS: s.isHLS
+                    )
+                    if await probeStream(stream) {
+                        print("[YT-Stream] using backend stream (\(s.clientName))")
+                        return stream
+                    }
+                    lastReason = "backend: \(s.clientName) URL rejected by googlevideo (IP-bound?)"
+                    print("[YT-Stream] \(lastReason), falling back to on-device resolve")
+                } else {
+                    lastReason = "backend: invalid stream URL"
+                }
+            } catch {
+                lastReason = "backend: \(error.localizedDescription)"
+                print("[YT-Stream] \(lastReason), falling back to on-device resolve")
+            }
+        }
+
+        // 2) On-device client chain
         for client in Self.streamClients {
             do {
                 let data = try await postPlayer(videoId: videoId, client: client)
                 if let stream = Self.parsePlayerResponse(data: data, client: client) {
-                    return stream
+                    if await probeStream(stream) {
+                        print("[YT-Stream] using \(client.clientName) \(client.clientVersion)")
+                        return stream
+                    }
+                    lastReason = "\(client.clientName): URL rejected by googlevideo"
+                    continue
                 }
                 if let status = Self.extractPlayabilityReason(data: data) {
                     lastReason = "\(client.clientName): \(status)"

@@ -38,6 +38,9 @@ public final class PlaybackController {
     private let onlinePlayer = AVPlayer()
     private var isUsingOnlinePlayer = false
     private var onlineEndObserver: NSObjectProtocol?
+    private var onlineStatusObs: NSKeyValueObservation?
+    private var onlineRateObs: NSKeyValueObservation?
+    private var onlineFailObserver: NSObjectProtocol?
     private var onlineResolveTask: Task<Void, Never>?
     private var remoteArtworkCache: [URL: UIImage] = [:]
 
@@ -345,6 +348,7 @@ public final class PlaybackController {
                     options: ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
                 )
                 let item = AVPlayerItem(asset: asset)
+                self.observeOnlineItem(item, expectedGen: expectedGen)
 
                 self.onlineEndObserver = NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime,
@@ -363,10 +367,11 @@ public final class PlaybackController {
                     await self.onlinePlayer.seek(to: target)
                 }
 
-                self.isLoadingStream = false
                 if autoPlay {
+                    // isLoadingStream / isPlaying flip in the timeControlStatus observer once audio truly plays
                     self.onlinePlayer.play()
-                    self.isPlaying = true
+                } else {
+                    self.isLoadingStream = false
                 }
                 self.refreshAudioSnapshot()
                 self.updateNowPlayingInfo()
@@ -391,7 +396,78 @@ public final class PlaybackController {
         startCurrentTrack(seekSeconds: 0, autoPlay: true)
     }
 
+    private func clearOnlineObservers() {
+        onlineStatusObs?.invalidate()
+        onlineStatusObs = nil
+        onlineRateObs?.invalidate()
+        onlineRateObs = nil
+        if let observer = onlineFailObserver {
+            NotificationCenter.default.removeObserver(observer)
+            onlineFailObserver = nil
+        }
+    }
+
+    private func observeOnlineItem(_ item: AVPlayerItem, expectedGen: UInt64) {
+        clearOnlineObservers()
+
+        // 1) Item failed to load (403, bad URL, etc.)
+        onlineStatusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            var message = item.error?.localizedDescription ?? "Stream failed to load"
+            if let event = item.errorLog()?.events.last {
+                message += " (HTTP \(event.errorStatusCode) \(event.errorComment ?? ""))"
+            }
+            print("[Playback] item failed: \(message)")
+            Task { @MainActor [weak self] in
+                self?.handleOnlineFailure(message, expectedGen: expectedGen)
+            }
+        }
+
+        // 2) Died mid-stream
+        onlineFailObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let message = error?.localizedDescription ?? "Playback failed mid-stream"
+            print("[Playback] failed to play to end: \(message)")
+            Task { @MainActor [weak self] in
+                self?.handleOnlineFailure(message, expectedGen: expectedGen)
+            }
+        }
+
+        // 3) Only say "playing" when audio is really playing
+        onlineRateObs = onlinePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let status = player.timeControlStatus
+            let reason = player.reasonForWaitingToPlay?.rawValue ?? "-"
+            print("[Playback] timeControlStatus=\(status.rawValue) waitingReason=\(reason)")
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == expectedGen else { return }
+                switch status {
+                case .playing:
+                    self.isLoadingStream = false
+                    self.isPlaying = true
+                    self.updateNowPlayingInfo()
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isLoadingStream = true
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func handleOnlineFailure(_ message: String, expectedGen: UInt64) {
+        guard generation == expectedGen else { return }
+        isLoadingStream = false
+        isPlaying = false
+        playbackError = message
+        updateNowPlayingInfo()
+    }
+
     private func teardownOnlinePlayer() {
+        clearOnlineObservers()
         if let observer = onlineEndObserver {
             NotificationCenter.default.removeObserver(observer)
             onlineEndObserver = nil
