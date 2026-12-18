@@ -56,6 +56,10 @@ email-code/password sign-in, protobuf helpers, and Hashcash solver) is adapted
 to Swift from YumaPlayer's Spotify authentication modules, including work
 credited by YumaPlayer to ArchiveTune (@Rukamori, GPL-3.0).
 
+The internal Spotify library fallback (spclient rootlist, collection v2 paging,
+and extended-metadata hydration for playlists and Liked Songs) is adapted to
+Swift from YumaPlayer's Spotify library query modules (GPL-3.0).
+
 ================================================================================
 Milestone M0 Provenance Note
 ================================================================================

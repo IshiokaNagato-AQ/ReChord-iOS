@@ -4,20 +4,37 @@
 import Foundation
 import UIKit
 
-/// Authenticated Spotify API client for reading the user's profile, playlists, and liked songs.
+/// Authenticated Spotify client for reading the user's profile, playlists, and liked songs.
 /// Uses the native login5 access token with Android client headers (no developer app required).
+/// Tries the public Web API first and falls back to Spotify's internal spclient endpoints
+/// (ported from YumaPlayer) when the Web API rejects the login token.
 public final class SpotifyAPIClient {
     public static let shared = SpotifyAPIClient()
 
     private let baseURL = "https://api.spotify.com/v1"
     private let session: URLSession
+    private let spclient = SpotifySpclientLibrary.shared
 
     public init(session: URLSession = .shared) {
         self.session = session
     }
 
+    // MARK: - Profile
+
     /// Fetches the current user's profile (display name and avatar).
     public func fetchCurrentUser() async throws -> SpotifyUserProfile {
+        do {
+            return try await fetchCurrentUserREST()
+        } catch {
+            if let username = spclientUsername(),
+               let profile = try? await spclient.profile(username: username) {
+                return profile
+            }
+            throw error
+        }
+    }
+
+    private func fetchCurrentUserREST() async throws -> SpotifyUserProfile {
         guard let url = URL(string: "\(baseURL)/me") else {
             throw SpotifyAPIError.invalidURL
         }
@@ -28,8 +45,25 @@ public final class SpotifyAPIClient {
         return SpotifyUserProfile(json: root)
     }
 
+    // MARK: - Playlists
+
     /// Fetches the current user's playlists, following pagination up to `maxPlaylists`.
     public func fetchUserPlaylists(maxPlaylists: Int = 200) async throws -> [SpotifyPlaylist] {
+        do {
+            return try await fetchUserPlaylistsREST(maxPlaylists: maxPlaylists)
+        } catch {
+            if let username = spclientUsername() {
+                do {
+                    return try await spclient.userPlaylists(username: username, maxPlaylists: maxPlaylists)
+                } catch {
+                    // Fall through and report the original Web API error.
+                }
+            }
+            throw error
+        }
+    }
+
+    private func fetchUserPlaylistsREST(maxPlaylists: Int) async throws -> [SpotifyPlaylist] {
         let pageSize = 50
         var all: [SpotifyPlaylist] = []
         var offset = 0
@@ -56,11 +90,27 @@ public final class SpotifyAPIClient {
     }
 
     /// Fetches a page of tracks from a playlist.
-    /// Tries the `/items` endpoint first and falls back to `/tracks` for older accounts.
+    /// Tries the public Web API first, then Spotify's internal playlist endpoint.
     public func fetchPlaylistTracks(
         playlistId: String,
         limit: Int = 50,
         offset: Int = 0
+    ) async throws -> [SpotifyTrackReference] {
+        do {
+            return try await fetchPlaylistTracksREST(playlistId: playlistId, limit: limit, offset: offset)
+        } catch {
+            do {
+                return try await spclient.playlistTracks(playlistId: playlistId, limit: limit, offset: offset)
+            } catch {
+                throw error
+            }
+        }
+    }
+
+    private func fetchPlaylistTracksREST(
+        playlistId: String,
+        limit: Int,
+        offset: Int
     ) async throws -> [SpotifyTrackReference] {
         do {
             return try await fetchPlaylistPage(
@@ -95,8 +145,26 @@ public final class SpotifyAPIClient {
         return Array(allTracks.prefix(maxTracks))
     }
 
-    /// Fetches a page of the user's Liked Songs (`/me/tracks`).
+    // MARK: - Liked Songs
+
+    /// Fetches a page of the user's Liked Songs.
+    /// Tries the public Web API first, then Spotify's internal collection endpoint.
     public func fetchSavedTracks(limit: Int = 50, offset: Int = 0) async throws -> [SpotifyTrackReference] {
+        do {
+            return try await fetchSavedTracksREST(limit: limit, offset: offset)
+        } catch {
+            if let username = spclientUsername() {
+                do {
+                    return try await spclient.savedTracks(username: username, limit: limit, offset: offset)
+                } catch {
+                    // Fall through and report the original Web API error.
+                }
+            }
+            throw error
+        }
+    }
+
+    private func fetchSavedTracksREST(limit: Int, offset: Int) async throws -> [SpotifyTrackReference] {
         var components = URLComponents(string: "\(baseURL)/me/tracks")
         components?.queryItems = [
             URLQueryItem(name: "limit", value: String(min(limit, 50))),
@@ -121,6 +189,22 @@ public final class SpotifyAPIClient {
 
     /// Total number of Liked Songs for the user.
     public func fetchSavedTrackCount() async throws -> Int {
+        do {
+            return try await fetchSavedTrackCountREST()
+        } catch {
+            if let username = spclientUsername() {
+                do {
+                    let uris = try await spclient.savedTrackURIs(username: username)
+                    return uris.filter { $0.hasPrefix("spotify:track:") }.count
+                } catch {
+                    // Fall through and report the original Web API error.
+                }
+            }
+            throw error
+        }
+    }
+
+    private func fetchSavedTrackCountREST() async throws -> Int {
         guard let url = URL(string: "\(baseURL)/me/tracks?limit=1") else {
             throw SpotifyAPIError.invalidURL
         }
@@ -133,19 +217,30 @@ public final class SpotifyAPIClient {
 
     /// Fetches all Liked Songs, following pagination up to `maxTracks`.
     public func fetchAllSavedTracks(maxTracks: Int = 500) async throws -> [SpotifyTrackReference] {
-        var allTracks: [SpotifyTrackReference] = []
-        var offset = 0
-        let pageSize = 50
-        while offset < maxTracks {
-            let page = try await fetchSavedTracks(limit: pageSize, offset: offset)
-            allTracks.append(contentsOf: page)
-            if page.count < pageSize { break }
-            offset += pageSize
+        do {
+            var allTracks: [SpotifyTrackReference] = []
+            var offset = 0
+            let pageSize = 50
+            while offset < maxTracks {
+                let page = try await fetchSavedTracksREST(limit: pageSize, offset: offset)
+                allTracks.append(contentsOf: page)
+                if page.count < pageSize { break }
+                offset += pageSize
+            }
+            return Array(allTracks.prefix(maxTracks))
+        } catch {
+            if let username = spclientUsername() {
+                do {
+                    return try await spclient.hydratedSavedTracks(username: username, maxTracks: maxTracks)
+                } catch {
+                    // Fall through and report the original Web API error.
+                }
+            }
+            throw error
         }
-        return Array(allTracks.prefix(maxTracks))
     }
 
-    // MARK: - Playlist Page Parsing
+    // MARK: - Web API Helpers
 
     private func fetchPlaylistPage(
         endpoint: String,
@@ -194,7 +289,10 @@ public final class SpotifyAPIClient {
         )
     }
 
-    // MARK: - Private
+    private func spclientUsername() -> String? {
+        let name = SpotifyAuthService.shared.accountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
 
     private func authenticatedGet(url: URL) async throws -> Data {
         let authorization = try await SpotifyAuthService.shared.ensureAuthorization()
@@ -290,6 +388,15 @@ public struct SpotifyUserProfile: Sendable {
     public let country: String?
     public let product: String?
     public let avatarURLString: String?
+
+    init(id: String, displayName: String?, avatarURLString: String?) {
+        self.id = id
+        self.displayName = displayName
+        self.email = nil
+        self.country = nil
+        self.product = nil
+        self.avatarURLString = avatarURLString
+    }
 
     init(json: [String: Any]) {
         self.id = json["id"] as? String ?? ""

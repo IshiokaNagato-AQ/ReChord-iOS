@@ -18,6 +18,7 @@ public final class SpotifyTokenStore: @unchecked Sendable {
         var accessExpiresAt: Date?
         var clientToken: String?
         var clientTokenExpiresAt: Date?
+        var username: String?
         var credentialUsername: String?
         var credentialData: Data?
         var deviceId: String?
@@ -51,6 +52,14 @@ public final class SpotifyTokenStore: @unchecked Sendable {
 
     public var credentialUsername: String? {
         withLock { session.credentialUsername }
+    }
+
+    /// Spotify username returned by login5 (used for internal spclient paths).
+    public var username: String? {
+        withLock {
+            if let username = session.username, !username.isEmpty { return username }
+            return session.credentialUsername
+        }
     }
 
     public var hasCredential: Bool {
@@ -103,9 +112,13 @@ public final class SpotifyTokenStore: @unchecked Sendable {
         accessExpiresAt: Date?,
         clientToken: String?,
         clientTokenExpiresAt: Date?,
-        credential: SpotifyStoredCredential?
+        credential: SpotifyStoredCredential?,
+        username: String? = nil
     ) {
         withLock {
+            if let username, !username.isEmpty {
+                session.username = username
+            }
             if let accessToken {
                 session.accessToken = accessToken
             }

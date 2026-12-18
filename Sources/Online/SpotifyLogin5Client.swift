@@ -19,6 +19,7 @@ public struct SpotifyLoginGrant: Sendable {
     public let accessToken: String
     public let expiresAt: Date
     public let credential: SpotifyStoredCredential?
+    public let username: String?
 
     public var isValid: Bool {
         Date() < expiresAt
@@ -281,7 +282,12 @@ final class SpotifyLogin5Client {
         }
         let lifetime = TimeInterval(expiresSec)
         let expiresAt = Date().addingTimeInterval(lifetime - min(30, lifetime / 10))
-        return SpotifyLoginGrant(accessToken: accessToken, expiresAt: expiresAt, credential: credential)
+        return SpotifyLoginGrant(
+            accessToken: accessToken,
+            expiresAt: expiresAt,
+            credential: credential,
+            username: username
+        )
     }
 
     private func mapLoginError(errorCode: Int, method: Int, codeSubmitted: Bool) -> SpotifyAuthError {

@@ -120,6 +120,13 @@ final class SpotifyProto {
         varints[field].map { Int(truncatingIfNeeded: $0) }
     }
 
+    /// ZigZag-decoded signed 32-bit integer (protobuf `sint32`).
+    func sint32(field: Int) -> Int? {
+        guard let value = varints[field] else { return nil }
+        let n = Int(truncatingIfNeeded: value)
+        return (n >> 1) ^ -(n & 1)
+    }
+
     func long(field: Int) -> UInt64? {
         varints[field]
     }

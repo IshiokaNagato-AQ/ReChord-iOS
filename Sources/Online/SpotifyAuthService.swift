@@ -35,7 +35,7 @@ public final class SpotifyAuthService: @unchecked Sendable {
 
     /// Spotify username saved from the login credential (used as a fallback account label).
     public var accountName: String {
-        store.credentialUsername ?? ""
+        store.username ?? ""
     }
 
     // MARK: - Session Restore
@@ -177,7 +177,12 @@ public final class SpotifyAuthService: @unchecked Sendable {
             return cachedLoginGrant
         }
         if let cached = store.cachedAccessGrant() {
-            let grant = SpotifyLoginGrant(accessToken: cached.token, expiresAt: cached.expiresAt, credential: nil)
+            let grant = SpotifyLoginGrant(
+                accessToken: cached.token,
+                expiresAt: cached.expiresAt,
+                credential: nil,
+                username: store.username
+            )
             cachedLoginGrant = grant
             return grant
         }
@@ -216,7 +221,8 @@ public final class SpotifyAuthService: @unchecked Sendable {
             accessExpiresAt: grant.expiresAt,
             clientToken: clientToken.token,
             clientTokenExpiresAt: clientToken.validUntil,
-            credential: grant.credential
+            credential: grant.credential,
+            username: grant.username
         )
     }
 }
