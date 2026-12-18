@@ -87,6 +87,29 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         public let osVersion: String?
         public let deviceMake: String?
         public let deviceModel: String?
+        public let androidSdkVersion: String?
+
+        public init(
+            clientName: String,
+            clientId: String,
+            clientVersion: String,
+            userAgent: String,
+            osName: String? = nil,
+            osVersion: String? = nil,
+            deviceMake: String? = nil,
+            deviceModel: String? = nil,
+            androidSdkVersion: String? = nil
+        ) {
+            self.clientName = clientName
+            self.clientId = clientId
+            self.clientVersion = clientVersion
+            self.userAgent = userAgent
+            self.osName = osName
+            self.osVersion = osVersion
+            self.deviceMake = deviceMake
+            self.deviceModel = deviceModel
+            self.androidSdkVersion = androidSdkVersion
+        }
 
         public var mediaHeaders: [String: String] {
             ["User-Agent": userAgent]
@@ -97,17 +120,48 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     public static let webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
-    /// Client fallback chain ordered for iOS-native direct `audio/mp4` + HLS support without JS ciphering.
+    /// Client fallback chain modeled on YumaPlayer: VISIONOS fast-path first, followed by iOS/iPadOS
+    /// and Android/VR clients for direct iOS-native `audio/mp4` + HLS support without JS ciphering.
     public static let streamClients: [StreamClientIdentity] = [
         StreamClientIdentity(
-            clientName: "ANDROID_VR",
-            clientId: "28",
-            clientVersion: "1.65.10",
-            userAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            osName: "Android",
-            osVersion: "12L",
-            deviceMake: "Oculus",
-            deviceModel: "Quest 3"
+            clientName: "VISIONOS",
+            clientId: "101",
+            clientVersion: "0.1",
+            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            osName: "visionOS",
+            osVersion: "1.3.21O771",
+            deviceMake: "Apple",
+            deviceModel: "RealityDevice14,1"
+        ),
+        StreamClientIdentity(
+            clientName: "IOS",
+            clientId: "5",
+            clientVersion: "19.29.1",
+            userAgent: "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
+            osName: "iPhone",
+            osVersion: "17.5.1.21F90",
+            deviceMake: "Apple",
+            deviceModel: "iPhone16,2"
+        ),
+        StreamClientIdentity(
+            clientName: "IOS_MUSIC",
+            clientId: "26",
+            clientVersion: "7.27.0",
+            userAgent: "com.google.ios.youtubemusic/7.27.0 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
+            osName: "iOS",
+            osVersion: "17.5.1.21F90",
+            deviceMake: "Apple",
+            deviceModel: "iPhone16,2"
+        ),
+        StreamClientIdentity(
+            clientName: "IOS",
+            clientId: "5",
+            clientVersion: "19.22.3",
+            userAgent: "com.google.ios.youtube/19.22.3 (iPad7,6; U; CPU iPadOS 17_7_10 like Mac OS X; en-US)",
+            osName: "iPadOS",
+            osVersion: "17.7.10.21H450",
+            deviceMake: "Apple",
+            deviceModel: "iPad7,6"
         ),
         StreamClientIdentity(
             clientName: "IOS",
@@ -120,24 +174,15 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             deviceModel: "iPhone16,2"
         ),
         StreamClientIdentity(
-            clientName: "ANDROID",
-            clientId: "3",
-            clientVersion: "20.10.38",
-            userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            clientName: "ANDROID_VR",
+            clientId: "28",
+            clientVersion: "1.61.48",
+            userAgent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
             osName: "Android",
-            osVersion: "14",
-            deviceMake: "Google",
-            deviceModel: "Pixel 8"
-        ),
-        StreamClientIdentity(
-            clientName: "IOS",
-            clientId: "5",
-            clientVersion: "21.26.4",
-            userAgent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            osName: "iPhone",
-            osVersion: "18.3.2.22D82",
-            deviceMake: "Apple",
-            deviceModel: "iPhone16,2"
+            osVersion: "12",
+            deviceMake: "Oculus",
+            deviceModel: "Quest 3",
+            androidSdkVersion: "32"
         ),
         StreamClientIdentity(
             clientName: "ANDROID_VR",
@@ -147,7 +192,30 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osName: "Android",
             osVersion: "12",
             deviceMake: "Oculus",
-            deviceModel: "Quest 3"
+            deviceModel: "Quest 3",
+            androidSdkVersion: "32"
+        ),
+        StreamClientIdentity(
+            clientName: "ANDROID_VR",
+            clientId: "28",
+            clientVersion: "1.37",
+            userAgent: "com.google.android.apps.youtube.vr.oculus/1.37 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
+            osName: "Android",
+            osVersion: "12",
+            deviceMake: "Oculus",
+            deviceModel: "Quest 3",
+            androidSdkVersion: "32"
+        ),
+        StreamClientIdentity(
+            clientName: "ANDROID",
+            clientId: "3",
+            clientVersion: "21.10.38",
+            userAgent: "com.google.android.youtube/21.10.38 (Linux; U; Android 15; en_US; Pixel 9 Pro; Build/AP4A.250205.002; Cronet/132.0.6834.79) gzip",
+            osName: "Android",
+            osVersion: "15",
+            deviceMake: "Google",
+            deviceModel: "Pixel 9 Pro",
+            androidSdkVersion: "35"
         ),
     ]
 
@@ -243,8 +311,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     // MARK: - Stream Resolution (iOS-Native AAC/M4A or HLS)
 
-    /// Asks googlevideo for 2 bytes using the exact headers AVPlayer will use.
-    /// If this fails, AVPlayer would have failed too.
+    /// Probes the stream with a bounded byte range using the exact headers our chunked loader
+    /// will send, rejecting non-2xx responses and HTML error pages.
     private func probeStream(_ stream: ResolvedAudioStream) async -> Bool {
         var req = URLRequest(url: stream.url)
         req.httpMethod = "GET"
@@ -253,19 +321,19 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             req.setValue(value, forHTTPHeaderField: key)
         }
         if !stream.isHLS {
-            // Use open-ended Range matching AVPlayer's actual request; googlevideo allows
-            // bytes=0-1 on PO-token-gated IOS URLs but returns HTTP 403 on bytes=0-.
-            req.setValue("bytes=0-", forHTTPHeaderField: "Range")
+            // Bounded range matching OnlineStreamResourceLoader's chunked requests (never open-ended bytes=0-).
+            req.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
         }
 
         do {
-            // .bytes returns as soon as headers arrive; cancel immediately so a server
-            // that ignores Range can't make us download the whole song.
+            // .bytes returns as soon as headers arrive; cancel immediately so we don't buffer extra bytes.
             let (bytes, response) = try await session.bytes(for: req)
             bytes.task.cancel()
             guard let http = response as? HTTPURLResponse else { return false }
-            let ok = (200..<300).contains(http.statusCode)
             let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "-"
+            let lowerType = contentType.lowercased()
+            let isHTML = lowerType.contains("text/html")
+            let ok = (200..<300).contains(http.statusCode) && !isHTML
             if ok {
                 AppLog.log("YT-Stream", "probe \(stream.clientName) OK: HTTP \(http.statusCode) type=\(contentType)")
             } else {
@@ -447,6 +515,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         if let osVersion = client.osVersion { clientDict["osVersion"] = osVersion }
         if let make = client.deviceMake { clientDict["deviceMake"] = make }
         if let model = client.deviceModel { clientDict["deviceModel"] = model }
+        if let sdk = client.androidSdkVersion { clientDict["androidSdkVersion"] = sdk }
 
         let body: [String: Any] = [
             "context": ["client": clientDict],
@@ -471,6 +540,64 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         return data
     }
 
+    // MARK: - Stream URL & Header Normalization (YumaPlayer StreamClientUtils parity)
+
+    /// Patches the `cver` query parameter in a googlevideo URL to match the client version
+    /// used in `/player`, preventing version-mismatch HTTP 403 responses.
+    public static func patchClientVersion(urlString: String, clientVersion: String) -> String {
+        guard urlString.contains("cver="),
+              let regex = try? NSRegularExpression(pattern: "cver=[^&]+")
+        else {
+            return urlString
+        }
+        let range = NSRange(urlString.startIndex..., in: urlString)
+        return regex.stringByReplacingMatches(
+            in: urlString,
+            range: range,
+            withTemplate: "cver=\(clientVersion)"
+        )
+    }
+
+    /// Resolves strict media request headers based on the stream URL's `c` / `cver` query params:
+    /// matches `User-Agent` to the client family/version, and includes `Origin`/`Referer` only
+    /// for web/TV clients (omitting them for native clients like VISIONOS, IOS, and ANDROID_VR).
+    public static func resolvedMediaHeaders(for url: URL, fallbackClient: StreamClientIdentity) -> [String: String] {
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let cParam = comps?.queryItems?.first(where: { $0.name == "c" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        let cverParam = comps?.queryItems?.first(where: { $0.name == "cver" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let matchedClient: StreamClientIdentity?
+        if !cParam.isEmpty {
+            matchedClient = streamClients.first(where: {
+                $0.clientName.uppercased() == cParam && !cverParam.isEmpty && $0.clientVersion == cverParam
+            }) ?? streamClients.first(where: {
+                $0.clientName.uppercased() == cParam
+            })
+        } else {
+            matchedClient = nil
+        }
+
+        let effectiveName = cParam.isEmpty ? fallbackClient.clientName.uppercased() : cParam
+        let userAgent: String
+        if let matched = matchedClient {
+            userAgent = matched.userAgent
+        } else if effectiveName == "WEB" || effectiveName == "WEB_REMIX" || effectiveName == "MWEB" || effectiveName == "WEB_CREATOR" || effectiveName == "WEB_EMBEDDED_PLAYER" {
+            userAgent = webUserAgent
+        } else {
+            userAgent = fallbackClient.userAgent
+        }
+
+        var headers: [String: String] = ["User-Agent": userAgent]
+        if effectiveName == "TVHTML5" || effectiveName == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" || effectiveName == "TVHTML5_SIMPLY" {
+            headers["Origin"] = "https://www.youtube.com"
+            headers["Referer"] = "https://www.youtube.com/tv"
+        } else if effectiveName == "WEB" || effectiveName == "WEB_REMIX" || effectiveName == "MWEB" || effectiveName == "WEB_CREATOR" || effectiveName == "WEB_EMBEDDED_PLAYER" {
+            headers["Origin"] = "https://music.youtube.com"
+            headers["Referer"] = "https://music.youtube.com/"
+        }
+        return headers
+    }
+
     // MARK: - Pure JSON Parsers (Unit Tested)
 
     public static func parsePlayerResponse(data: Data, client: StreamClientIdentity) -> ResolvedAudioStream? {
@@ -490,8 +617,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
             var bestAudioMP4: (bitrate: Int, stream: ResolvedAudioStream)?
             for fmt in adaptive {
-                guard let urlString = fmt["url"] as? String,
-                      let url = URL(string: urlString),
+                guard let rawURLString = fmt["url"] as? String,
                       let mimeType = fmt["mimeType"] as? String
                 else {
                     continue
@@ -500,12 +626,15 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 // iOS AVPlayer natively supports audio/mp4 (AAC/mp4a); skip WebM/Opus.
                 guard lowerMime.hasPrefix("audio/mp4") else { continue }
 
+                let patchedURLString = patchClientVersion(urlString: rawURLString, clientVersion: client.clientVersion)
+                guard let url = URL(string: patchedURLString) else { continue }
+
                 let bitrate = (fmt["bitrate"] as? Int) ?? (fmt["averageBitrate"] as? Int) ?? 0
                 let sampleRate = (fmt["audioSampleRate"] as? String).flatMap(Int.init)
                     ?? (fmt["audioSampleRate"] as? Int)
                 let candidate = ResolvedAudioStream(
                     url: url,
-                    headers: client.mediaHeaders,
+                    headers: resolvedMediaHeaders(for: url, fallbackClient: client),
                     mimeType: mimeType,
                     bitrateKbps: bitrate > 0 ? bitrate / 1000 : nil,
                     sampleRateHz: sampleRate,
@@ -522,33 +651,37 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         }
 
         // 2. Fallback to HLS manifest URL (natively supported by iOS AVPlayer, commonly returned by IOS client).
-        if let hlsString = streamingData["hlsManifestUrl"] as? String,
-           let hlsURL = URL(string: hlsString) {
-            candidates.append(ResolvedAudioStream(
-                url: hlsURL,
-                headers: client.mediaHeaders,
-                mimeType: "application/vnd.apple.mpegurl",
-                bitrateKbps: nil,
-                sampleRateHz: nil,
-                clientName: client.clientName,
-                isHLS: true
-            ))
+        if let rawHLSString = streamingData["hlsManifestUrl"] as? String {
+            let patchedHLS = patchClientVersion(urlString: rawHLSString, clientVersion: client.clientVersion)
+            if let hlsURL = URL(string: patchedHLS) {
+                candidates.append(ResolvedAudioStream(
+                    url: hlsURL,
+                    headers: resolvedMediaHeaders(for: hlsURL, fallbackClient: client),
+                    mimeType: "application/vnd.apple.mpegurl",
+                    bitrateKbps: nil,
+                    sampleRateHz: nil,
+                    clientName: client.clientName,
+                    isHLS: true
+                ))
+            }
         }
 
         // 3. Last resort: progressive mp4 format (muxed audio+video; AVPlayer plays audio cleanly).
         if let formats = streamingData["formats"] as? [[String: Any]] {
             for fmt in formats {
-                guard let urlString = fmt["url"] as? String,
-                      let url = URL(string: urlString),
+                guard let rawURLString = fmt["url"] as? String,
                       let mimeType = fmt["mimeType"] as? String,
                       mimeType.lowercased().contains("mp4")
                 else {
                     continue
                 }
+                let patchedURLString = patchClientVersion(urlString: rawURLString, clientVersion: client.clientVersion)
+                guard let url = URL(string: patchedURLString) else { continue }
+
                 let bitrate = (fmt["bitrate"] as? Int) ?? 0
                 candidates.append(ResolvedAudioStream(
                     url: url,
-                    headers: client.mediaHeaders,
+                    headers: resolvedMediaHeaders(for: url, fallbackClient: client),
                     mimeType: mimeType,
                     bitrateKbps: bitrate > 0 ? bitrate / 1000 : nil,
                     sampleRateHz: nil,

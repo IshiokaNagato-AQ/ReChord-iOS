@@ -153,4 +153,24 @@ final class OnlineBackendTests: XCTestCase {
         XCTAssertEqual(result?.tracks[0].durationSeconds ?? 0, 258.0, accuracy: 0.01)
         XCTAssertEqual(result?.tracks[1].searchQuery, "Midnight City M83")
     }
+
+    func testPatchClientVersionAndResolvedMediaHeaders() throws {
+        let patched = YouTubeMusicClient.patchClientVersion(
+            urlString: "https://rr1.googlevideo.com/videoplayback?c=IOS&cver=19.01.1&clen=1234",
+            clientVersion: "19.29.1"
+        )
+        XCTAssertEqual(patched, "https://rr1.googlevideo.com/videoplayback?c=IOS&cver=19.29.1&clen=1234")
+
+        let iosURL = try XCTUnwrap(URL(string: patched))
+        let fallback = YouTubeMusicClient.streamClients[0]
+        let iosHeaders = YouTubeMusicClient.resolvedMediaHeaders(for: iosURL, fallbackClient: fallback)
+        XCTAssertTrue(iosHeaders["User-Agent"]?.contains("com.google.ios.youtube/19.29.1") == true)
+        XCTAssertNil(iosHeaders["Origin"])
+        XCTAssertNil(iosHeaders["Referer"])
+
+        let webURL = try XCTUnwrap(URL(string: "https://rr1.googlevideo.com/videoplayback?c=WEB_REMIX&clen=1234"))
+        let webHeaders = YouTubeMusicClient.resolvedMediaHeaders(for: webURL, fallbackClient: fallback)
+        XCTAssertEqual(webHeaders["Origin"], "https://music.youtube.com")
+        XCTAssertEqual(webHeaders["Referer"], "https://music.youtube.com/")
+    }
 }
