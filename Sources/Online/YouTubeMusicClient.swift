@@ -23,6 +23,7 @@ public struct ResolvedAudioStream: Equatable, Sendable {
     public let sampleRateHz: Int?
     public let clientName: String
     public let isHLS: Bool
+    public let durationSeconds: Double?
 
     public init(
         url: URL,
@@ -31,7 +32,8 @@ public struct ResolvedAudioStream: Equatable, Sendable {
         bitrateKbps: Int?,
         sampleRateHz: Int?,
         clientName: String,
-        isHLS: Bool
+        isHLS: Bool,
+        durationSeconds: Double? = nil
     ) {
         self.url = url
         self.headers = headers
@@ -40,6 +42,7 @@ public struct ResolvedAudioStream: Equatable, Sendable {
         self.sampleRateHz = sampleRateHz
         self.clientName = clientName
         self.isHLS = isHLS
+        self.durationSeconds = durationSeconds
     }
 }
 
@@ -670,6 +673,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         }
 
         var candidates: [ResolvedAudioStream] = []
+        let videoLengthSeconds: Double? = {
+            guard let details = root["videoDetails"] as? [String: Any] else { return nil }
+            if let str = details["lengthSeconds"] as? String, let secs = Double(str), secs > 0 {
+                return secs
+            }
+            if let num = details["lengthSeconds"] as? Double, num > 0 {
+                return num
+            }
+            return nil
+        }()
 
         // 1. Prefer highest-bitrate direct iOS-native audio/mp4 (AAC) adaptive format.
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
@@ -690,6 +703,15 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 let bitrate = (fmt["bitrate"] as? Int) ?? (fmt["averageBitrate"] as? Int) ?? 0
                 let sampleRate = (fmt["audioSampleRate"] as? String).flatMap(Int.init)
                     ?? (fmt["audioSampleRate"] as? Int)
+                let formatDuration: Double? = {
+                    if let msStr = fmt["approxDurationMs"] as? String, let ms = Double(msStr), ms > 0 {
+                        return ms / 1000.0
+                    }
+                    if let ms = fmt["approxDurationMs"] as? Double, ms > 0 {
+                        return ms / 1000.0
+                    }
+                    return videoLengthSeconds
+                }()
                 let candidate = ResolvedAudioStream(
                     url: url,
                     headers: resolvedMediaHeaders(for: url, fallbackClient: client),
@@ -697,7 +719,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     bitrateKbps: bitrate > 0 ? bitrate / 1000 : nil,
                     sampleRateHz: sampleRate,
                     clientName: client.clientName,
-                    isHLS: false
+                    isHLS: false,
+                    durationSeconds: formatDuration
                 )
                 if bestAudioMP4 == nil || bitrate > bestAudioMP4!.bitrate {
                     bestAudioMP4 = (bitrate, candidate)
@@ -719,7 +742,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     bitrateKbps: nil,
                     sampleRateHz: nil,
                     clientName: client.clientName,
-                    isHLS: true
+                    isHLS: true,
+                    durationSeconds: videoLengthSeconds
                 ))
             }
         }
@@ -737,6 +761,12 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 guard let url = URL(string: patchedURLString) else { continue }
 
                 let bitrate = (fmt["bitrate"] as? Int) ?? 0
+                let formatDuration: Double? = {
+                    if let msStr = fmt["approxDurationMs"] as? String, let ms = Double(msStr), ms > 0 {
+                        return ms / 1000.0
+                    }
+                    return videoLengthSeconds
+                }()
                 candidates.append(ResolvedAudioStream(
                     url: url,
                     headers: resolvedMediaHeaders(for: url, fallbackClient: client),
@@ -744,7 +774,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     bitrateKbps: bitrate > 0 ? bitrate / 1000 : nil,
                     sampleRateHz: nil,
                     clientName: client.clientName,
-                    isHLS: false
+                    isHLS: false,
+                    durationSeconds: formatDuration
                 ))
                 break
             }

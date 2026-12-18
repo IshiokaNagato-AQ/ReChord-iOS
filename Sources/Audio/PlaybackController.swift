@@ -343,6 +343,9 @@ public final class PlaybackController {
 
                 AppLog.log("Playback", "Stream ready: \(stream.mimeType) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")")
                 self.activeStreamInfo = stream
+                if let streamDuration = stream.durationSeconds, streamDuration > 0 {
+                    self.durationSeconds = streamDuration
+                }
                 self.configureAudioSession(preferredSampleRate: stream.sampleRateHz.map(Double.init))
                 try self.activateSessionIfNeeded()
 
@@ -759,9 +762,11 @@ public final class PlaybackController {
             Task { @MainActor [weak self] in
                 guard let self, self.isPlaying else { return }
                 if self.isUsingOnlinePlayer {
-                    if let item = self.onlinePlayer.currentItem {
+                    // Only fall back to AVPlayerItem.duration when YouTube metadata didn't provide
+                    // the duration; CoreMedia frequently reports 2x duration for DASH fMP4 streams.
+                    if self.durationSeconds <= 0, let item = self.onlinePlayer.currentItem {
                         let dur = CMTimeGetSeconds(item.duration)
-                        if dur.isFinite, dur > 0, abs(dur - self.durationSeconds) > 0.5 {
+                        if dur.isFinite, dur > 0 {
                             self.durationSeconds = dur
                             self.updateNowPlayingInfo()
                         }
