@@ -94,6 +94,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         public let deviceMake: String?
         public let deviceModel: String?
         public let androidSdkVersion: String?
+        public let loginSupported: Bool
 
         public init(
             clientName: String,
@@ -104,7 +105,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osVersion: String? = nil,
             deviceMake: String? = nil,
             deviceModel: String? = nil,
-            androidSdkVersion: String? = nil
+            androidSdkVersion: String? = nil,
+            loginSupported: Bool = false
         ) {
             self.clientName = clientName
             self.clientId = clientId
@@ -115,6 +117,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             self.deviceMake = deviceMake
             self.deviceModel = deviceModel
             self.androidSdkVersion = androidSdkVersion
+            self.loginSupported = loginSupported
         }
 
         public var mediaHeaders: [String: String] {
@@ -126,8 +129,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     public static let webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 
-    /// Client fallback chain modeled on YumaPlayer: VISIONOS fast-path first, followed by iOS/iPadOS
-    /// and Android/VR clients for direct iOS-native `audio/mp4` + HLS support without JS ciphering.
+    /// Client fallback chain modeled on YumaPlayer: VISIONOS fast-path first, followed by
+    /// login-capable clients (for age-restricted/explicit tracks when signed in) and VR/Android fallbacks.
     public static let streamClients: [StreamClientIdentity] = [
         StreamClientIdentity(
             clientName: "VISIONOS",
@@ -137,17 +140,20 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osName: "visionOS",
             osVersion: "1.3.21O771",
             deviceMake: "Apple",
-            deviceModel: "RealityDevice14,1"
+            deviceModel: "RealityDevice14,1",
+            loginSupported: false
         ),
         StreamClientIdentity(
-            clientName: "IOS",
-            clientId: "5",
-            clientVersion: "19.29.1",
-            userAgent: "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
-            osName: "iPhone",
-            osVersion: "17.5.1.21F90",
-            deviceMake: "Apple",
-            deviceModel: "iPhone16,2"
+            clientName: "ANDROID_MUSIC",
+            clientId: "21",
+            clientVersion: "7.27.52",
+            userAgent: "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 15; en_US; Pixel 9 Pro; Build/AP4A.250205.002; Cronet/132.0.6834.79) gzip",
+            osName: "Android",
+            osVersion: "15",
+            deviceMake: "Google",
+            deviceModel: "Pixel 9 Pro",
+            androidSdkVersion: "35",
+            loginSupported: true
         ),
         StreamClientIdentity(
             clientName: "IOS_MUSIC",
@@ -157,17 +163,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osName: "iOS",
             osVersion: "17.5.1.21F90",
             deviceMake: "Apple",
-            deviceModel: "iPhone16,2"
-        ),
-        StreamClientIdentity(
-            clientName: "IOS",
-            clientId: "5",
-            clientVersion: "19.22.3",
-            userAgent: "com.google.ios.youtube/19.22.3 (iPad7,6; U; CPU iPadOS 17_7_10 like Mac OS X; en-US)",
-            osName: "iPadOS",
-            osVersion: "17.7.10.21H450",
-            deviceMake: "Apple",
-            deviceModel: "iPad7,6"
+            deviceModel: "iPhone16,2",
+            loginSupported: true
         ),
         StreamClientIdentity(
             clientName: "IOS",
@@ -177,7 +174,15 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osName: "iPhone",
             osVersion: "18.3.2.22D82",
             deviceMake: "Apple",
-            deviceModel: "iPhone16,2"
+            deviceModel: "iPhone16,2",
+            loginSupported: true
+        ),
+        StreamClientIdentity(
+            clientName: "TVHTML5",
+            clientId: "7",
+            clientVersion: "7.20260114.00.00",
+            userAgent: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
+            loginSupported: true
         ),
         StreamClientIdentity(
             clientName: "ANDROID_VR",
@@ -188,7 +193,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osVersion: "12",
             deviceMake: "Oculus",
             deviceModel: "Quest 3",
-            androidSdkVersion: "32"
+            androidSdkVersion: "32",
+            loginSupported: false
         ),
         StreamClientIdentity(
             clientName: "ANDROID_VR",
@@ -199,18 +205,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osVersion: "12",
             deviceMake: "Oculus",
             deviceModel: "Quest 3",
-            androidSdkVersion: "32"
-        ),
-        StreamClientIdentity(
-            clientName: "ANDROID_VR",
-            clientId: "28",
-            clientVersion: "1.37",
-            userAgent: "com.google.android.apps.youtube.vr.oculus/1.37 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)",
-            osName: "Android",
-            osVersion: "12",
-            deviceMake: "Oculus",
-            deviceModel: "Quest 3",
-            androidSdkVersion: "32"
+            androidSdkVersion: "32",
+            loginSupported: false
         ),
         StreamClientIdentity(
             clientName: "ANDROID",
@@ -221,7 +217,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osVersion: "15",
             deviceMake: "Google",
             deviceModel: "Pixel 9 Pro",
-            androidSdkVersion: "35"
+            androidSdkVersion: "35",
+            loginSupported: true
         ),
     ]
 
@@ -591,6 +588,14 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
         if let visitorData, !visitorData.isEmpty {
             request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+        if client.loginSupported, let creds = YouTubeAuthStore.currentCredentials() {
+            let origin = "https://www.youtube.com"
+            request.setValue(creds.cookieHeader, forHTTPHeaderField: "Cookie")
+            request.setValue(creds.authorizationHeader(origin: origin), forHTTPHeaderField: "Authorization")
+            request.setValue(origin, forHTTPHeaderField: "Origin")
+            request.setValue(origin, forHTTPHeaderField: "X-Origin")
+            request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 

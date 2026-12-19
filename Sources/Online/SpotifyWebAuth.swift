@@ -372,9 +372,24 @@ public enum SpotifyWebParsers {
 final class SpotifyHarvestHandler: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var continuation: CheckedContinuation<SpotifyHarvestedToken, Error>?
     var onFinish: (() -> Void)?
+    private static let allowWithoutAppLink = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
 
     func start(_ continuation: CheckedContinuation<SpotifyHarvestedToken, Error>) {
         self.continuation = continuation
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url,
+              url.scheme?.lowercased() == "https"
+        else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(Self.allowWithoutAppLink)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -457,6 +472,7 @@ final class SpotifyWebTokenProvider {
         }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
         let controller = WKUserContentController()
         let handler = SpotifyHarvestHandler()
         controller.add(handler, name: "spotifyToken")
@@ -484,6 +500,7 @@ final class SpotifyWebTokenProvider {
         }
 
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: configuration)
+        webView.customUserAgent = SpotifyWebSupport.chromeUserAgent
         webView.isUserInteractionEnabled = false
         webView.alpha = 0.01
         webView.navigationDelegate = handler

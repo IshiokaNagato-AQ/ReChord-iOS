@@ -19,7 +19,9 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         let configuration = WKWebViewConfiguration()
         // Private session: the app keeps only the sp_dc cookie in the Keychain.
         configuration.websiteDataStore = .nonPersistent()
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.customUserAgent = SpotifyWebSupport.chromeUserAgent
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.isOpaque = false
@@ -36,6 +38,9 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         private let allowedHostSuffixes = [
             "spotify.com", "scdn.co", "google.com", "gstatic.com", "facebook.com", "apple.com",
         ]
+        /// WebKit's `_WKNavigationActionPolicyAllowWithoutTryingAppLink` prevents iOS Universal Links
+        /// from bouncing `https://open.spotify.com/` out of the WKWebView into the native Spotify app.
+        private static let allowWithoutAppLink = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
 
         init(_ parent: SpotifyWebLoginView) {
             self.parent = parent
@@ -44,6 +49,20 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         private func isAllowed(_ url: URL) -> Bool {
             guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
             return allowedHostSuffixes.contains { host == $0 || host.hasSuffix("." + $0) }
+        }
+
+        private func checkForSessionCookie(in webView: WKWebView) {
+            guard !finished else { return }
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                guard !self.finished else { return }
+                guard let cookie = cookies.first(where: { $0.name == "sp_dc" }), !cookie.value.isEmpty else {
+                    return
+                }
+                self.finished = true
+                DispatchQueue.main.async {
+                    self.parent.onConnected(cookie.value)
+                }
+            }
         }
 
         func webView(
@@ -55,7 +74,14 @@ struct SpotifyWebLoginView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            decisionHandler(isAllowed(url) ? .allow : .cancel)
+            if !isAllowed(url) {
+                decisionHandler(.cancel)
+                return
+            }
+            if url.host?.lowercased() == "open.spotify.com" {
+                checkForSessionCookie(in: webView)
+            }
+            decisionHandler(Self.allowWithoutAppLink)
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -75,16 +101,7 @@ struct SpotifyWebLoginView: UIViewRepresentable {
             else {
                 return
             }
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                guard !self.finished else { return }
-                guard let cookie = cookies.first(where: { $0.name == "sp_dc" }), !cookie.value.isEmpty else {
-                    return
-                }
-                self.finished = true
-                DispatchQueue.main.async {
-                    self.parent.onConnected(cookie.value)
-                }
-            }
+            checkForSessionCookie(in: webView)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

@@ -8,6 +8,8 @@ struct AudioSettingsView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
     @State private var appLog = AppLog.shared
+    @State private var ytAuth = YouTubeAuthStore.shared
+    @State private var showYouTubeLogin = false
     @State private var copiedLogs = false
 
     private var appVersion: String {
@@ -52,6 +54,26 @@ struct AudioSettingsView: View {
                             Task { await libraryStore.rescanFolders() }
                         } label: {
                             Label("Rescan All Folders", systemImage: "arrow.clockwise")
+                        }
+                    }
+                }
+
+                Section("YouTube Music Account") {
+                    if ytAuth.isSignedIn {
+                        LabeledContent("Status", value: "Signed in")
+                        Button(role: .destructive) {
+                            ytAuth.signOut()
+                        } label: {
+                            Label("Sign Out of YouTube", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    } else {
+                        Text("Optional. Sign in with an 18+ Google account to play age-restricted or explicit tracks.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            showYouTubeLogin = true
+                        } label: {
+                            Label("Sign In to YouTube", systemImage: "person.crop.circle.badge.plus")
                         }
                     }
                 }
@@ -106,6 +128,9 @@ struct AudioSettingsView: View {
             .navigationTitle("Audio & Settings")
             .safeAreaInset(edge: .bottom) {
                 Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
+            }
+            .sheet(isPresented: $showYouTubeLogin) {
+                YouTubeWebLoginSheet()
             }
         }
     }

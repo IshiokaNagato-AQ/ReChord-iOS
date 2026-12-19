@@ -157,14 +157,14 @@ final class OnlineBackendTests: XCTestCase {
     func testPatchClientVersionAndResolvedMediaHeaders() throws {
         let patched = YouTubeMusicClient.patchClientVersion(
             urlString: "https://rr1.googlevideo.com/videoplayback?c=IOS&cver=19.01.1&clen=1234",
-            clientVersion: "19.29.1"
+            clientVersion: "20.11.6"
         )
-        XCTAssertEqual(patched, "https://rr1.googlevideo.com/videoplayback?c=IOS&cver=19.29.1&clen=1234")
+        XCTAssertEqual(patched, "https://rr1.googlevideo.com/videoplayback?c=IOS&cver=20.11.6&clen=1234")
 
         let iosURL = try XCTUnwrap(URL(string: patched))
         let fallback = YouTubeMusicClient.streamClients[0]
         let iosHeaders = YouTubeMusicClient.resolvedMediaHeaders(for: iosURL, fallbackClient: fallback)
-        XCTAssertTrue(iosHeaders["User-Agent"]?.contains("com.google.ios.youtube/19.29.1") == true)
+        XCTAssertTrue(iosHeaders["User-Agent"]?.contains("com.google.ios.youtube/20.11.6") == true)
         XCTAssertNil(iosHeaders["Origin"])
         XCTAssertNil(iosHeaders["Referer"])
 
