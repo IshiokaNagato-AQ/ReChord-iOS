@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 15
 
       - name: Install XcodeGen and generate Xcode project
         run: |
@@ -103,3 +105,37 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+      - name: Write Preview Changelog Summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipa_name=$(basename "${{ steps.verify-preview.outputs.ipa_path }}")
+          commit_sha=$(git rev-parse --short HEAD)
+          commit_subject=$(git log -1 --pretty=%s)
+          commit_body=$(git log -1 --pretty=%b)
+
+          {
+            echo "## ReChord Preview #${GITHUB_RUN_NUMBER}"
+            echo ""
+            echo "- **IPA:** \`${ipa_name}\`"
+            echo "- **Branch:** \`${GITHUB_REF_NAME}\` (\`${commit_sha}\`)"
+            echo ""
+            echo "### What Changed in This Build"
+            echo "**${commit_subject}**"
+            if [ -n "${commit_body// }" ]; then
+              echo ""
+              echo "${commit_body}"
+            fi
+            echo ""
+            echo "<details><summary>Changed files</summary>"
+            echo ""
+            echo '```'
+            git diff-tree --no-commit-id --name-status -r HEAD || true
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "### Recent Fixes on \`${GITHUB_REF_NAME}\`"
+            git log -n 10 --pretty=format:"- \`%h\` — %s (%ad)" --date=short
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
