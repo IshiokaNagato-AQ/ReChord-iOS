@@ -1,0 +1,122 @@
+name: ReChord Simulator Smoke Test
+run-name: ReChord Simulator Smoke · ${{ github.ref_name }} (#${{ github.run_number }})
+
+on:
+  push:
+    branches:
+      - develop
+    paths:
+      - '.github/workflows/simulator-smoke.yml'
+      - 'Tests/ReChordUITests/**'
+  workflow_dispatch:
+    inputs:
+      search_query:
+        description: 'Track to search and play during the simulator test'
+        required: false
+        default: 'Stars Align'
+
+concurrency:
+  group: rechord-simulator-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  simulator-smoke:
+    name: iOS Simulator Smoke Test & Video
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen || true
+          fi
+          if ! xcodegen --version >/dev/null 2>&1; then
+            echo "Falling back to XcodeGen GitHub release binary..."
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.artifactbundle.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+            XCODEGEN_BIN=$(find /tmp/xcodegen -type f -name xcodegen | head -n 1)
+            chmod +x "$XCODEGEN_BIN"
+            sudo ln -sf "$XCODEGEN_BIN" /usr/local/bin/xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate --spec project.yml
+
+      - name: Boot iPhone Simulator, record video, and run smoke UI test
+        env:
+          TEST_RUNNER_RECHORD_SMOKE_QUERY: ${{ inputs.search_query || 'Stars Align' }}
+        run: |
+          set -euo pipefail
+          mkdir -p sim-artifacts/screenshots
+
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          candidates.sort(reverse=True)
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          _, name, udid = candidates[0]
+          print(f"Selected simulator: {name} [{udid}]", file=sys.stderr)
+          print(udid)
+          PY
+          )
+
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+
+          # Start screen recording in the background
+          xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force sim-artifacts/simulator-recording.mp4 &
+          REC_PID=$!
+          sleep 2
+
+          set +e
+          xcodebuild test \
+            -project ReChord.xcodeproj \
+            -scheme ReChordUITests \
+            -configuration Debug \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath build-ui \
+            -resultBundlePath sim-artifacts/SimulatorSmoke.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee sim-artifacts/xcodebuild.log
+          TEST_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          # Finalize MP4 recording cleanly with SIGINT
+          kill -INT "$REC_PID" 2>/dev/null || true
+          wait "$REC_PID" 2>/dev/null || true
+
+          # Extract PNG screenshots from xcresult for easy viewing on Windows
+          if [ -d sim-artifacts/SimulatorSmoke.xcresult ]; then
+            xcrun xcresulttool export attachments \
+              --path sim-artifacts/SimulatorSmoke.xcresult \
+              --output-path sim-artifacts/screenshots || true
+          fi
+
+          ls -lh sim-artifacts sim-artifacts/screenshots || true
+          exit "$TEST_EXIT"
+
+      - name: Upload simulator video, screenshots, and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rechord-simulator-smoke-${{ github.run_number }}
+          path: |
+            sim-artifacts/simulator-recording.mp4
+            sim-artifacts/screenshots
+            sim-artifacts/xcodebuild.log
+          retention-days: 14
+          if-no-files-found: warn

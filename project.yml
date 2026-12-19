@@ -87,3 +87,21 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rechord.ios.tests
         GENERATE_INFOPLIST_FILE: YES
+
+  ReChordUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests/ReChordUITests
+    dependencies:
+      - target: ReChord
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rechord.ios.uitests
+        TEST_TARGET_NAME: ReChord
+        GENERATE_INFOPLIST_FILE: YES
+    scheme:
+      testTargets:
+        - ReChordUITests
+      gatherCoverageData: false
