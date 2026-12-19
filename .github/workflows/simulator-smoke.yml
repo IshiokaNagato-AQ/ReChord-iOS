@@ -6,7 +6,6 @@ on:
     branches:
       - develop
     paths:
-      - '.github/workflows/simulator-smoke.yml'
       - 'Tests/ReChordUITests/**'
   workflow_dispatch:
     inputs:
@@ -48,9 +47,8 @@ jobs:
           xcodegen --version
           xcodegen generate --spec project.yml
 
-      - name: Boot iPhone Simulator, record video, and run smoke UI test
-        env:
-          TEST_RUNNER_RECHORD_SMOKE_QUERY: ${{ inputs.search_query || 'Stars Align' }}
+      - name: Build app and UI tests before recording
+        id: build-ui
         run: |
           set -euo pipefail
           mkdir -p sim-artifacts/screenshots
@@ -73,17 +71,32 @@ jobs:
           print(udid)
           PY
           )
+          echo "sim_udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
 
+          xcodebuild build-for-testing \
+            -project ReChord.xcodeproj \
+            -scheme ReChordUITests \
+            -configuration Debug \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath build-ui \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Boot simulator, record test run, and extract screenshots
+        env:
+          SIM_UDID: ${{ steps.build-ui.outputs.sim_udid }}
+          TEST_RUNNER_RECHORD_SMOKE_QUERY: ${{ inputs.search_query || 'Stars Align' }}
+        run: |
+          set -euo pipefail
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
 
-          # Start screen recording in the background
+          # Start screen recording only after compilation finishes
           xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force sim-artifacts/simulator-recording.mp4 &
           REC_PID=$!
-          sleep 2
+          sleep 1
 
           set +e
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project ReChord.xcodeproj \
             -scheme ReChordUITests \
             -configuration Debug \
@@ -109,14 +122,22 @@ jobs:
           ls -lh sim-artifacts sim-artifacts/screenshots || true
           exit "$TEST_EXIT"
 
-      - name: Upload simulator video, screenshots, and logs
+      - name: Upload screenshots and logs (lightweight)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rechord-simulator-smoke-${{ github.run_number }}
+          name: rechord-simulator-screenshots-${{ github.run_number }}
           path: |
-            sim-artifacts/simulator-recording.mp4
             sim-artifacts/screenshots
             sim-artifacts/xcodebuild.log
-          retention-days: 14
+          retention-days: 5
+          if-no-files-found: warn
+
+      - name: Upload simulator recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rechord-simulator-video-${{ github.run_number }}
+          path: sim-artifacts/simulator-recording.mp4
+          retention-days: 3
           if-no-files-found: warn
