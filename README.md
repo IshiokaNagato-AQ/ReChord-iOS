@@ -32,11 +32,12 @@ Preview builds are on the `develop` branch: push to `develop` and the **ReChord 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for local build and test commands.
 
-## License & Credits
-Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+## Credits
+UI adapted from [ReChord](https://github.com/dabestakoh/ReChord) by dabestakoh (GPL-3.0), which is a fork of [BitChord](https://github.com/kushagrasinghx/BitChord) by kushagrasinghx (GPL-3.0).
 
-Full credit to upstream projects:
-- **[ReChord](https://github.com/dabestakoh/ReChord)** by `@dabestakoh` and contributors (GPL-3.0)
-- **[BitChord](https://github.com/kushagrasinghx/BitChord)** by Kushagra Singh (`@kushagrasinghx`) and contributors (GPL-3.0)
-- **[Mochy Music](https://github.com/realidkroo/Mochy-Music)** by `@realidkroo` (GPL-3.0)
-- **[Auris](https://github.com/OreoMuncher45/Auris)** by `@OreoMuncher45` (GPL-3.0)
+Additional upstream inspirations credited in ReChord:
+- **[Mochy Music](https://github.com/realidkroo/Mochy-Music)** by `@realidkroo` (GPL-3.0) — Vinyl and Poster Now Playing skin concepts
+- **[Auris](https://github.com/OreoMuncher45/Auris)** by `@OreoMuncher45` (GPL-3.0) — Audio Fidelity UI concepts
+
+## License
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
