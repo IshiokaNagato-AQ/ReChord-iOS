@@ -1,20 +1,424 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
+// UI tokens adapted from dabestakoh/ReChord (GPL-3.0):
+//   - app/src/main/java/com/music/bitchord/ui/theme/Theme.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/LiquidGlass.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/theme/ArtworkPalette.kt
 
+import Observation
 import SwiftUI
 import UIKit
 
-/// Design tokens matching upstream ReChord (dabestakoh/ReChord) OLED Liquid Glass theme.
+// MARK: - Theme Mode & Color Tokens
+
+/// User-selectable theme mode matching Android ReChord's `ThemeMode` enum.
+public enum ReChordThemeMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case system
+    case light
+    case dark
+    case amoled
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        case .amoled: return "True Black"
+        }
+    }
+
+    public var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark, .amoled: return .dark
+        }
+    }
+}
+
+/// Complete semantic color palette matching Android ReChord's Dark, True-Black AMOLED, and Light schemes.
+public struct ReChordColorTokens: Equatable, Sendable {
+    public let isDark: Bool
+
+    // Hex values exposed for deterministic unit tests.
+    public let backgroundHex: UInt32
+    public let surfaceHex: UInt32
+    public let surfaceContainerHex: UInt32
+    public let primaryHex: UInt32
+
+    public let primary: Color
+    public let onPrimary: Color
+    public let primaryContainer: Color
+    public let onPrimaryContainer: Color
+
+    public let secondary: Color
+    public let onSecondary: Color
+    public let secondaryContainer: Color
+    public let onSecondaryContainer: Color
+
+    public let tertiary: Color
+    public let onTertiary: Color
+    public let tertiaryContainer: Color
+    public let onTertiaryContainer: Color
+
+    public let background: Color
+    public let onBackground: Color
+    public let surface: Color
+    public let onSurface: Color
+    public let surfaceVariant: Color
+    public let onSurfaceVariant: Color
+
+    public let surfaceContainerLowest: Color
+    public let surfaceContainerLow: Color
+    public let surfaceContainer: Color
+    public let surfaceContainerHigh: Color
+    public let surfaceContainerHighest: Color
+
+    public let outline: Color
+    public let accentRed: Color
+    public let spotifyGreen: Color
+    public let destructiveRed: Color
+
+    public let glassTint: Color
+    public let glassContent: Color
+    public let glassIndicator: Color
+    public let glassEdge: Color
+    public let hairline: Color
+
+    public let switchTrackOn: Color
+    public let switchTrackOff: Color
+
+    public static func hex(_ value: UInt32, alpha: Double = 1.0) -> Color {
+        Color(
+            red: Double((value >> 16) & 0xFF) / 255.0,
+            green: Double((value >> 8) & 0xFF) / 255.0,
+            blue: Double(value & 0xFF) / 255.0,
+            opacity: alpha
+        )
+    }
+
+    /// Standard OLED Dark palette (`DarkColors` in `Theme.kt`).
+    public static let dark = ReChordColorTokens(
+        isDark: true,
+        backgroundHex: 0x000000,
+        surfaceHex: 0x0D0D0F,
+        surfaceContainerHex: 0x141416,
+        primaryHex: 0xFFFFFF,
+        primary: hex(0xFFFFFF),
+        onPrimary: hex(0x000000),
+        primaryContainer: hex(0x2C2C2E),
+        onPrimaryContainer: hex(0xFFFFFF),
+        secondary: hex(0xD1D1D6),
+        onSecondary: hex(0x000000),
+        secondaryContainer: hex(0x242426),
+        onSecondaryContainer: hex(0xFFFFFF),
+        tertiary: hex(0xAEAEB2),
+        onTertiary: hex(0x000000),
+        tertiaryContainer: hex(0x1C1C1E),
+        onTertiaryContainer: hex(0xFFFFFF),
+        background: hex(0x000000),
+        onBackground: hex(0xFFFFFF),
+        surface: hex(0x0D0D0F),
+        onSurface: hex(0xFFFFFF),
+        surfaceVariant: hex(0x1C1C1E),
+        onSurfaceVariant: hex(0x8E8E93),
+        surfaceContainerLowest: hex(0x000000),
+        surfaceContainerLow: hex(0x0D0D0F),
+        surfaceContainer: hex(0x141416),
+        surfaceContainerHigh: hex(0x1C1C1E),
+        surfaceContainerHighest: hex(0x242426),
+        outline: hex(0x2C2C2E),
+        accentRed: hex(0xFA2D48),
+        spotifyGreen: hex(0x1DB954),
+        destructiveRed: hex(0xE35B67),
+        glassTint: hex(0x121212, alpha: 0.40),
+        glassContent: hex(0xFFFFFF),
+        glassIndicator: hex(0xFFFFFF, alpha: 0.14),
+        glassEdge: hex(0xFFFFFF, alpha: 0.10),
+        hairline: hex(0xFFFFFF, alpha: 0.08),
+        switchTrackOn: hex(0x30D158),
+        switchTrackOff: hex(0x8E8E93, alpha: 0.36)
+    )
+
+    /// True-Black AMOLED palette (`AmoledColors` in `Theme.kt` — all surfaces collapse to `#000000`).
+    public static let amoled = ReChordColorTokens(
+        isDark: true,
+        backgroundHex: 0x000000,
+        surfaceHex: 0x000000,
+        surfaceContainerHex: 0x000000,
+        primaryHex: 0xFFFFFF,
+        primary: hex(0xFFFFFF),
+        onPrimary: hex(0x000000),
+        primaryContainer: hex(0x2C2C2E),
+        onPrimaryContainer: hex(0xFFFFFF),
+        secondary: hex(0xD1D1D6),
+        onSecondary: hex(0x000000),
+        secondaryContainer: hex(0x242426),
+        onSecondaryContainer: hex(0xFFFFFF),
+        tertiary: hex(0xAEAEB2),
+        onTertiary: hex(0x000000),
+        tertiaryContainer: hex(0x1C1C1E),
+        onTertiaryContainer: hex(0xFFFFFF),
+        background: hex(0x000000),
+        onBackground: hex(0xFFFFFF),
+        surface: hex(0x000000),
+        onSurface: hex(0xFFFFFF),
+        surfaceVariant: hex(0x000000),
+        onSurfaceVariant: hex(0x8E8E93),
+        surfaceContainerLowest: hex(0x000000),
+        surfaceContainerLow: hex(0x000000),
+        surfaceContainer: hex(0x000000),
+        surfaceContainerHigh: hex(0x000000),
+        surfaceContainerHighest: hex(0x000000),
+        outline: hex(0x2C2C2E),
+        accentRed: hex(0xFA2D48),
+        spotifyGreen: hex(0x1DB954),
+        destructiveRed: hex(0xE35B67),
+        glassTint: hex(0x000000, alpha: 0.55),
+        glassContent: hex(0xFFFFFF),
+        glassIndicator: hex(0xFFFFFF, alpha: 0.14),
+        glassEdge: hex(0xFFFFFF, alpha: 0.12),
+        hairline: hex(0xFFFFFF, alpha: 0.10),
+        switchTrackOn: hex(0x30D158),
+        switchTrackOff: hex(0x8E8E93, alpha: 0.36)
+    )
+
+    /// Light palette (`LightColors` in `Theme.kt`).
+    public static let light = ReChordColorTokens(
+        isDark: false,
+        backgroundHex: 0xFFFFFF,
+        surfaceHex: 0xF7F7F9,
+        surfaceContainerHex: 0xF2F2F7,
+        primaryHex: 0x000000,
+        primary: hex(0x000000),
+        onPrimary: hex(0xFFFFFF),
+        primaryContainer: hex(0xE5E5EA),
+        onPrimaryContainer: hex(0x000000),
+        secondary: hex(0x3A3A3C),
+        onSecondary: hex(0xFFFFFF),
+        secondaryContainer: hex(0xECECF0),
+        onSecondaryContainer: hex(0x000000),
+        tertiary: hex(0x636366),
+        onTertiary: hex(0xFFFFFF),
+        tertiaryContainer: hex(0xF2F2F7),
+        onTertiaryContainer: hex(0x000000),
+        background: hex(0xFFFFFF),
+        onBackground: hex(0x000000),
+        surface: hex(0xF7F7F9),
+        onSurface: hex(0x000000),
+        surfaceVariant: hex(0xF2F2F7),
+        onSurfaceVariant: hex(0x6E6E73),
+        surfaceContainerLowest: hex(0xFFFFFF),
+        surfaceContainerLow: hex(0xF7F7F9),
+        surfaceContainer: hex(0xF2F2F7),
+        surfaceContainerHigh: hex(0xECECF0),
+        surfaceContainerHighest: hex(0xE5E5EA),
+        outline: hex(0xE5E5EA),
+        accentRed: hex(0xFA2D48),
+        spotifyGreen: hex(0x1DB954),
+        destructiveRed: hex(0xE35B67),
+        glassTint: hex(0xFAFAFA, alpha: 0.40),
+        glassContent: hex(0x000000),
+        glassIndicator: hex(0xFFFFFF, alpha: 0.50),
+        glassEdge: hex(0x000000, alpha: 0.08),
+        hairline: hex(0x000000, alpha: 0.08),
+        switchTrackOn: hex(0x34C759),
+        switchTrackOff: hex(0x8E8E93, alpha: 0.22)
+    )
+
+    /// Resolves the active palette for a chosen `ReChordThemeMode` and iOS `ColorScheme`.
+    public static func resolved(for mode: ReChordThemeMode, systemColorScheme: ColorScheme) -> ReChordColorTokens {
+        switch mode {
+        case .dark:
+            return .dark
+        case .amoled:
+            return .amoled
+        case .light:
+            return .light
+        case .system:
+            return systemColorScheme == .light ? .light : .dark
+        }
+    }
+}
+
+// MARK: - Typography Scale
+
+/// Optical SF Pro text style matching Android `BitChordTypography` (`Theme.kt`).
+public struct ReChordTextStyle: Sendable {
+    public let size: CGFloat
+    public let weight: Font.Weight
+    public let tracking: CGFloat
+    public let relativeTo: Font.TextStyle
+
+    public init(size: CGFloat, weight: Font.Weight, tracking: CGFloat, relativeTo: Font.TextStyle) {
+        self.size = size
+        self.weight = weight
+        self.tracking = tracking
+        self.relativeTo = relativeTo
+    }
+
+    public var font: Font {
+        .system(size: size, weight: weight, design: .default)
+    }
+}
+
+public enum ReChordTypography {
+    public static let displayLarge = ReChordTextStyle(size: 34, weight: .bold, tracking: -0.5, relativeTo: .largeTitle)
+    public static let headlineLarge = ReChordTextStyle(size: 30, weight: .bold, tracking: -0.4, relativeTo: .title)
+    public static let headlineMedium = ReChordTextStyle(size: 22, weight: .semibold, tracking: -0.25, relativeTo: .title2)
+    public static let titleLarge = ReChordTextStyle(size: 20, weight: .semibold, tracking: -0.2, relativeTo: .title3)
+    public static let titleMedium = ReChordTextStyle(size: 16, weight: .medium, tracking: 0.05, relativeTo: .headline)
+    public static let bodyLarge = ReChordTextStyle(size: 16, weight: .regular, tracking: 0.2, relativeTo: .body)
+    public static let bodyMedium = ReChordTextStyle(size: 14, weight: .regular, tracking: 0.3, relativeTo: .subheadline)
+    public static let labelMedium = ReChordTextStyle(size: 12, weight: .medium, tracking: 0.25, relativeTo: .caption)
+    public static let labelSmall = ReChordTextStyle(size: 11, weight: .medium, tracking: 0.3, relativeTo: .caption2)
+    public static let tabLabel = ReChordTextStyle(size: 10, weight: .medium, tracking: 0.5, relativeTo: .caption2)
+}
+
+public extension View {
+    func rechordTypography(_ style: ReChordTextStyle) -> some View {
+        self
+            .font(style.font)
+            .tracking(style.tracking)
+    }
+}
+
+// MARK: - Shapes, Corner Radii & Spacing
+
+public enum ReChordRadius {
+    public static let menu: CGFloat = 30
+    public static let drawer: CGFloat = 26
+    public static let banner: CGFloat = 22
+    public static let contextCard: CGFloat = 20
+    public static let moodCard: CGFloat = 18
+    public static let tile: CGFloat = 16
+    public static let settingsCard: CGFloat = 14
+    public static let shelfCard: CGFloat = 12
+    public static let searchField: CGFloat = 11
+    public static let topResult: CGFloat = 10
+    public static let rowThumb: CGFloat = 8
+    public static let compactThumb: CGFloat = 7
+    public static let queueThumb: CGFloat = 6
+    public static let glassThumb: CGFloat = 5.7
+    public static let skeletonLine: CGFloat = 4
+}
+
+public enum ReChordSpacing {
+    public static let pageGutter: CGFloat = 16
+    public static let navBarGutter: CGFloat = 19
+    public static let inlineGutter: CGFloat = 28
+    public static let playerGutter: CGFloat = 30
+    public static let shelfCardWidth: CGFloat = 150
+    public static let videoCardWidth: CGFloat = 248
+    public static let shelfGap: CGFloat = 14
+    public static let shelfBottomPadding: CGFloat = 26
+    public static let topBarHeight: CGFloat = 52
+    public static let topControlSize: CGFloat = 44
+    public static let miniPlayerHeight: CGFloat = 56
+    public static let glassMiniPlayerHeight: CGFloat = 48
+    public static let tabBarExpandedHeight: CGFloat = 62
+    public static let tabBarInlineHeight: CGFloat = 48
+}
+
+// MARK: - Persisted Appearance Preferences
+
+/// UserDefaults-backed theme and performance settings (`Reduce Animation`, `Reduce Blur`).
+@Observable
+public final class AppearanceSettings: @unchecked Sendable {
+    public static let shared = AppearanceSettings()
+
+    public static let themeModeKey = "rechord.themeMode"
+    public static let reduceAnimationKey = "rechord.reduceAnimation"
+    public static let reduceBlurKey = "rechord.reduceBlur"
+
+    private let defaults: UserDefaults
+
+    public var themeMode: ReChordThemeMode {
+        didSet {
+            defaults.set(themeMode.rawValue, forKey: Self.themeModeKey)
+        }
+    }
+
+    public var reduceAnimation: Bool {
+        didSet {
+            defaults.set(reduceAnimation, forKey: Self.reduceAnimationKey)
+        }
+    }
+
+    public var reduceBlur: Bool {
+        didSet {
+            defaults.set(reduceBlur, forKey: Self.reduceBlurKey)
+        }
+    }
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let raw = defaults.string(forKey: Self.themeModeKey),
+           let parsed = ReChordThemeMode(rawValue: raw) {
+            self.themeMode = parsed
+        } else {
+            self.themeMode = .dark
+        }
+        self.reduceAnimation = defaults.bool(forKey: Self.reduceAnimationKey)
+        self.reduceBlur = defaults.bool(forKey: Self.reduceBlurKey)
+    }
+
+    /// Combines the in-app Reduce Animation toggle with iOS's system Reduce Motion setting.
+    public func effectiveReduceAnimation(systemReduceMotion: Bool) -> Bool {
+        reduceAnimation || systemReduceMotion
+    }
+
+    public func resolvedPalette(systemColorScheme: ColorScheme) -> ReChordColorTokens {
+        ReChordColorTokens.resolved(for: themeMode, systemColorScheme: systemColorScheme)
+    }
+}
+
+// MARK: - SwiftUI Environment Keys
+
+private struct ReChordPaletteKey: EnvironmentKey {
+    static let defaultValue: ReChordColorTokens = .dark
+}
+
+private struct ReChordReduceAnimationKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct ReChordReduceBlurKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+public extension EnvironmentValues {
+    var rechordPalette: ReChordColorTokens {
+        get { self[ReChordPaletteKey.self] }
+        set { self[ReChordPaletteKey.self] = newValue }
+    }
+
+    var rechordReduceAnimation: Bool {
+        get { self[ReChordReduceAnimationKey.self] }
+        set { self[ReChordReduceAnimationKey.self] = newValue }
+    }
+
+    var rechordReduceBlur: Bool {
+        get { self[ReChordReduceBlurKey.self] }
+        set { self[ReChordReduceBlurKey.self] = newValue }
+    }
+}
+
+// MARK: - Legacy Static Tokens (Backwards Compatibility)
+
+/// Static OLED Dark tokens kept for backwards compatibility with views being migrated in Phases 2–10.
 enum ReChordTheme {
-    static let background = Color.black
-    static let surface = Color(red: 0.051, green: 0.051, blue: 0.059)          // #0D0D0F
-    static let surfaceContainer = Color(red: 0.078, green: 0.078, blue: 0.086) // #141416
-    static let surfaceElevated = Color(red: 0.110, green: 0.110, blue: 0.118)  // #1C1C1E
-    static let surfaceHigh = Color(red: 0.141, green: 0.141, blue: 0.149)      // #242426
-    static let outline = Color(red: 0.173, green: 0.173, blue: 0.180)          // #2C2C2E
-    static let secondaryText = Color(red: 0.557, green: 0.557, blue: 0.576)    // #8E8E93
-    static let accentRed = Color(red: 0.980, green: 0.176, blue: 0.282)        // #FA2D48
-    static let spotifyGreen = Color(red: 0.114, green: 0.725, blue: 0.329)     // #1DB954
+    static let background = ReChordColorTokens.dark.background
+    static let surface = ReChordColorTokens.dark.surface
+    static let surfaceContainer = ReChordColorTokens.dark.surfaceContainer
+    static let surfaceElevated = ReChordColorTokens.dark.surfaceContainerHigh
+    static let surfaceHigh = ReChordColorTokens.dark.surfaceContainerHighest
+    static let outline = ReChordColorTokens.dark.outline
+    static let secondaryText = ReChordColorTokens.dark.onSurfaceVariant
+    static let accentRed = ReChordColorTokens.dark.accentRed
+    static let spotifyGreen = ReChordColorTokens.dark.spotifyGreen
 
     static let glassEdge = Color.white.opacity(0.14)
     static let hairline = Color.white.opacity(0.08)
@@ -29,21 +433,22 @@ enum ReChordTheme {
 /// Crisp vector monogram matching ReChord's top-left brand emblem on Home.
 struct ReChordLogoMark: View {
     var size: CGFloat = 28
+    @Environment(\.rechordPalette) private var palette
 
     var body: some View {
         ZStack {
             Circle()
-                .stroke(.white, lineWidth: size * 0.085)
+                .stroke(palette.primary, lineWidth: size * 0.085)
                 .frame(width: size, height: size)
             Circle()
                 .trim(from: 0.08, to: 0.72)
-                .stroke(.white.opacity(0.85), style: StrokeStyle(lineWidth: size * 0.065, lineCap: .round))
+                .stroke(palette.primary.opacity(0.85), style: StrokeStyle(lineWidth: size * 0.065, lineCap: .round))
                 .frame(width: size * 0.66, height: size * 0.66)
                 .rotationEffect(.degrees(-28))
             HStack(spacing: size * 0.06) {
-                Capsule().fill(.white).frame(width: size * 0.07, height: size * 0.22)
-                Capsule().fill(.white).frame(width: size * 0.07, height: size * 0.34)
-                Capsule().fill(.white).frame(width: size * 0.07, height: size * 0.20)
+                Capsule().fill(palette.primary).frame(width: size * 0.07, height: size * 0.22)
+                Capsule().fill(palette.primary).frame(width: size * 0.07, height: size * 0.34)
+                Capsule().fill(palette.primary).frame(width: size * 0.07, height: size * 0.20)
             }
         }
         .accessibilityLabel("ReChord")
@@ -59,26 +464,31 @@ struct ReChordGlassCircleButton: View {
     var isActive: Bool = false
     let action: () -> Void
 
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceBlur) private var reduceBlur
+
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(isActive ? Color.black : Color.white)
+                .foregroundStyle(isActive ? palette.onPrimary : palette.glassContent)
                 .frame(width: size, height: size)
                 .background {
                     if isActive {
-                        Circle().fill(Color.white)
+                        Circle().fill(palette.primary)
+                    } else if reduceBlur {
+                        Circle().fill(palette.surface)
                     } else {
                         Circle()
                             .fill(.ultraThinMaterial)
-                            .overlay(Circle().fill(Color.black.opacity(0.35)))
+                            .overlay(Circle().fill(palette.glassTint))
                     }
                 }
                 .overlay(
                     Circle()
-                        .stroke(ReChordTheme.glassEdge, lineWidth: 0.8)
+                        .stroke(palette.glassEdge, lineWidth: 0.8)
                 )
-                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                .shadow(color: .black.opacity(palette.isDark ? 0.45 : 0.14), radius: 10, y: 4)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -87,6 +497,8 @@ struct ReChordGlassCircleButton: View {
 
 /// Outlined pill badge matching upstream ReChord's `Hi-Res` badge on track rows.
 struct HiResPillBadge: View {
+    @Environment(\.rechordPalette) private var palette
+
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: "waveform")
@@ -94,13 +506,14 @@ struct HiResPillBadge: View {
             Text("Hi-Res")
                 .font(.system(size: 10, weight: .semibold))
         }
-        .foregroundStyle(.white.opacity(0.88))
+        .foregroundStyle(palette.onSurface.opacity(0.88))
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Color.white.opacity(0.06), in: Capsule())
+        .background(palette.onSurface.opacity(0.06), in: Capsule())
         .overlay(
-            Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.8)
+            Capsule().stroke(palette.onSurface.opacity(0.28), lineWidth: 0.8)
         )
+        .accessibilityLabel("Hi-Res Audio")
     }
 }
 
@@ -173,7 +586,6 @@ struct ArtworkMeshPalette: Equatable, Sendable {
         let avgBotG = botCount > 0 ? botG / botCount : 0.07
         let avgBotB = botCount > 0 ? botB / botCount : 0.10
 
-        // Deepen background tones so white controls and text always retain strong contrast.
         let topColor = Color(
             red: max(0.06, min(0.38, avgTopR * 0.52)),
             green: max(0.06, min(0.38, avgTopG * 0.52)),
@@ -190,7 +602,6 @@ struct ArtworkMeshPalette: Equatable, Sendable {
             blue: max(0.04, min(0.24, avgBotB * 0.34))
         )
 
-        // Brighten the extracted vibrant hue for title/scrubber/transport highlights.
         let accentColor: Color
         if bestSat > 0.18 {
             accentColor = Color(

@@ -1,0 +1,694 @@
+// ReChord for iOS/iPadOS — GNU GPL-3.0
+// See LICENSE and NOTICE for full license text and upstream credits.
+// Shared UI components adapted from dabestakoh/ReChord (GPL-3.0):
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/components/SquirclePillShape.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/components/Skeletons.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/components/Common.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/components/PillSegmentedControl.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/ThinSlider.kt
+
+import SwiftUI
+import UIKit
+
+// MARK: - Squircle Pill Shape
+
+/// Superellipse pill shape (`|x|^n + |y|^n = 1`, `n = 2.1`) matching Android `SquirclePillShape.kt`.
+public struct SquirclePillShape: Shape, Sendable {
+    public var exponent: CGFloat
+    public var quarterSteps: Int
+
+    public init(exponent: CGFloat = 2.1, quarterSteps: Int = 32) {
+        self.exponent = max(1.0, exponent)
+        self.quarterSteps = max(4, quarterSteps)
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        guard rect.width > 0, rect.height > 0 else { return Path() }
+
+        let r = min(rect.width, rect.height) * 0.5
+        let halfW = rect.width * 0.5
+        let halfH = rect.height * 0.5
+        let cx = rect.midX
+        let cy = rect.midY
+        let straightX = max(0, halfW - r)
+        let straightY = max(0, halfH - r)
+        let invN = 2.0 / exponent
+
+        var points: [CGPoint] = []
+        points.reserveCapacity(quarterSteps * 4 + 4)
+
+        func cornerArc(centerX: CGFloat, centerY: CGFloat, startAngle: CGFloat, endAngle: CGFloat) {
+            for step in 0...quarterSteps {
+                let t = CGFloat(step) / CGFloat(quarterSteps)
+                let angle = startAngle + (endAngle - startAngle) * t
+                let cosA = cos(angle)
+                let sinA = sin(angle)
+                let sx: CGFloat = cosA >= 0 ? 1 : -1
+                let sy: CGFloat = sinA >= 0 ? 1 : -1
+                let x = centerX + sx * r * pow(abs(cosA), invN)
+                let y = centerY + sy * r * pow(abs(sinA), invN)
+                points.append(CGPoint(x: x, y: y))
+            }
+        }
+
+        // Top-right, bottom-right, bottom-left, top-left quadrants
+        cornerArc(centerX: cx + straightX, centerY: cy - straightY, startAngle: -.pi / 2, endAngle: 0)
+        cornerArc(centerX: cx + straightX, centerY: cy + straightY, startAngle: 0, endAngle: .pi / 2)
+        cornerArc(centerX: cx - straightX, centerY: cy + straightY, startAngle: .pi / 2, endAngle: .pi)
+        cornerArc(centerX: cx - straightX, centerY: cy - straightY, startAngle: .pi, endAngle: 1.5 * .pi)
+
+        var path = Path()
+        if let first = points.first {
+            path.move(to: first)
+            for pt in points.dropFirst() {
+                path.addLine(to: pt)
+            }
+            path.closeSubpath()
+        }
+        return path
+    }
+}
+
+// MARK: - Glass Surface Modifier
+
+public struct ReChordGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceBlur) private var reduceBlur
+
+    public func body(content: Content) -> some View {
+        content
+            .background {
+                if reduceBlur {
+                    shape.fill(palette.surface)
+                } else {
+                    shape
+                        .fill(.ultraThinMaterial)
+                        .overlay(shape.fill(palette.glassTint))
+                }
+            }
+            .overlay(
+                shape.strokeBorder(palette.glassEdge, lineWidth: 0.5)
+            )
+    }
+}
+
+public extension View {
+    func rechordGlass(cornerRadius: CGFloat = ReChordRadius.tile) -> some View {
+        modifier(ReChordGlassSurfaceModifier(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)))
+    }
+
+    func rechordGlassCapsule() -> some View {
+        modifier(ReChordGlassSurfaceModifier(shape: Capsule()))
+    }
+}
+
+// MARK: - Cards
+
+/// Standard surface container card matching Android ReChord's `12pt`–`16pt` surface cards.
+public struct ReChordCard<Content: View>: View {
+    let cornerRadius: CGFloat
+    let content: Content
+
+    @Environment(\.rechordPalette) private var palette
+
+    public init(
+        cornerRadius: CGFloat = ReChordRadius.shelfCard,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.cornerRadius = cornerRadius
+        self.content = content()
+    }
+
+    public var body: some View {
+        content
+            .background(
+                palette.surfaceContainer,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+            )
+    }
+}
+
+/// Square `150pt` shelf card matching Android `ShelfCard` (`HomeScreen.kt`).
+public struct ReChordShelfCard<Artwork: View>: View {
+    let title: String
+    let subtitle: String?
+    let isPinned: Bool
+    let width: CGFloat
+    let artwork: Artwork
+
+    @Environment(\.rechordPalette) private var palette
+
+    public init(
+        title: String,
+        subtitle: String? = nil,
+        isPinned: Bool = false,
+        width: CGFloat = ReChordSpacing.shelfCardWidth,
+        @ViewBuilder artwork: () -> Artwork
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.isPinned = isPinned
+        self.width = width
+        self.artwork = artwork()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            artwork
+                .frame(width: width, height: width)
+                .clipShape(RoundedRectangle(cornerRadius: ReChordRadius.shelfCard, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ReChordRadius.shelfCard, style: .continuous)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.onSurfaceVariant)
+                    }
+                    Text(title)
+                        .rechordTypography(ReChordTypography.titleMedium)
+                        .foregroundStyle(palette.onSurface)
+                        .lineLimit(1)
+                }
+
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .rechordTypography(ReChordTypography.bodyMedium)
+                        .foregroundStyle(palette.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .frame(width: width, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Shimmer Skeletons
+
+/// Shimmer placeholder block (`1400ms` linear sweep; static flat block when `Reduce Animation` is enabled).
+public struct ReChordShimmerBlock: View {
+    let width: CGFloat?
+    let height: CGFloat
+    let cornerRadius: CGFloat
+
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @State private var phase: CGFloat = -1.0
+
+    public init(
+        width: CGFloat? = nil,
+        height: CGFloat,
+        cornerRadius: CGFloat = ReChordRadius.skeletonLine
+    ) {
+        self.width = width
+        self.height = height
+        self.cornerRadius = cornerRadius
+    }
+
+    private var isStatic: Bool {
+        reduceAnimation || systemReduceMotion
+    }
+
+    public var body: some View {
+        let baseColor = palette.isDark ? ReChordColorTokens.hex(0x1C1C1E) : palette.surfaceVariant
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        Group {
+            if isStatic {
+                shape.fill(baseColor)
+            } else {
+                shape
+                    .fill(baseColor)
+                    .overlay {
+                        GeometryReader { geo in
+                            let bandWidth = max(40, geo.size.width * 0.5)
+                            LinearGradient(
+                                colors: [
+                                    .clear,
+                                    palette.onSurfaceVariant.opacity(0.16),
+                                    .clear
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: bandWidth)
+                            .offset(x: phase * (geo.size.width + bandWidth))
+                        }
+                        .clipped()
+                    }
+                    .clipShape(shape)
+                    .onAppear {
+                        phase = -1.0
+                        withAnimation(.linear(duration: 1.4).repeatForever(autoreverses: false)) {
+                            phase = 1.0
+                        }
+                    }
+            }
+        }
+        .frame(width: width, height: height)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Skeleton row matching `SongRowSkeleton` (`52pt` art + 2 text lines).
+public struct ReChordSongRowSkeleton: View {
+    public init() {}
+
+    public var body: some View {
+        HStack(spacing: 14) {
+            ReChordShimmerBlock(width: 52, height: 52, cornerRadius: ReChordRadius.rowThumb)
+            VStack(alignment: .leading, spacing: 8) {
+                ReChordShimmerBlock(width: 170, height: 14, cornerRadius: ReChordRadius.skeletonLine)
+                ReChordShimmerBlock(width: 110, height: 12, cornerRadius: ReChordRadius.skeletonLine)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, ReChordSpacing.pageGutter)
+        .padding(.vertical, 4)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Horizontal shelf skeleton matching `ShelfSkeleton` (`150pt` square cards).
+public struct ReChordShelfSkeleton: View {
+    let count: Int
+
+    public init(count: Int = 4) {
+        self.count = count
+    }
+
+    public var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: ReChordSpacing.shelfGap) {
+                ForEach(0..<count, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: 10) {
+                        ReChordShimmerBlock(
+                            width: ReChordSpacing.shelfCardWidth,
+                            height: ReChordSpacing.shelfCardWidth,
+                            cornerRadius: ReChordRadius.shelfCard
+                        )
+                        ReChordShimmerBlock(width: 118, height: 14, cornerRadius: ReChordRadius.skeletonLine)
+                        ReChordShimmerBlock(width: 84, height: 12, cornerRadius: ReChordRadius.skeletonLine)
+                    }
+                }
+            }
+            .padding(.horizontal, ReChordSpacing.pageGutter)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Buttons
+
+public enum ReChordPillButtonStyle {
+    case primary
+    case secondary
+}
+
+/// Full-capsule action button (e.g., Play / Shuffle) with subtle press feedback and haptics.
+public struct ReChordPillButton: View {
+    let title: String
+    let systemImage: String?
+    let style: ReChordPillButtonStyle
+    let action: () -> Void
+
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    public init(
+        _ title: String,
+        systemImage: String? = nil,
+        style: ReChordPillButtonStyle = .primary,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.style = style
+        self.action = action
+    }
+
+    public var body: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                Text(title)
+                    .rechordTypography(ReChordTypography.titleMedium)
+            }
+            .foregroundStyle(style == .primary ? palette.onPrimary : palette.onSurface)
+            .frame(maxWidth: .infinity)
+            .frame(height: 50)
+            .background(
+                style == .primary ? palette.primary : palette.surfaceContainerHigh,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(style == .primary ? .clear : palette.outline, lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(ReChordPressScaleButtonStyle(reduceAnimation: reduceAnimation || systemReduceMotion))
+        .accessibilityLabel(title)
+    }
+}
+
+private struct ReChordPressScaleButtonStyle: ButtonStyle {
+    let reduceAnimation: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceAnimation ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(reduceAnimation ? nil : .spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Chips & Segmented Control
+
+/// Filter / category pill chip matching Android ReChord's capsule chips.
+public struct ReChordChip: View {
+    let title: String
+    let systemImage: String?
+    let isSelected: Bool
+    let action: () -> Void
+
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    public init(
+        _ title: String,
+        systemImage: String? = nil,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.isSelected = isSelected
+        self.action = action
+    }
+
+    public var body: some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            action()
+        } label: {
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                Text(title)
+                    .rechordTypography(ReChordTypography.labelMedium)
+            }
+            .foregroundStyle(isSelected ? palette.onPrimary : palette.onSurface)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                isSelected ? palette.primary : palette.surfaceContainerHigh,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isSelected ? .clear : palette.hairline, lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+        .animation(reduceAnimation || systemReduceMotion ? nil : .easeInOut(duration: 0.2), value: isSelected)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// Capsule segmented control matching Android `PillSegmentedControl.kt`.
+public struct ReChordSegmentedControl<Option: Hashable & Identifiable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    let titleForOption: (Option) -> String
+
+    @Namespace private var indicatorNamespace
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    public init(
+        options: [Option],
+        selection: Binding<Option>,
+        titleForOption: @escaping (Option) -> String
+    ) {
+        self.options = options
+        self._selection = selection
+        self.titleForOption = titleForOption
+    }
+
+    private var disableMotion: Bool {
+        reduceAnimation || systemReduceMotion
+    }
+
+    public var body: some View {
+        HStack(spacing: 4) {
+            ForEach(options) { option in
+                let isSelected = option == selection
+                Button {
+                    guard option != selection else { return }
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    if disableMotion {
+                        selection = option
+                    } else {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                            selection = option
+                        }
+                    }
+                } label: {
+                    Text(titleForOption(option))
+                        .rechordTypography(ReChordTypography.labelMedium)
+                        .foregroundStyle(isSelected ? palette.onSurface : palette.onSurfaceVariant)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(palette.primaryContainer)
+                                    .matchedGeometryEffect(id: "rechord_segment_indicator", in: indicatorNamespace)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(palette.surfaceContainer, in: Capsule())
+        .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+    }
+}
+
+// MARK: - Thin Slider
+
+/// Thumb-less hairline capsule slider (`7pt` idle → `12pt` active) matching Android `ThinSlider.kt`.
+public struct ReChordThinSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var idleHeight: CGFloat = 7
+    var activeHeight: CGFloat = 12
+    var tint: Color? = nil
+    var accessibilityLabelText: String = "Playback Position"
+    var onEditingChanged: (Bool) -> Void = { _ in }
+
+    @State private var isDragging = false
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    public init(
+        value: Binding<Double>,
+        in range: ClosedRange<Double> = 0...1,
+        idleHeight: CGFloat = 7,
+        activeHeight: CGFloat = 12,
+        tint: Color? = nil,
+        accessibilityLabel: String = "Playback Position",
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self._value = value
+        self.range = range
+        self.idleHeight = idleHeight
+        self.activeHeight = activeHeight
+        self.tint = tint
+        self.accessibilityLabelText = accessibilityLabel
+        self.onEditingChanged = onEditingChanged
+    }
+
+    private var normalizedFraction: Double {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return 0 }
+        return min(1, max(0, (value - range.lowerBound) / span))
+    }
+
+    private var barHeight: CGFloat {
+        isDragging ? activeHeight : idleHeight
+    }
+
+    public var body: some View {
+        let activeColor = (tint ?? palette.primary).opacity(0.92)
+        let trackColor = (tint ?? palette.primary).opacity(0.26)
+        let disableMotion = reduceAnimation || systemReduceMotion
+
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let fillWidth = width * normalizedFraction
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(trackColor)
+                    .frame(height: barHeight)
+
+                Capsule()
+                    .fill(activeColor)
+                    .frame(width: max(barHeight, fillWidth), height: barHeight)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        if !isDragging {
+                            isDragging = true
+                            onEditingChanged(true)
+                        }
+                        let fraction = min(1, max(0, Double(gesture.location.x / width)))
+                        let span = range.upperBound - range.lowerBound
+                        value = range.lowerBound + fraction * span
+                    }
+                    .onEnded { _ in
+                        isDragging = false
+                        onEditingChanged(false)
+                    }
+            )
+            .animation(disableMotion ? nil : .spring(response: 0.30, dampingFraction: 0.50), value: isDragging)
+        }
+        .frame(height: activeHeight + 22)
+        .accessibilityElement()
+        .accessibilityLabel(accessibilityLabelText)
+        .accessibilityValue("\(Int((normalizedFraction * 100).rounded())) percent")
+        .accessibilityAdjustableAction { direction in
+            let step = (range.upperBound - range.lowerBound) * 0.05
+            switch direction {
+            case .increment:
+                value = min(range.upperBound, value + step)
+            case .decrement:
+                value = max(range.lowerBound, value - step)
+            @unknown default:
+                break
+            }
+        }
+    }
+}
+
+// MARK: - SwiftUI Previews
+
+private enum PreviewSegmentOption: String, CaseIterable, Identifiable {
+    case familiar = "Familiar"
+    case discovery = "Discovery"
+    var id: String { rawValue }
+}
+
+private struct SharedComponentsPreviewHost: View {
+    let mode: ReChordThemeMode
+    var reduceAnimation: Bool = false
+    var reduceBlur: Bool = false
+
+    @State private var segment: PreviewSegmentOption = .familiar
+    @State private var sliderValue: Double = 0.62
+
+    var body: some View {
+        let palette = ReChordColorTokens.resolved(for: mode, systemColorScheme: mode == .light ? .light : .dark)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    ReChordLogoMark(size: 30)
+                    Text("Design System · \(mode.displayName)")
+                        .rechordTypography(ReChordTypography.headlineMedium)
+                        .foregroundStyle(palette.onBackground)
+                    Spacer()
+                    ReChordGlassCircleButton(systemImage: "gearshape.fill", label: "Settings") {}
+                }
+
+                HStack(spacing: 12) {
+                    ReChordPillButton("Play", systemImage: "play.fill", style: .primary) {}
+                    ReChordPillButton("Shuffle", systemImage: "shuffle", style: .secondary) {}
+                }
+
+                HStack(spacing: 8) {
+                    ReChordChip("Songs", isSelected: true) {}
+                    ReChordChip("Hi-Res", systemImage: "waveform", isSelected: false) {}
+                    ReChordChip("Albums", isSelected: false) {}
+                }
+
+                ReChordSegmentedControl(
+                    options: PreviewSegmentOption.allCases,
+                    selection: $segment
+                ) { $0.rawValue }
+
+                ReChordThinSlider(value: $sliderValue, in: 0...1)
+
+                ReChordCard {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Glass & Card Surface")
+                                .rechordTypography(ReChordTypography.titleMedium)
+                                .foregroundStyle(palette.onSurface)
+                            Text("Reduce Blur: \(reduceBlur ? "On" : "Off") · Reduce Animation: \(reduceAnimation ? "On" : "Off")")
+                                .rechordTypography(ReChordTypography.bodyMedium)
+                                .foregroundStyle(palette.onSurfaceVariant)
+                        }
+                        Spacer()
+                        HiResPillBadge()
+                    }
+                    .padding(14)
+                }
+
+                ReChordSongRowSkeleton()
+                ReChordShelfSkeleton(count: 3)
+            }
+            .padding(ReChordSpacing.pageGutter)
+        }
+        .background(palette.background.ignoresSafeArea())
+        .environment(\.rechordPalette, palette)
+        .environment(\.rechordReduceAnimation, reduceAnimation)
+        .environment(\.rechordReduceBlur, reduceBlur)
+        .preferredColorScheme(mode.preferredColorScheme)
+    }
+}
+
+#Preview("Dark Mode") {
+    SharedComponentsPreviewHost(mode: .dark)
+}
+
+#Preview("True-Black AMOLED") {
+    SharedComponentsPreviewHost(mode: .amoled)
+}
+
+#Preview("Light Mode") {
+    SharedComponentsPreviewHost(mode: .light)
+}
+
+#Preview("Reduced Motion & Blur") {
+    SharedComponentsPreviewHost(mode: .dark, reduceAnimation: true, reduceBlur: true)
+}

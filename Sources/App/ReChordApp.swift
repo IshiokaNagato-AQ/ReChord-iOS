@@ -6,6 +6,7 @@ import SwiftUI
 @main
 struct ReChordApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    @State private var appearance = AppearanceSettings.shared
 
     init() {
         AppDiagnosticsMonitor.shared.start()
@@ -14,7 +15,7 @@ struct ReChordApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appearance.themeMode.preferredColorScheme)
         }
         .onChange(of: scenePhase) { _, newPhase in
             AppDiagnosticsMonitor.shared.recordScenePhase(newPhase)

@@ -11,10 +11,12 @@ struct AudioSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var appLog = AppLog.shared
+    @State private var appearance = AppearanceSettings.shared
     @State private var ytAuth = YouTubeAuthStore.shared
     @State private var showYouTubeLogin = false
     @State private var copiedLogs = false
     @State private var selectedLogCategory = "All"
+    @Environment(\.rechordPalette) private var palette
 
     private var logCategories: [String] {
         ["All"] + appLog.availableCategories
@@ -112,6 +114,21 @@ struct AudioSettingsView: View {
                     }
                 }
 
+                Section("Appearance") {
+                    Picker("Theme", selection: $appearance.themeMode) {
+                        ForEach(ReChordThemeMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .accessibilityIdentifier("settings_theme_picker")
+
+                    Toggle("Reduce Animation", isOn: $appearance.reduceAnimation)
+                        .accessibilityIdentifier("settings_reduce_animation")
+
+                    Toggle("Reduce Blur", isOn: $appearance.reduceBlur)
+                        .accessibilityIdentifier("settings_reduce_blur")
+                }
+
                 Section(diagnosticsSectionTitle) {
                     Picker("Category", selection: $selectedLogCategory) {
                         ForEach(logCategories, id: \.self) { category in
@@ -182,13 +199,18 @@ struct AudioSettingsView: View {
                     LabeledContent("Build", value: appVersion)
                     LabeledContent("Device", value: "\(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
                     LabeledContent("License", value: "GNU GPL-3.0")
-                    Text("Inspired by ReChord (dabestakoh/ReChord), built on BitChord (kushagrasinghx/BitChord), with credits to Mochy Music and Auris.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Credits")
+                            .font(.subheadline.weight(.medium))
+                        Text("UI adapted from ReChord by dabestakoh (GPL-3.0), which is a fork of BitChord by kushagrasinghx (GPL-3.0).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("settings_credits_row")
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(ReChordTheme.background)
+            .background(palette.background)
             .navigationTitle("Audio & Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -201,6 +223,6 @@ struct AudioSettingsView: View {
                 YouTubeWebLoginSheet()
             }
         }
-        .tint(.white)
+        .tint(palette.primary)
     }
 }

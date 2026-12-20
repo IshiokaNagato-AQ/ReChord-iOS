@@ -52,13 +52,19 @@ final class AppModel {
 
 struct ContentView: View {
     @State private var model = AppModel()
+    @State private var appearance = AppearanceSettings.shared
     @State private var selectedTab: ReChordTab = .home
     @State private var showingNowPlaying = false
     @State private var showingSettings = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     var body: some View {
+        let palette = appearance.resolvedPalette(systemColorScheme: colorScheme)
+        let reduceAnimation = appearance.effectiveReduceAnimation(systemReduceMotion: systemReduceMotion)
+
         ZStack(alignment: .bottom) {
-            ReChordTheme.background.ignoresSafeArea()
+            palette.background.ignoresSafeArea()
 
             // Main tab host (keeps each tab's NavigationStack state alive).
             ZStack {
@@ -134,6 +140,9 @@ struct ContentView: View {
                 model.historyStore.recordPlay(track)
             }
         }
+        .environment(\.rechordPalette, palette)
+        .environment(\.rechordReduceAnimation, reduceAnimation)
+        .environment(\.rechordReduceBlur, appearance.reduceBlur)
         .fullScreenCover(isPresented: $showingNowPlaying) {
             NowPlayingView(libraryStore: model.libraryStore, playback: model.playback)
         }
