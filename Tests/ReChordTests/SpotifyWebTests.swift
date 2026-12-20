@@ -127,4 +127,81 @@ final class SpotifyWebTests: XCTestCase {
         XCTAssertEqual(token.expiresAt.timeIntervalSince1970, 1_900_000_000, accuracy: 1)
         XCTAssertNil(token.clientId)
     }
+
+    func testAllowedWebViewNavigationPolicy() throws {
+        let allowedMain = [
+            "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
+            "https://open.spotify.com/",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://www.recaptcha.net/recaptcha/api2/anchor",
+            "https://apis.google.com/js/api.js",
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform",
+            "about:blank",
+            "about:srcdoc",
+        ]
+        for raw in allowedMain {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertTrue(SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: true), "Expected allowed main-frame URL: \(raw)")
+            XCTAssertTrue(SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: false), "Expected allowed subframe URL: \(raw)")
+        }
+
+        let subframeOnly = [
+            "blob:https://accounts.spotify.com/1234",
+            "data:text/html,<h1>ok</h1>",
+        ]
+        for raw in subframeOnly {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: true), "Expected blocked main-frame URL: \(raw)")
+            XCTAssertTrue(SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: false), "Expected allowed subframe URL: \(raw)")
+        }
+
+        let blocked = [
+            "spotify://open",
+            "spotify:track:123",
+            "itms-apps://itunes.apple.com/app/id324684580",
+            "itmss://itunes.apple.com/app/id324684580",
+            "http://open.spotify.com/",
+            "javascript:void(0)",
+        ]
+        for raw in blocked {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: true), "Expected blocked main-frame URL: \(raw)")
+            XCTAssertFalse(SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: false), "Expected blocked subframe URL: \(raw)")
+        }
+        if let emptyHost = URL(string: "https://") {
+            XCTAssertFalse(SpotifyWebSupport.isAllowedWebViewNavigation(url: emptyHost, isMainFrame: true))
+            XCTAssertFalse(SpotifyWebSupport.isAllowedWebViewNavigation(url: emptyHost, isMainFrame: false))
+        }
+    }
+
+    func testIgnorableWebViewErrors() {
+        let urlCancelled = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        let frameInterrupted = NSError(domain: "WebKitErrorDomain", code: 102)
+        let offline = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        let otherWebKit = NSError(domain: "WebKitErrorDomain", code: 101)
+
+        XCTAssertTrue(SpotifyWebSupport.isIgnorableWebViewError(urlCancelled))
+        XCTAssertTrue(SpotifyWebSupport.isIgnorableWebViewError(frameInterrupted))
+        XCTAssertFalse(SpotifyWebSupport.isIgnorableWebViewError(offline))
+        XCTAssertFalse(SpotifyWebSupport.isIgnorableWebViewError(otherWebKit))
+    }
+
+    func testRedactedURLSummaryOnlyLogsSchemeAndHost() {
+        XCTAssertEqual(
+            SpotifyWebSupport.redactedURLSummary(URL(string: "https://accounts.spotify.com/login?email=user@example.com&sp_dc=secret#frag")),
+            "https://accounts.spotify.com"
+        )
+        XCTAssertEqual(
+            SpotifyWebSupport.redactedURLSummary(URL(string: "spotify://open/track/123?token=abc")),
+            "spotify://open"
+        )
+        XCTAssertEqual(
+            SpotifyWebSupport.redactedURLSummary(URL(string: "about:blank")),
+            "about:"
+        )
+        XCTAssertEqual(
+            SpotifyWebSupport.redactedURLSummary(nil),
+            "none"
+        )
+    }
 }

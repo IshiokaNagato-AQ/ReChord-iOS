@@ -521,21 +521,43 @@ public final class SpotifyAccountStore {
         errorMessage = nil
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            AppLog.log("Spotify-Auth", "Web login returned empty session cookie")
             errorMessage = "Spotify login did not return a session cookie."
             return
         }
         isBusy = true
         defer { isBusy = false }
+        AppLog.log("Spotify-Auth", "Validating web session cookie")
         do {
             _ = try await webTokens.token(cookie: trimmed, forceRefresh: true)
             SpotifyWebCookieStore.save(trimmed)
             webCookie = trimmed
             method = .web
             isConnected = true
+            AppLog.log("Spotify-Auth", "Spotify web session connected")
             await loadAccountName()
         } catch {
+            AppLog.log("Spotify-Auth", "Spotify web session validation failed (\(Self.redactedErrorTag(error)))")
             errorMessage = error.localizedDescription
         }
+    }
+
+    private static func redactedErrorTag(_ error: Error) -> String {
+        if let accountError = error as? SpotifyAccountError {
+            switch accountError {
+            case .notConfigured: return "notConfigured"
+            case .cancelled: return "cancelled"
+            case .invalidCallback: return "invalidCallback"
+            case .notConnected: return "notConnected"
+            case .http(let status, _): return "http-\(status)"
+            case .invalidResponse: return "invalidResponse"
+            case .webLoginTimeout: return "webLoginTimeout"
+            case .webLoginFailed: return "webLoginFailed"
+            case .webSessionExpired: return "webSessionExpired"
+            }
+        }
+        let ns = error as NSError
+        return "\(ns.domain) \(ns.code)"
     }
 
     public func disconnect() {

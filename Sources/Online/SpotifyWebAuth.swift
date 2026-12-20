@@ -81,8 +81,51 @@ public enum SpotifyWebSupport {
     public static let gqlURL = URL(string: "https://api-partner.spotify.com/pathfinder/v2/query")!
     public static let chromeUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    public static let mobileSafariUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
     public static let webPlayerURL = URL(string: "https://open.spotify.com/")!
     public static let loginURL = URL(string: "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F")!
+
+    /// Allows HTTPS pages and standard browser subframe schemes (`about:`, subframe `blob:`/`data:`)
+    /// while blocking custom app schemes (`spotify://`, `itms-apps://`, etc.) and insecure `http://`.
+    public static func isAllowedWebViewNavigation(url: URL, isMainFrame: Bool) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return false }
+        switch scheme {
+        case "https":
+            guard let host = url.host, !host.isEmpty else { return false }
+            return true
+        case "about":
+            return true
+        case "blob", "data":
+            return !isMainFrame
+        default:
+            return false
+        }
+    }
+
+    /// Returns true for expected cancellation/interruption errors raised when WebKit redirects
+    /// or when `decidePolicyFor` intentionally cancels a custom app-scheme link.
+    public static func isIgnorableWebViewError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+            return true
+        }
+        if ns.domain == "WebKitErrorDomain" && ns.code == 102 {
+            return true
+        }
+        return false
+    }
+
+    /// Formats a URL for diagnostics logging with scheme and host only (never path, query, or fragment).
+    public static func redactedURLSummary(_ url: URL?) -> String {
+        guard let url, let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+            return "none"
+        }
+        if let host = url.host?.lowercased(), !host.isEmpty {
+            return "\(scheme)://\(host)"
+        }
+        return "\(scheme):"
+    }
 
     public static let libraryHash = "973e511ca44261fda7eebac8b653155e7caee3675abb4fb110cc1b8c78b091c3"
     public static let playlistHash = "346811f856fb0b7e4f6c59f8ebea78dd081c6e2fb01b77c954b26259d5fc6763"
@@ -383,9 +426,11 @@ final class SpotifyHarvestHandler: NSObject, WKScriptMessageHandler, WKNavigatio
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
         guard let url = navigationAction.request.url,
-              url.scheme?.lowercased() == "https"
+              SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: isMainFrame)
         else {
+            AppLog.log("Spotify-Auth", "Harvest blocked navigation (\(SpotifyWebSupport.redactedURLSummary(navigationAction.request.url)), main=\(isMainFrame))")
             decisionHandler(.cancel)
             return
         }
@@ -401,9 +446,9 @@ final class SpotifyHarvestHandler: NSObject, WKScriptMessageHandler, WKNavigatio
     }
 
     private func failWithNavigationError(_ error: Error) {
+        if SpotifyWebSupport.isIgnorableWebViewError(error) { return }
         let ns = error as NSError
-        // Cancelled loads happen during normal redirects; ignore them.
-        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        AppLog.log("Spotify-Auth", "Harvest navigation error [\(ns.domain) \(ns.code)]")
         fail(SpotifyAccountError.webLoginFailed("Could not load Spotify. Check your internet connection and try again."))
     }
 
@@ -413,6 +458,7 @@ final class SpotifyHarvestHandler: NSObject, WKScriptMessageHandler, WKNavigatio
         else {
             return
         }
+        AppLog.log("Spotify-Auth", "Harvested web token (hasClientId=\(token.clientId != nil))")
         finish(.success(token))
     }
 
@@ -520,9 +566,11 @@ final class SpotifyWebTokenProvider {
             let timeout = Task { @MainActor [weak handler] in
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
                 guard !Task.isCancelled else { return }
+                AppLog.log("Spotify-Auth", "Hidden token harvest timed out after 20s")
                 handler?.fail(SpotifyAccountError.webLoginTimeout)
             }
             handler.onFinish = { timeout.cancel() }
+            AppLog.log("Spotify-Auth", "Starting hidden token harvest (\(SpotifyWebSupport.redactedURLSummary(SpotifyWebSupport.webPlayerURL)))")
             webView.load(URLRequest(url: SpotifyWebSupport.webPlayerURL))
         }
     }

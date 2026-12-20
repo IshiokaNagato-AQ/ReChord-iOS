@@ -19,25 +19,23 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         let configuration = WKWebViewConfiguration()
         // Private session: the app keeps only the sp_dc cookie in the Keychain.
         configuration.websiteDataStore = .nonPersistent()
-        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.customUserAgent = SpotifyWebSupport.chromeUserAgent
+        webView.customUserAgent = SpotifyWebSupport.mobileSafariUserAgent
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.isOpaque = false
         webView.backgroundColor = UIColor(red: 0.07, green: 0.07, blue: 0.07, alpha: 1)
+        AppLog.log("Spotify-Auth", "Opening Spotify login WebView (\(SpotifyWebSupport.redactedURLSummary(SpotifyWebSupport.loginURL)))")
         webView.load(URLRequest(url: SpotifyWebSupport.loginURL))
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let parent: SpotifyWebLoginView
         private var finished = false
-        private let allowedHostSuffixes = [
-            "spotify.com", "scdn.co", "google.com", "gstatic.com", "facebook.com", "apple.com",
-        ]
         /// WebKit's `_WKNavigationActionPolicyAllowWithoutTryingAppLink` prevents iOS Universal Links
         /// from bouncing `https://open.spotify.com/` out of the WKWebView into the native Spotify app.
         private static let allowWithoutAppLink = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
@@ -46,9 +44,9 @@ struct SpotifyWebLoginView: UIViewRepresentable {
             self.parent = parent
         }
 
-        private func isAllowed(_ url: URL) -> Bool {
-            guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
-            return allowedHostSuffixes.contains { host == $0 || host.hasSuffix("." + $0) }
+        private func isSpotifyHost(_ url: URL?) -> Bool {
+            guard let host = url?.host?.lowercased() else { return false }
+            return host == "spotify.com" || host.hasSuffix(".spotify.com")
         }
 
         private func checkForSessionCookie(in webView: WKWebView) {
@@ -60,6 +58,7 @@ struct SpotifyWebLoginView: UIViewRepresentable {
                 }
                 self.finished = true
                 DispatchQueue.main.async {
+                    AppLog.log("Spotify-Auth", "Captured sp_dc cookie (\(SpotifyWebSupport.redactedURLSummary(webView.url)))")
                     self.parent.onConnected(cookie.value)
                 }
             }
@@ -70,18 +69,38 @@ struct SpotifyWebLoginView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            guard let url = navigationAction.request.url else {
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            guard let url = navigationAction.request.url,
+                  SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: isMainFrame)
+            else {
+                AppLog.log("Spotify-Auth", "Login blocked navigation (\(SpotifyWebSupport.redactedURLSummary(navigationAction.request.url)), main=\(isMainFrame))")
                 decisionHandler(.cancel)
                 return
             }
-            if !isAllowed(url) {
-                decisionHandler(.cancel)
-                return
+            if isMainFrame {
+                AppLog.log("Spotify-Auth", "Login navigate (\(SpotifyWebSupport.redactedURLSummary(url)))")
             }
-            if url.host?.lowercased() == "open.spotify.com" {
+            if isSpotifyHost(url) {
                 checkForSessionCookie(in: webView)
             }
             decisionHandler(Self.allowWithoutAppLink)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil,
+               let url = navigationAction.request.url,
+               SpotifyWebSupport.isAllowedWebViewNavigation(url: url, isMainFrame: true) {
+                AppLog.log("Spotify-Auth", "Login popup loaded in-place (\(SpotifyWebSupport.redactedURLSummary(url)))")
+                webView.load(navigationAction.request)
+            } else {
+                AppLog.log("Spotify-Auth", "Login popup blocked (\(SpotifyWebSupport.redactedURLSummary(navigationAction.request.url)))")
+            }
+            return nil
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -91,14 +110,19 @@ struct SpotifyWebLoginView: UIViewRepresentable {
             }
         }
 
+        func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+            AppLog.log("Spotify-Auth", "Login redirect (\(SpotifyWebSupport.redactedURLSummary(webView.url)))")
+            if isSpotifyHost(webView.url) {
+                checkForSessionCookie(in: webView)
+            }
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             DispatchQueue.main.async {
                 self.parent.isLoading = false
             }
-            guard !finished,
-                  let url = webView.url,
-                  url.host?.lowercased() == "open.spotify.com"
-            else {
+            AppLog.log("Spotify-Auth", "Login loaded (\(SpotifyWebSupport.redactedURLSummary(webView.url)))")
+            guard !finished, isSpotifyHost(webView.url) else {
                 return
             }
             checkForSessionCookie(in: webView)
@@ -113,9 +137,9 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         }
 
         private func showFailure(_ error: Error) {
+            if SpotifyWebSupport.isIgnorableWebViewError(error) { return }
             let ns = error as NSError
-            // Blocked redirects and cancelled loads are normal; do not show an error for them.
-            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+            AppLog.log("Spotify-Auth", "Login navigation error [\(ns.domain) \(ns.code)]")
             DispatchQueue.main.async {
                 self.parent.isLoading = false
                 self.parent.errorMessage = "Could not load Spotify. Check your internet connection and try again."
