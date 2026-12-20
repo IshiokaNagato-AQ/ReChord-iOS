@@ -136,7 +136,7 @@ final class ReChordSmokeUITests: XCTestCase {
                 sleep(6)
                 capture("10_playback_mini_player")
 
-                let miniPlayer = app.descendants(matching: .any)["mini_player_bar"].firstMatch
+                let miniPlayer = app.buttons["mini_player_open"].firstMatch
                 if miniPlayer.waitForExistence(timeout: 5) && miniPlayer.isHittable {
                     miniPlayer.tap()
                     sleep(2)

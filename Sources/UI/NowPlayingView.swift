@@ -13,25 +13,32 @@ struct MiniPlayerBar: View {
     var body: some View {
         if let track = playback.currentTrack {
             HStack(spacing: 12) {
-                ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName),
-                    remoteURL: track.remoteArtworkURL,
-                    cornerRadius: 8
-                )
-                .frame(width: 40, height: 40)
+                Button(action: onTap) {
+                    HStack(spacing: 12) {
+                        ArtworkView(
+                            image: libraryStore.artworkImage(for: track.artworkFileName),
+                            remoteURL: track.remoteArtworkURL,
+                            cornerRadius: 8
+                        )
+                        .frame(width: 40, height: 40)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(playback.isLoadingStream ? "Connecting stream…" : track.artist)
-                        .font(.caption)
-                        .foregroundStyle(ReChordTheme.secondaryText)
-                        .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(playback.isLoadingStream ? "Connecting stream…" : track.artist)
+                                .font(.caption)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
                 }
-
-                Spacer(minLength: 8)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("mini_player_open")
 
                 if playback.isLoadingStream {
                     ProgressView()
@@ -71,8 +78,6 @@ struct MiniPlayerBar: View {
                     .stroke(ReChordTheme.glassEdge, lineWidth: 0.85)
             )
             .shadow(color: .black.opacity(0.5), radius: 14, y: 6)
-            .contentShape(Capsule())
-            .onTapGesture(perform: onTap)
             .padding(.horizontal, 18)
             .accessibilityIdentifier("mini_player_bar")
         }

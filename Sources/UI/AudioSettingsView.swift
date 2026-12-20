@@ -157,5 +157,6 @@ struct AudioSettingsView: View {
                 YouTubeWebLoginSheet()
             }
         }
+        .tint(.white)
     }
 }
