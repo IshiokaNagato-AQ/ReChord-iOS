@@ -2,7 +2,9 @@
 // See LICENSE and NOTICE for full license text and upstream credits.
 
 import SwiftUI
+import UIKit
 
+/// Floating Liquid Glass Mini Player pill matching upstream `dabestakoh/ReChord` (`home.jpg` / `local-music.jpg`).
 struct MiniPlayerBar: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
@@ -16,15 +18,16 @@ struct MiniPlayerBar: View {
                     remoteURL: track.remoteArtworkURL,
                     cornerRadius: 8
                 )
-                .frame(width: 42, height: 42)
+                .frame(width: 40, height: 40)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                     Text(playback.isLoadingStream ? "Connecting stream…" : track.artist)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ReChordTheme.secondaryText)
                         .lineLimit(1)
                 }
 
@@ -32,14 +35,16 @@ struct MiniPlayerBar: View {
 
                 if playback.isLoadingStream {
                     ProgressView()
-                        .frame(width: 36, height: 36)
+                        .tint(.white)
+                        .frame(width: 34, height: 34)
                 } else {
                     Button {
                         playback.togglePlayPause()
                     } label: {
                         Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .frame(width: 36, height: 36)
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
                     }
                     .buttonStyle(.plain)
                 }
@@ -48,27 +53,34 @@ struct MiniPlayerBar: View {
                     playback.nextTrack()
                 } label: {
                     Image(systemName: "forward.fill")
-                        .font(.subheadline)
-                        .frame(width: 32, height: 36)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 34)
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Capsule().fill(Color.black.opacity(0.45)))
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(.white.opacity(0.12), lineWidth: 0.75)
+                Capsule()
+                    .stroke(ReChordTheme.glassEdge, lineWidth: 0.85)
             )
-            .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
-            .contentShape(Rectangle())
+            .shadow(color: .black.opacity(0.5), radius: 14, y: 6)
+            .contentShape(Capsule())
             .onTapGesture(perform: onTap)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
+            .padding(.horizontal, 18)
+            .accessibilityIdentifier("mini_player_bar")
         }
     }
 }
 
+/// Full-bleed artwork Now Playing screen with color-extracted mesh gradient and inline Queue view,
+/// matching upstream `dabestakoh/ReChord` (`now-playing-default.jpg` & `queue-autoplay.jpg`).
 struct NowPlayingView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
@@ -77,6 +89,8 @@ struct NowPlayingView: View {
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var showingAudioSheet = false
+    @State private var showingQueue = false
+    @State private var palette: ArtworkMeshPalette = .fallback
 
     private var displayedTime: Double {
         isScrubbing ? scrubValue : playback.currentTimeSeconds
@@ -84,179 +98,456 @@ struct NowPlayingView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.12, green: 0.11, blue: 0.24),
-                    Color(red: 0.05, green: 0.06, blue: 0.10),
-                    Color(red: 0.03, green: 0.03, blue: 0.05),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            meshBackground
 
             if let track = playback.currentTrack {
-                VStack(spacing: 22) {
-                    Capsule()
-                        .fill(.white.opacity(0.28))
-                        .frame(width: 38, height: 5)
-                        .padding(.top, 10)
-
-                    Spacer(minLength: 4)
-
-                    ArtworkView(
-                        image: libraryStore.artworkImage(for: track.artworkFileName),
-                        remoteURL: track.remoteArtworkURL,
-                        cornerRadius: 20
-                    )
-                    .aspectRatio(1, contentMode: .fit)
-                    .frame(maxWidth: 340)
-                    .scaleEffect(playback.isPlaying ? 1.0 : 0.94)
-                    .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.78), value: playback.isPlaying)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(track.title)
-                            .font(.title2.bold())
-                            .lineLimit(1)
-                        Text("\(track.artist) — \(track.album)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    // Audio pipeline transparency pill (source spec -> actual AVAudioSession output).
-                    Button {
-                        playback.refreshAudioSnapshot()
-                        showingAudioSheet = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform")
-                                .font(.caption2.bold())
-                            Text("\(sourceBadge(for: track))  →  \(playback.audioSnapshot.formattedSampleRate) · \(playback.audioSnapshot.portTypeDescription)")
-                                .font(.caption2.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.08), in: Capsule())
-                        .foregroundStyle(.white.opacity(0.88))
-                    }
-                    .buttonStyle(.plain)
-
-                    // Scrub bar
-                    VStack(spacing: 6) {
-                        Slider(
-                            value: Binding(
-                                get: { displayedTime },
-                                set: { scrubValue = $0 }
-                            ),
-                            in: 0...max(1, playback.durationSeconds),
-                            onEditingChanged: { editing in
-                                isScrubbing = editing
-                                if !editing {
-                                    playback.seek(to: scrubValue)
-                                }
-                            }
-                        )
-                        .tint(.white)
-
-                        HStack {
-                            Text(TimeFormatting.mmss(displayedTime))
-                            Spacer()
-                            Text("-\(TimeFormatting.mmss(max(0, playback.durationSeconds - displayedTime)))")
-                        }
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    }
-
-                    // Transport controls
-                    HStack(spacing: 28) {
-                        Button {
-                            playback.toggleShuffle()
-                        } label: {
-                            Image(systemName: "shuffle")
-                                .font(.title3)
-                                .foregroundStyle(playback.queue.isShuffled ? Color.accentColor : .secondary)
-                        }
-
-                        Button {
-                            playback.previousTrack()
-                        } label: {
-                            Image(systemName: "backward.fill")
-                                .font(.title2)
-                        }
-
-                        if playback.isLoadingStream {
-                            ProgressView()
-                                .scaleEffect(1.4)
-                                .frame(width: 64, height: 64)
-                        } else {
-                            Button {
-                                playback.togglePlayPause()
-                            } label: {
-                                Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                    .font(.system(size: 64))
-                            }
-                        }
-
-                        Button {
-                            playback.nextTrack()
-                        } label: {
-                            Image(systemName: "forward.fill")
-                                .font(.title2)
-                        }
-
-                        Button {
-                            playback.cycleRepeatMode()
-                        } label: {
-                            Image(systemName: playback.queue.repeatMode.systemImage)
-                                .font(.title3)
-                                .foregroundStyle(playback.queue.repeatMode == .off ? .secondary : Color.accentColor)
-                        }
-                    }
-                    .foregroundStyle(.white)
-
-                    if let err = playback.playbackError {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .multilineTextAlignment(.center)
-                    }
-
-                    Spacer(minLength: 10)
-                }
-                .padding(.horizontal, 24)
-                .sheet(isPresented: $showingAudioSheet) {
-                    AudioPipelineSheet(
-                        track: track,
-                        streamInfo: playback.activeStreamInfo,
-                        snapshot: playback.audioSnapshot
-                    )
-                    .presentationDetents([.medium])
+                if showingQueue {
+                    inlineQueueContent(track: track)
+                        .transition(.opacity)
+                } else {
+                    fullBleedPlayerContent(track: track)
+                        .transition(.opacity)
                 }
             } else {
                 VStack(spacing: 12) {
                     Text("Nothing Playing")
                         .font(.headline)
+                        .foregroundStyle(.white)
                     Button("Close") { dismiss() }
+                        .foregroundStyle(.white)
                 }
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: showingQueue)
+        .task(id: playback.currentTrack?.id) {
+            await updatePalette(for: playback.currentTrack)
+        }
+        .sheet(isPresented: $showingAudioSheet) {
+            if let track = playback.currentTrack {
+                AudioPipelineSheet(
+                    track: track,
+                    streamInfo: playback.activeStreamInfo,
+                    snapshot: playback.audioSnapshot
+                )
+                .presentationDetents([.medium])
+                .preferredColorScheme(.dark)
             }
         }
     }
 
-    private func sourceBadge(for track: Track) -> String {
-        if let stream = playback.activeStreamInfo {
-            if stream.isHLS {
-                return "YouTube Music · HLS"
-            }
-            if let kbps = stream.bitrateKbps {
-                return "YouTube Music · AAC \(kbps) kbps"
-            }
-            return "YouTube Music · AAC"
+    // MARK: - Ambient Mesh Backdrop
+
+    private var meshBackground: some View {
+        ZStack {
+            LinearGradient(
+                colors: [palette.top, palette.middle, palette.bottom],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            RadialGradient(
+                colors: [palette.accent.opacity(0.22), .clear],
+                center: .topTrailing,
+                startRadius: 20,
+                endRadius: 360
+            )
+            RadialGradient(
+                colors: [palette.top.opacity(0.55), .clear],
+                center: .bottomLeading,
+                startRadius: 20,
+                endRadius: 380
+            )
         }
-        return track.qualitySummary
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.6), value: palette)
+    }
+
+    // MARK: - Main Full-Bleed Player
+
+    private func fullBleedPlayerContent(track: Track) -> some View {
+        VStack(spacing: 0) {
+            // Full-bleed edge-to-edge artwork fading smoothly into the mesh gradient below
+            ZStack(alignment: .top) {
+                ArtworkView(
+                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    remoteURL: track.remoteArtworkURL,
+                    cornerRadius: 0
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 390)
+                .clipped()
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0.0),
+                            .init(color: .white, location: 0.68),
+                            .init(color: .clear, location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+                // Top drag handle & dismiss button
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.black.opacity(0.32), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close Now Playing")
+
+                    Spacer()
+
+                    Capsule()
+                        .fill(.white.opacity(0.55))
+                        .frame(width: 38, height: 5)
+
+                    Spacer()
+
+                    Color.clear.frame(width: 36, height: 36)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+            }
+
+            VStack(spacing: 18) {
+                // Centered audio pipeline spec line (matching `FLAC · 16-bit · 44.1 kHz · Stereo`)
+                Button {
+                    playback.refreshAudioSnapshot()
+                    showingAudioSheet = true
+                } label: {
+                    Text(pipelineSummary(for: track))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+
+                // Track title & artist
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.title)
+                            .font(.title2.bold())
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                        Text(track.artist)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button {
+                        playback.refreshAudioSnapshot()
+                        showingAudioSheet = true
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Scrubber + elapsed / badge / remaining
+                VStack(spacing: 6) {
+                    Slider(
+                        value: Binding(
+                            get: { displayedTime },
+                            set: { scrubValue = $0 }
+                        ),
+                        in: 0...max(1, playback.durationSeconds),
+                        onEditingChanged: { editing in
+                            isScrubbing = editing
+                            if !editing {
+                                playback.seek(to: scrubValue)
+                            }
+                        }
+                    )
+                    .tint(palette.accent)
+
+                    HStack {
+                        Text(TimeFormatting.mmss(displayedTime))
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Image(systemName: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform")
+                                .font(.caption2)
+                            Text(track.format.isLossless ? "Lossless" : (playback.activeStreamInfo?.isHLS == true ? "HLS" : track.format.displayBadge))
+                        }
+                        .foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        Text("-\(TimeFormatting.mmss(max(0, playback.durationSeconds - displayedTime)))")
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.68))
+                }
+
+                // Bold transport controls
+                HStack(spacing: 42) {
+                    Button {
+                        playback.previousTrack()
+                    } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: 32, weight: .bold))
+                    }
+
+                    if playback.isLoadingStream {
+                        ProgressView()
+                            .tint(palette.accent)
+                            .scaleEffect(1.4)
+                            .frame(width: 64, height: 64)
+                    } else {
+                        Button {
+                            playback.togglePlayPause()
+                        } label: {
+                            Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 46, weight: .bold))
+                                .frame(width: 64, height: 64)
+                        }
+                    }
+
+                    Button {
+                        playback.nextTrack()
+                    } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 32, weight: .bold))
+                    }
+                }
+                .foregroundStyle(palette.accent)
+                .padding(.vertical, 6)
+
+                if let err = playback.playbackError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                // Bottom action strip (Shuffle / Output / Repeat / Queue)
+                HStack(spacing: 0) {
+                    Button {
+                        playback.toggleShuffle()
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(playback.queue.isShuffled ? palette.accent : .white.opacity(0.65))
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    Button {
+                        playback.refreshAudioSnapshot()
+                        showingAudioSheet = true
+                    } label: {
+                        Image(systemName: "hifispeaker.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    Button {
+                        playback.cycleRepeatMode()
+                    } label: {
+                        Image(systemName: playback.queue.repeatMode.systemImage)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(playback.queue.repeatMode == .off ? .white.opacity(0.65) : palette.accent)
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    Button {
+                        showingQueue = true
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .accessibilityLabel("Show Queue")
+                }
+
+                Text(playback.audioSnapshot.routeSummary)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.bottom, 12)
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 4)
+        }
+    }
+
+    // MARK: - Inline Queue Overlay (matching upstream queue-autoplay.jpg)
+
+    private func inlineQueueContent(track: Track) -> some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(.white.opacity(0.45))
+                .frame(width: 38, height: 5)
+                .padding(.top, 12)
+
+            HStack {
+                Text("Queue")
+                    .font(.title2.bold())
+                    .foregroundStyle(.white)
+                Spacer()
+                if !playback.queue.activeTracks.isEmpty {
+                    Button("Clear") {
+                        playback.stop()
+                        showingQueue = false
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.8))
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            HStack(spacing: 8) {
+                Image(systemName: "infinity")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Up Next")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("\(playback.queue.upNextTracks.count) tracks queued")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.62))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 10)
+
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    let startOffset = (playback.queue.currentIndex ?? 0) + 1
+                    ForEach(Array(playback.queue.upNextTracks.enumerated()), id: \.element.id) { offset, upNext in
+                        let queueIdx = startOffset + offset
+                        Button {
+                            playback.playTrackAtQueueIndex(queueIdx)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ArtworkView(
+                                    image: libraryStore.artworkImage(for: upNext.artworkFileName),
+                                    remoteURL: upNext.remoteArtworkURL,
+                                    cornerRadius: 8
+                                )
+                                .frame(width: 46, height: 46)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(upNext.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text(upNext.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.68))
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button {
+                                    playback.removeFromQueue(at: queueIdx)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                        .padding(8)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Compact bottom playback dock matching `queue-autoplay.jpg`
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title)
+                        .font(.title3.bold())
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                    Text(track.artist)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 16) {
+                    queueCircleControl("backward.fill") { playback.previousTrack() }
+                    queueCircleControl(playback.isPlaying ? "pause.fill" : "play.fill") { playback.togglePlayPause() }
+                    queueCircleControl("forward.fill") { playback.nextTrack() }
+                    Spacer()
+                    Button {
+                        showingQueue = false
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(.black)
+                            .frame(width: 44, height: 44)
+                            .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Hide Queue")
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 18)
+            .background(.black.opacity(0.24))
+        }
+    }
+
+    private func queueCircleControl(_ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 48, height: 48)
+                .background(.white.opacity(0.14), in: Circle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func pipelineSummary(for track: Track) -> String {
+        if let stream = playback.activeStreamInfo {
+            var parts = [stream.isHLS ? "HLS" : "AAC"]
+            if let kbps = stream.bitrateKbps { parts.append("\(kbps) kbps") }
+            if let sr = stream.sampleRateHz { parts.append(AudioSessionSnapshot.formatSampleRateHz(Double(sr))) }
+            parts.append("Stereo")
+            return parts.joined(separator: " · ")
+        }
+        return "\(track.qualitySummary) · \(playback.audioSnapshot.formattedSampleRate)"
+    }
+
+    private func updatePalette(for track: Track?) async {
+        guard let track else {
+            palette = .fallback
+            return
+        }
+        if let localImage = libraryStore.artworkImage(for: track.artworkFileName) {
+            palette = ArtworkMeshPalette.extract(from: localImage)
+            return
+        }
+        if let remoteURL = track.remoteArtworkURL,
+           let (data, _) = try? await URLSession.shared.data(from: remoteURL),
+           let image = UIImage(data: data) {
+            palette = ArtworkMeshPalette.extract(from: image)
+            return
+        }
+        palette = .fallback
     }
 }
 

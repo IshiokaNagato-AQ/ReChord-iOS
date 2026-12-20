@@ -45,15 +45,15 @@ struct ArtworkView: View {
         ZStack {
             LinearGradient(
                 colors: [
-                    Color(red: 0.16, green: 0.15, blue: 0.28),
-                    Color(red: 0.08, green: 0.09, blue: 0.14),
+                    ReChordTheme.surfaceElevated,
+                    ReChordTheme.surface,
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             Image(systemName: "music.note")
                 .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(.white.opacity(0.32))
         }
     }
 }

@@ -130,6 +130,7 @@ public enum SpotifyWebSupport {
     public static let libraryHash = "973e511ca44261fda7eebac8b653155e7caee3675abb4fb110cc1b8c78b091c3"
     public static let playlistHash = "346811f856fb0b7e4f6c59f8ebea78dd081c6e2fb01b77c954b26259d5fc6763"
     public static let likedHash = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240"
+    public static let likedCoverURL = "https://misc.scdn.co/liked-songs/liked-songs-640.png"
 
     /// Injected before the web player's own bundle runs; reports `/api/token` responses back to Swift.
     public static let hookScript = #"""
@@ -257,10 +258,10 @@ public enum SpotifyWebParsers {
         return (try? JSONSerialization.data(withJSONObject: body, options: [])) ?? Data()
     }
 
-    public static func libraryVariables(offset: Int) -> [String: Any] {
+    public static func libraryVariables(offset: Int, order: String? = nil) -> [String: Any] {
         [
             "filters": ["Playlists"],
-            "order": NSNull(),
+            "order": order ?? NSNull(),
             "textFilter": "",
             "features": ["LIKED_SONGS", "YOUR_EPISODES_V2", "PRERELEASES", "EVENTS"],
             "limit": 50,
@@ -309,7 +310,15 @@ public enum SpotifyWebParsers {
                 continue
             }
             let id = uri.components(separatedBy: ":").last ?? uri
-            playlists.append(SpotifyPlaylistSummary(id: id, name: name, trackCount: int(dict(itemData["tracks"])?["totalCount"]) ?? 0))
+            let owner = string(dict(dict(itemData["ownerV2"])?["data"])?["name"])
+            let imageURL = largestImageURL(from: dict(itemData["images"]))
+            playlists.append(SpotifyPlaylistSummary(
+                id: id,
+                name: name,
+                trackCount: int(dict(itemData["tracks"])?["totalCount"]) ?? 0,
+                owner: owner,
+                imageURLString: imageURL
+            ))
         }
         let total = int(library["totalCount"]) ?? rawItems.count
         return SpotifyWebPage(items: playlists, total: total, rawCount: rawItems.count)
@@ -371,6 +380,9 @@ public enum SpotifyWebParsers {
             .compactMap { dict($0) }
             .compactMap { string(dict($0["profile"])?["name"]) }
             .filter { !$0.isEmpty }
+        let albumNode = dict(data["albumOfTrack"])
+        let albumName = string(albumNode?["name"])
+        let imageURL = widestSourceURL(from: array(dict(albumNode?["coverArt"])?["sources"]))
         let durationNode = dict(data["trackDuration"]) ?? dict(data["duration"])
         let durationMs = double(durationNode?["totalMilliseconds"]) ?? 0
         let idPart = (uri ?? title).components(separatedBy: ":").last ?? title
@@ -378,8 +390,32 @@ public enum SpotifyWebParsers {
             id: "spotify-\(idPart)",
             title: title,
             artist: artists.joined(separator: ", "),
-            durationSeconds: durationMs / 1000.0
+            album: albumName,
+            durationSeconds: durationMs / 1000.0,
+            imageURLString: imageURL
         )
+    }
+
+    private static func largestImageURL(from imagesNode: [String: Any]?) -> String? {
+        guard let firstItem = array(imagesNode?["items"])?.first,
+              let sources = array(dict(firstItem)?["sources"])
+        else {
+            return nil
+        }
+        return widestSourceURL(from: sources)
+    }
+
+    private static func widestSourceURL(from sources: [Any]?) -> String? {
+        guard let sources, !sources.isEmpty else { return nil }
+        var best: (url: String, width: Int)?
+        for entry in sources {
+            guard let item = dict(entry), let url = string(item["url"]), !url.isEmpty else { continue }
+            let width = int(item["width"]) ?? 0
+            if best == nil || width >= best!.width {
+                best = (url, width)
+            }
+        }
+        return best?.url
     }
 
     // MARK: JSON helpers
@@ -658,14 +694,14 @@ enum SpotifyWebLibrary {
         return headers
     }
 
-    static func playlists(headers: [String: String], session: URLSession = .shared) async throws -> [SpotifyPlaylistSummary] {
+    static func playlists(headers: [String: String], order: String? = nil, session: URLSession = .shared) async throws -> [SpotifyPlaylistSummary] {
         var collected: [SpotifyPlaylistSummary] = []
         var offset = 0
         for _ in 0..<maxPages {
             let root = try await gql(
                 operation: "libraryV3",
                 hash: SpotifyWebSupport.libraryHash,
-                variables: SpotifyWebParsers.libraryVariables(offset: offset),
+                variables: SpotifyWebParsers.libraryVariables(offset: offset, order: order),
                 headers: headers,
                 session: session
             )

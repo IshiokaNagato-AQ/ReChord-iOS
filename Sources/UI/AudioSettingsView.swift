@@ -7,14 +7,17 @@ import UIKit
 struct AudioSettingsView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
+    let spotify: SpotifyAccountStore
+    @Environment(\.dismiss) private var dismiss
+
     @State private var appLog = AppLog.shared
     @State private var ytAuth = YouTubeAuthStore.shared
     @State private var showYouTubeLogin = false
     @State private var copiedLogs = false
 
     private var appVersion: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "2"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.4"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "7"
         return "v\(version) (\(build))"
     }
 
@@ -31,9 +34,44 @@ struct AudioSettingsView: View {
                     }
                 }
 
+                Section("YouTube Music Account") {
+                    if ytAuth.isSignedIn {
+                        LabeledContent("Status", value: "Signed in")
+                        Button(role: .destructive) {
+                            ytAuth.signOut()
+                        } label: {
+                            Label("Sign Out of YouTube", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    } else {
+                        Text("Optional. Sign in with an 18+ Google account to play age-restricted or explicit tracks.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            showYouTubeLogin = true
+                        } label: {
+                            Label("Sign In to YouTube", systemImage: "person.crop.circle.badge.plus")
+                        }
+                    }
+                }
+
+                Section("Spotify Account") {
+                    if spotify.isConnected {
+                        LabeledContent("Status", value: spotify.accountName ?? "Connected")
+                        Button(role: .destructive) {
+                            spotify.disconnect()
+                        } label: {
+                            Label("Disconnect Spotify", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    } else {
+                        Text("Open Library → Spotify to sign in with Spotify, paste an sp_dc token, or import a public Spotify link.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Section("Imported Folders (\(libraryStore.folders.count))") {
                     if libraryStore.folders.isEmpty {
-                        Text("No folders linked yet. Import a folder from the Library tab.")
+                        Text("No folders linked yet. Import a folder from Library → Local Music.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -54,26 +92,6 @@ struct AudioSettingsView: View {
                             Task { await libraryStore.rescanFolders() }
                         } label: {
                             Label("Rescan All Folders", systemImage: "arrow.clockwise")
-                        }
-                    }
-                }
-
-                Section("YouTube Music Account") {
-                    if ytAuth.isSignedIn {
-                        LabeledContent("Status", value: "Signed in")
-                        Button(role: .destructive) {
-                            ytAuth.signOut()
-                        } label: {
-                            Label("Sign Out of YouTube", systemImage: "rectangle.portrait.and.arrow.right")
-                        }
-                    } else {
-                        Text("Optional. Sign in with an 18+ Google account to play age-restricted or explicit tracks.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button {
-                            showYouTubeLogin = true
-                        } label: {
-                            Label("Sign In to YouTube", systemImage: "person.crop.circle.badge.plus")
                         }
                     }
                 }
@@ -102,7 +120,7 @@ struct AudioSettingsView: View {
                     }
 
                     if appLog.entries.isEmpty {
-                        Text("No log entries yet. Play a track to record stream and playback diagnostics.")
+                        Text("No log entries yet. Play a track or sign in to record stream and auth diagnostics.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -125,9 +143,15 @@ struct AudioSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(ReChordTheme.background)
             .navigationTitle("Audio & Settings")
-            .safeAreaInset(edge: .bottom) {
-                Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
             }
             .sheet(isPresented: $showYouTubeLogin) {
                 YouTubeWebLoginSheet()

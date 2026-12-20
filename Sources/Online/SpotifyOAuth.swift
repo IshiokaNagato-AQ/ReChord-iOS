@@ -55,15 +55,29 @@ public enum SpotifyAccountError: Error, LocalizedError {
     }
 }
 
-public struct SpotifyPlaylistSummary: Identifiable, Equatable, Sendable {
+public struct SpotifyPlaylistSummary: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let trackCount: Int
+    public let owner: String?
+    public let imageURLString: String?
 
-    public init(id: String, name: String, trackCount: Int) {
+    public init(
+        id: String,
+        name: String,
+        trackCount: Int,
+        owner: String? = nil,
+        imageURLString: String? = nil
+    ) {
         self.id = id
         self.name = name
         self.trackCount = trackCount
+        self.owner = owner
+        self.imageURLString = imageURLString
+    }
+
+    public var imageURL: URL? {
+        imageURLString.flatMap(URL.init(string:))
     }
 }
 
@@ -305,12 +319,19 @@ public enum SpotifyAPIParsers {
         let artists = (dict["artists"] as? [[String: Any]] ?? [])
             .compactMap { $0["name"] as? String }
             .filter { !$0.isEmpty }
+        let albumDict = dict["album"] as? [String: Any]
+        let albumName = albumDict?["name"] as? String
+        let imageURL = (albumDict?["images"] as? [[String: Any]])?
+            .compactMap { $0["url"] as? String }
+            .first
         let durationMs = (dict["duration_ms"] as? Double) ?? Double(dict["duration_ms"] as? Int ?? 0)
         return SpotifyTrackReference(
             id: "spotify-\(id)",
             title: title,
             artist: artists.joined(separator: ", "),
-            durationSeconds: durationMs / 1000.0
+            album: albumName,
+            durationSeconds: durationMs / 1000.0,
+            imageURLString: imageURL
         )
     }
 
@@ -330,7 +351,17 @@ public enum SpotifyAPIParsers {
             }
             let tracks = dict["tracks"] as? [String: Any]
             let count = (tracks?["total"] as? Int) ?? 0
-            playlists.append(SpotifyPlaylistSummary(id: id, name: name, trackCount: count))
+            let owner = (dict["owner"] as? [String: Any])?["display_name"] as? String
+            let imageURL = (dict["images"] as? [[String: Any]])?
+                .compactMap { $0["url"] as? String }
+                .first
+            playlists.append(SpotifyPlaylistSummary(
+                id: id,
+                name: name,
+                trackCount: count,
+                owner: owner,
+                imageURLString: imageURL
+            ))
         }
         return playlists
     }
@@ -560,6 +591,18 @@ public final class SpotifyAccountStore {
         return "\(ns.domain) \(ns.code)"
     }
 
+    /// Connects using a manually pasted `sp_dc` cookie value (accepts optional `sp_dc=` prefix).
+    public func connectWithPastedCookie(_ raw: String) async {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasPrefix("sp_dc=") {
+            cleaned = String(cleaned.dropFirst("sp_dc=".count))
+        }
+        if let semi = cleaned.firstIndex(of: ";") {
+            cleaned = String(cleaned[..<semi])
+        }
+        await connectWithWebLogin(cookie: cleaned)
+    }
+
     public func disconnect() {
         tokens = nil
         SpotifyTokenStore.clear()
@@ -627,6 +670,15 @@ public final class SpotifyAccountStore {
         return SpotifyAPIParsers.playlists(from: data)
     }
 
+    public func recentPlaylists() async throws -> [SpotifyPlaylistSummary] {
+        if method == .web {
+            return try await webLibrary { headers in
+                try await SpotifyWebLibrary.playlists(headers: headers, order: "Recents")
+            }
+        }
+        return try await playlists()
+    }
+
     public func playlistTracks(id: String) async throws -> [SpotifyTrackReference] {
         if method == .web {
             if id == "liked" { return try await likedTracks() }
@@ -672,14 +724,17 @@ public final class SpotifyAccountStore {
         }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw SpotifyAccountError.invalidResponse }
-        if (http.statusCode == 401 || http.statusCode == 403), allowRetry {
+        if http.statusCode == 401, allowRetry {
+            AppLog.log("Spotify-Auth", "Web API \(SpotifyWebSupport.redactedURLSummary(url)) HTTP 401, refreshing token")
             webTokens.invalidate()
             return try await webGet(path, allowRetry: false)
         }
         if http.statusCode == 401, !allowRetry {
+            AppLog.log("Spotify-Auth", "Web API \(SpotifyWebSupport.redactedURLSummary(url)) HTTP 401 after refresh")
             throw SpotifyAccountError.webSessionExpired
         }
         guard (200...299).contains(http.statusCode) else {
+            AppLog.log("Spotify-Auth", "Web API \(SpotifyWebSupport.redactedURLSummary(url)) HTTP \(http.statusCode)")
             let message = SpotifyAPIParsers.errorMessage(from: data) ?? ""
             throw SpotifyAccountError.http(status: http.statusCode, message: message)
         }

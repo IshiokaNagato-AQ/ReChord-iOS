@@ -4,238 +4,647 @@
 import SwiftUI
 import UIKit
 
-private enum LibrarySection: String, CaseIterable, Identifiable {
+private enum LibraryHubRoute: Hashable {
+    case spotify
+    case localMusic
+    case history
+}
+
+/// Library Hub matching upstream `dabestakoh/ReChord`'s `LibraryScreen.kt`:
+/// Display Large title, Apple Music–style link rows (Spotify, Local Music, Listening History),
+/// followed by on-device album shelves.
+struct LibraryView: View {
+    let libraryStore: LibraryStore
+    let playback: PlaybackController
+    let spotify: SpotifyAccountStore
+    let historyStore: ListeningHistoryStore
+    let onOpenSettings: () -> Void
+
+    @State private var pushedRoute: LibraryHubRoute?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    HStack {
+                        Text("Library")
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        ReChordGlassCircleButton(
+                            systemImage: "person.crop.circle.fill",
+                            label: "Settings",
+                            size: 40,
+                            iconSize: 19,
+                            action: onOpenSettings
+                        )
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+
+                    // Upstream LibraryLinkList rows
+                    VStack(spacing: 0) {
+                        libraryLinkRow(
+                            title: "Spotify",
+                            detail: spotify.isConnected ? (spotify.accountName ?? "Connected") : "Connect",
+                            icon: "dot.radiowaves.left.and.right",
+                            iconTint: ReChordTheme.spotifyGreen,
+                            accessibilityId: "library_link_spotify"
+                        ) {
+                            pushedRoute = .spotify
+                        }
+                        linkDivider
+                        libraryLinkRow(
+                            title: "Local Music",
+                            detail: libraryStore.tracks.isEmpty ? "Import files" : "\(libraryStore.tracks.count) tracks",
+                            icon: "folder.fill",
+                            iconTint: .white,
+                            accessibilityId: "library_link_local"
+                        ) {
+                            pushedRoute = .localMusic
+                        }
+                        linkDivider
+                        libraryLinkRow(
+                            title: "Listening History",
+                            detail: historyStore.entries.isEmpty ? "Empty" : "\(historyStore.entries.count) songs",
+                            icon: "clock.arrow.circlepath",
+                            iconTint: .white,
+                            accessibilityId: "library_link_history"
+                        ) {
+                            pushedRoute = .history
+                        }
+                    }
+                    .padding(.horizontal, 20)
+
+                    // On-Device Albums preview shelf (if user has imported local music)
+                    if !libraryStore.albums.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("On Device")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Button("Show all") {
+                                    pushedRoute = .localMusic
+                                }
+                                .font(.subheadline)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                            }
+                            .padding(.horizontal, 20)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 14) {
+                                    ForEach(libraryStore.albums.prefix(12)) { album in
+                                        NavigationLink {
+                                            AlbumDetailView(album: album, libraryStore: libraryStore, playback: playback)
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                ArtworkView(
+                                                    image: libraryStore.artworkImage(for: album.artworkFileName),
+                                                    cornerRadius: 12
+                                                )
+                                                .frame(width: 144, height: 144)
+                                                Text(album.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                                Text(album.artist)
+                                                    .font(.caption)
+                                                    .foregroundStyle(ReChordTheme.secondaryText)
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: 144, alignment: .leading)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+                            }
+                        }
+                    }
+
+                    // Recent History quick rows if present
+                    if !historyStore.recentTracks.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("Recently Played")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Button("Show all") {
+                                    pushedRoute = .history
+                                }
+                                .font(.subheadline)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                            }
+                            .padding(.horizontal, 20)
+
+                            LazyVStack(spacing: 2) {
+                                ForEach(Array(historyStore.recentTracks.prefix(6).enumerated()), id: \.element.id) { index, track in
+                                    Button {
+                                        if track.isOnline {
+                                            playback.playOnlineTrackWithRadio(track)
+                                        } else {
+                                            playback.play(tracks: historyStore.recentTracks, startingAt: index)
+                                        }
+                                    } label: {
+                                        TrackRowView(
+                                            track: track,
+                                            artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                                            isCurrent: playback.currentTrack?.id == track.id
+                                        )
+                                        .padding(.horizontal, 20)
+                                        .padding(.vertical, 6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+            }
+            .background(ReChordTheme.background.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(item: $pushedRoute) { route in
+                switch route {
+                case .spotify:
+                    SpotifyLibraryView(
+                        spotify: spotify,
+                        historyStore: historyStore,
+                        playback: playback
+                    )
+                case .localMusic:
+                    LocalMusicView(libraryStore: libraryStore, playback: playback)
+                case .history:
+                    ListeningHistoryView(
+                        historyStore: historyStore,
+                        libraryStore: libraryStore,
+                        playback: playback
+                    )
+                }
+            }
+        }
+    }
+
+    private func libraryLinkRow(
+        title: String,
+        detail: String,
+        icon: String,
+        iconTint: Color,
+        accessibilityId: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(iconTint)
+                    .frame(width: 28)
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(ReChordTheme.secondaryText)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ReChordTheme.secondaryText.opacity(0.6))
+            }
+            .frame(minHeight: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(accessibilityId)
+    }
+
+    private var linkDivider: some View {
+        Rectangle()
+            .fill(ReChordTheme.hairline)
+            .frame(height: 0.6)
+            .padding(.leading, 42)
+    }
+}
+
+// MARK: - Local Music Screen (matching upstream local-music.jpg)
+
+private enum LocalMusicTab: String, CaseIterable, Identifiable {
     case songs = "Songs"
+    case hiRes = "Hi-Res"
     case albums = "Albums"
     case artists = "Artists"
 
     var id: String { rawValue }
 }
 
-struct LibraryView: View {
+struct LocalMusicView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
 
-    @State private var section: LibrarySection = .songs
+    @State private var selectedTab: LocalMusicTab = .songs
     @State private var searchText: String = ""
     @State private var pickerMode: ImportPickerMode?
 
     private var filteredTracks: [Track] {
-        libraryStore.search(query: searchText)
+        let base = libraryStore.search(query: searchText)
+        if selectedTab == .hiRes {
+            return base.filter(\.isHiRes)
+        }
+        return base
     }
 
-    private var filteredAlbums: [AlbumGroup] {
-        LibraryStore.groupAlbums(from: filteredTracks)
-    }
-
-    private var filteredArtists: [ArtistGroup] {
-        LibraryStore.groupArtists(from: filteredTracks)
+    private var totalDurationSeconds: Double {
+        libraryStore.tracks.reduce(0) { $0 + $1.durationSeconds }
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if libraryStore.tracks.isEmpty && !libraryStore.isScanning {
-                    emptyLibraryState
-                } else {
-                    VStack(spacing: 0) {
-                        Picker("Library View", selection: $section) {
-                            ForEach(LibrarySection.allCases) { item in
-                                Text(item.rawValue).tag(item)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
-
-                        if libraryStore.isScanning, let status = libraryStore.scanStatus {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(status)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .padding(.horizontal)
-                            .padding(.bottom, 6)
-                        }
-
-                        if let error = libraryStore.lastError {
-                            Text(error)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal)
-                                .padding(.bottom, 6)
-                        }
-
-                        switch section {
-                        case .songs:
-                            songsList
-                        case .albums:
-                            albumsGrid
-                        case .artists:
-                            artistsList
-                        }
-                    }
+        ScrollView {
+            VStack(spacing: 18) {
+                // Centered Local Music header matching upstream local-music.jpg
+                VStack(spacing: 4) {
+                    Text("Local Music")
+                        .font(.title2.bold())
+                        .foregroundStyle(.white)
+                    Text("Audio files on device")
+                        .font(.subheadline)
+                        .foregroundStyle(ReChordTheme.secondaryText)
+                    Text("\(libraryStore.tracks.count) Tracks · \(TimeFormatting.hoursMinutes(totalDurationSeconds))")
+                        .font(.caption)
+                        .foregroundStyle(ReChordTheme.secondaryText.opacity(0.85))
                 }
-            }
-            .navigationTitle("Library")
-            .searchable(text: $searchText, prompt: "Songs, albums, artists")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            pickerMode = .folders
-                        } label: {
-                            Label("Import Music Folder…", systemImage: "folder.badge.plus")
-                        }
-                        Button {
-                            pickerMode = .audioFiles
-                        } label: {
-                            Label("Import Audio Files…", systemImage: "doc.badge.plus")
-                        }
-                        if !libraryStore.folders.isEmpty {
-                            Divider()
-                            Button {
-                                Task { await libraryStore.rescanFolders() }
-                            } label: {
-                                Label("Rescan Imported Folders", systemImage: "arrow.clockwise")
-                            }
-                        }
-                    } label: {
-                        Label("Import", systemImage: "plus")
-                    }
-                }
-            }
-            .sheet(item: $pickerMode) { mode in
-                DocumentPicker(mode: mode) { urls in
-                    Task { await libraryStore.importURLs(urls) }
-                }
-            }
-        }
-    }
+                .padding(.top, 8)
 
-    private var emptyLibraryState: some View {
-        ContentUnavailableView {
-            Label("No Local Music Yet", systemImage: "music.note.house.fill")
-        } description: {
-            Text("Import a folder or individual FLAC, MP3, or M4A/ALAC tracks from the Files app. Files stay in place via security-scoped bookmarks.")
-        } actions: {
-            VStack(spacing: 12) {
-                Button {
-                    pickerMode = .folders
-                } label: {
-                    Label("Import Music Folder", systemImage: "folder.badge.plus")
-                        .frame(minWidth: 210)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    pickerMode = .audioFiles
-                } label: {
-                    Label("Import Audio Files", systemImage: "doc.badge.plus")
-                        .frame(minWidth: 210)
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-    }
-
-    private var songsList: some View {
-        List {
-            ForEach(Array(filteredTracks.enumerated()), id: \.element.id) { index, track in
-                Button {
-                    playback.play(tracks: filteredTracks, startingAt: index)
-                } label: {
-                    TrackRowView(
-                        track: track,
-                        artwork: libraryStore.artworkImage(for: track.artworkFileName),
-                        isCurrent: playback.currentTrack?.id == track.id
-                    )
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
+                // Play + Shuffle pill buttons
+                HStack(spacing: 12) {
                     Button {
-                        playback.enqueueNext(track)
-                    } label: {
-                        Label("Play Next", systemImage: "text.insert")
-                    }
-                    Button(role: .destructive) {
-                        libraryStore.removeTrack(track)
-                    } label: {
-                        Label("Remove from Library", systemImage: "trash")
-                    }
-                }
-            }
-        }
-        .listStyle(.plain)
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
-        }
-    }
-
-    private var albumsGrid: some View {
-        let columns = [GridItem(.adaptive(minimum: 150), spacing: 16)]
-        return ScrollView {
-            LazyVGrid(columns: columns, spacing: 18) {
-                ForEach(filteredAlbums) { album in
-                    NavigationLink {
-                        AlbumDetailView(album: album, libraryStore: libraryStore, playback: playback)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ArtworkView(image: libraryStore.artworkImage(for: album.artworkFileName), cornerRadius: 12)
-                                .aspectRatio(1, contentMode: .fit)
-                            Text(album.title)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                                .foregroundStyle(.primary)
-                            Text(album.artist)
-                                .font(.caption)
-                                .lineLimit(1)
-                                .foregroundStyle(.secondary)
+                        if !filteredTracks.isEmpty {
+                            playback.play(tracks: filteredTracks, startingAt: 0)
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                            Text("Play").font(.headline)
+                        }
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(Color.white, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                }
-            }
-            .padding()
-            .padding(.bottom, playback.currentTrack == nil ? 0 : 76)
-        }
-    }
+                    .disabled(filteredTracks.isEmpty)
 
-    private var artistsList: some View {
-        List {
-            ForEach(filteredArtists) { artist in
-                NavigationLink {
-                    ArtistDetailView(artist: artist, libraryStore: libraryStore, playback: playback)
-                } label: {
-                    HStack(spacing: 12) {
-                        Circle()
-                            .fill(Color.accentColor.opacity(0.2))
-                            .frame(width: 44, height: 44)
-                            .overlay {
-                                Image(systemName: "person.fill")
-                                    .foregroundStyle(Color.accentColor)
+                    Button {
+                        if !filteredTracks.isEmpty {
+                            if !playback.queue.isShuffled {
+                                playback.toggleShuffle()
                             }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(artist.name)
-                                .font(.body.weight(.medium))
-                            Text("\(artist.albumCount) \(artist.albumCount == 1 ? "album" : "albums") · \(artist.tracks.count) \(artist.tracks.count == 1 ? "song" : "songs")")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            playback.play(tracks: filteredTracks, startingAt: 0)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "shuffle")
+                            Text("Shuffle").font(.headline)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(ReChordTheme.surfaceElevated, in: Capsule())
+                        .overlay(Capsule().stroke(ReChordTheme.outline, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(filteredTracks.isEmpty)
+                }
+                .padding(.horizontal, 20)
+
+                // Pill segmented tabs (Songs / Hi-Res / Albums / Artists)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LocalMusicTab.allCases) { tab in
+                            let active = selectedTab == tab
+                            Button {
+                                selectedTab = tab
+                            } label: {
+                                Text(tab.rawValue)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(active ? .white : ReChordTheme.secondaryText)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 8)
+                                    .background(active ? ReChordTheme.outline : Color.clear, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(4)
+                    .background(ReChordTheme.surfaceContainer, in: Capsule())
+                    .padding(.horizontal, 20)
+                }
+
+                if libraryStore.isScanning, let status = libraryStore.scanStatus {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(ReChordTheme.secondaryText)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 20)
+                }
+
+                if let error = libraryStore.lastError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                }
+
+                if libraryStore.tracks.isEmpty && !libraryStore.isScanning {
+                    emptyLocalState
+                } else {
+                    switch selectedTab {
+                    case .songs, .hiRes:
+                        if filteredTracks.isEmpty {
+                            Text(selectedTab == .hiRes ? "No Hi-Res lossless tracks (24-bit or >48 kHz) found yet." : "No matching songs.")
+                                .font(.subheadline)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .padding(.vertical, 36)
+                        } else {
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(filteredTracks.enumerated()), id: \.element.id) { index, track in
+                                    Button {
+                                        playback.play(tracks: filteredTracks, startingAt: index)
+                                    } label: {
+                                        TrackRowView(
+                                            track: track,
+                                            artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                                            isCurrent: playback.currentTrack?.id == track.id
+                                        )
+                                        .padding(.horizontal, 20)
+                                        .padding(.vertical, 8)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button {
+                                            playback.enqueueNext(track)
+                                        } label: {
+                                            Label("Play Next", systemImage: "text.insert")
+                                        }
+                                        Button(role: .destructive) {
+                                            libraryStore.removeTrack(track)
+                                        } label: {
+                                            Label("Remove from Library", systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    case .albums:
+                        let albums = LibraryStore.groupAlbums(from: libraryStore.search(query: searchText))
+                        let columns = [GridItem(.adaptive(minimum: 150), spacing: 16)]
+                        LazyVGrid(columns: columns, spacing: 18) {
+                            ForEach(albums) { album in
+                                NavigationLink {
+                                    AlbumDetailView(album: album, libraryStore: libraryStore, playback: playback)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ArtworkView(image: libraryStore.artworkImage(for: album.artworkFileName), cornerRadius: 12)
+                                            .aspectRatio(1, contentMode: .fit)
+                                        Text(album.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(album.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(ReChordTheme.secondaryText)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    case .artists:
+                        let artists = LibraryStore.groupArtists(from: libraryStore.search(query: searchText))
+                        LazyVStack(spacing: 4) {
+                            ForEach(artists) { artist in
+                                NavigationLink {
+                                    ArtistDetailView(artist: artist, libraryStore: libraryStore, playback: playback)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Circle()
+                                            .fill(ReChordTheme.surfaceElevated)
+                                            .frame(width: 46, height: 46)
+                                            .overlay {
+                                                Image(systemName: "person.fill")
+                                                    .foregroundStyle(.white.opacity(0.8))
+                                            }
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(artist.name)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(.white)
+                                            Text("\(artist.albumCount) \(artist.albumCount == 1 ? "album" : "albums") · \(artist.tracks.count) \(artist.tracks.count == 1 ? "song" : "songs")")
+                                                .font(.caption)
+                                                .foregroundStyle(ReChordTheme.secondaryText)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(ReChordTheme.secondaryText)
+                                    }
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                 }
             }
+            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
         }
-        .listStyle(.plain)
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
+        .background(ReChordTheme.background.ignoresSafeArea())
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        pickerMode = .folders
+                    } label: {
+                        Label("Import Music Folder…", systemImage: "folder.badge.plus")
+                    }
+                    Button {
+                        pickerMode = .audioFiles
+                    } label: {
+                        Label("Import Audio Files…", systemImage: "doc.badge.plus")
+                    }
+                    if !libraryStore.folders.isEmpty {
+                        Divider()
+                        Button {
+                            Task { await libraryStore.rescanFolders() }
+                        } label: {
+                            Label("Rescan Imported Folders", systemImage: "arrow.clockwise")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .sheet(item: $pickerMode) { mode in
+            DocumentPicker(mode: mode) { urls in
+                Task { await libraryStore.importURLs(urls) }
+            }
+        }
+    }
+
+    private var emptyLocalState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "music.note.house.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(ReChordTheme.secondaryText)
+            Text("No Local Music Yet")
+                .font(.headline)
+                .foregroundStyle(.white)
+            Text("Import folders or FLAC, MP3, and M4A/ALAC files from the Files app. Files stay in place via security-scoped bookmarks.")
+                .font(.caption)
+                .foregroundStyle(ReChordTheme.secondaryText)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button("Import Folder") {
+                    pickerMode = .folders
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color.white, in: Capsule())
+
+                Button("Import Files") {
+                    pickerMode = .audioFiles
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(ReChordTheme.surfaceElevated, in: Capsule())
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 36)
+    }
+}
+
+// MARK: - Listening History View (Recent & Top Played)
+
+private enum HistoryFilter: String, CaseIterable, Identifiable {
+    case recent = "Songs History"
+    case top = "Top Songs"
+
+    var id: String { rawValue }
+}
+
+struct ListeningHistoryView: View {
+    let historyStore: ListeningHistoryStore
+    let libraryStore: LibraryStore
+    let playback: PlaybackController
+
+    @State private var filter: HistoryFilter = .recent
+
+    private var displayedEntries: [ListeningHistoryEntry] {
+        switch filter {
+        case .recent: return ListeningHistoryStore.sortedRecent(historyStore.entries)
+        case .top: return ListeningHistoryStore.sortedTop(historyStore.entries)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                HStack(spacing: 6) {
+                    ForEach(HistoryFilter.allCases) { item in
+                        let active = filter == item
+                        Button {
+                            filter = item
+                        } label: {
+                            Text(item.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(active ? .black : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(active ? Color.white : ReChordTheme.surfaceElevated, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+
+                if displayedEntries.isEmpty {
+                    Text("Songs you play in ReChord will appear here automatically.")
+                        .font(.subheadline)
+                        .foregroundStyle(ReChordTheme.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 48)
+                } else {
+                    let tracks = displayedEntries.map(\.track)
+                    LazyVStack(spacing: 2) {
+                        ForEach(Array(displayedEntries.enumerated()), id: \.element.id) { index, entry in
+                            Button {
+                                if entry.track.isOnline {
+                                    playback.playOnlineTrackWithRadio(entry.track)
+                                } else {
+                                    playback.play(tracks: tracks, startingAt: index)
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    if filter == .top {
+                                        Text("\(index + 1)")
+                                            .font(.caption.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(index < 3 ? ReChordTheme.accentRed : ReChordTheme.secondaryText)
+                                            .frame(width: 22, alignment: .trailing)
+                                    }
+                                    TrackRowView(
+                                        track: entry.track,
+                                        artwork: libraryStore.artworkImage(for: entry.track.artworkFileName),
+                                        isCurrent: playback.currentTrack?.id == entry.track.id
+                                    )
+                                    if filter == .top {
+                                        Text("\(entry.playCount)×")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(ReChordTheme.secondaryText)
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+        }
+        .background(ReChordTheme.background.ignoresSafeArea())
+        .navigationTitle("History")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !historyStore.entries.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Clear", role: .destructive) {
+                        historyStore.clear()
+                    }
+                    .foregroundStyle(.red)
+                }
+            }
         }
     }
 }
+
+// MARK: - Shared Track Row & Album/Artist Details
 
 struct TrackRowView: View {
     let track: Track
@@ -252,40 +661,29 @@ struct TrackRowView: View {
                             .fill(.black.opacity(0.45))
                         Image(systemName: "waveform")
                             .font(.subheadline.bold())
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(.white)
                     }
                 }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
                     .font(.body.weight(isCurrent ? .semibold : .regular))
-                    .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                    .foregroundStyle(.white)
                     .lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(track.artist)
-                        .lineLimit(1)
-                    if track.isHiRes {
-                        Text("HI-RES")
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.accentColor.opacity(0.22), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Text(track.artist)
+                    .font(.caption)
+                    .foregroundStyle(ReChordTheme.secondaryText)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
-            VStack(alignment: .trailing, spacing: 2) {
+            if track.isHiRes {
+                HiResPillBadge()
+            } else if track.durationSeconds > 0 {
                 Text(TimeFormatting.mmss(track.durationSeconds))
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Text(track.format.displayBadge)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(ReChordTheme.secondaryText)
             }
         }
         .contentShape(Rectangle())
@@ -298,20 +696,21 @@ struct AlbumDetailView: View {
     let playback: PlaybackController
 
     var body: some View {
-        List {
-            Section {
+        ScrollView {
+            VStack(spacing: 18) {
                 VStack(spacing: 12) {
                     ArtworkView(image: libraryStore.artworkImage(for: album.artworkFileName), cornerRadius: 16)
                         .frame(width: 220, height: 220)
-                        .shadow(color: .black.opacity(0.4), radius: 18, y: 10)
+                        .shadow(color: .black.opacity(0.6), radius: 22, y: 12)
 
                     VStack(spacing: 4) {
                         Text(album.title)
                             .font(.title3.bold())
+                            .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                         Text(album.artist)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(ReChordTheme.secondaryText)
                         HStack(spacing: 8) {
                             if let year = album.year {
                                 Text(String(year))
@@ -320,7 +719,7 @@ struct AlbumDetailView: View {
                             Text(TimeFormatting.mmss(album.totalDurationSeconds))
                         }
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(ReChordTheme.secondaryText.opacity(0.85))
                     }
 
                     HStack(spacing: 12) {
@@ -328,9 +727,13 @@ struct AlbumDetailView: View {
                             playback.play(tracks: album.tracks, startingAt: 0)
                         } label: {
                             Label("Play", systemImage: "play.fill")
+                                .font(.headline)
+                                .foregroundStyle(.black)
                                 .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(Color.white, in: Capsule())
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.plain)
 
                         Button {
                             if !playback.queue.isShuffled {
@@ -339,55 +742,62 @@ struct AlbumDetailView: View {
                             playback.play(tracks: album.tracks, startingAt: 0)
                         } label: {
                             Label("Shuffle", systemImage: "shuffle")
+                                .font(.headline)
+                                .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(ReChordTheme.surfaceElevated, in: Capsule())
+                                .overlay(Capsule().stroke(ReChordTheme.outline, lineWidth: 1))
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.plain)
                     }
+                    .padding(.horizontal, 20)
                     .padding(.top, 4)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .listRowBackground(Color.clear)
-            }
+                .padding(.top, 8)
 
-            Section {
-                ForEach(Array(album.tracks.enumerated()), id: \.element.id) { index, track in
-                    Button {
-                        playback.play(tracks: album.tracks, startingAt: index)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Text(track.trackNumber.map(String.init) ?? "\(index + 1)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24, alignment: .trailing)
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(album.tracks.enumerated()), id: \.element.id) { index, track in
+                        Button {
+                            playback.play(tracks: album.tracks, startingAt: index)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text(track.trackNumber.map(String.init) ?? "\(index + 1)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(ReChordTheme.secondaryText)
+                                    .frame(width: 24, alignment: .trailing)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(track.title)
-                                    .font(.body)
-                                    .foregroundStyle(playback.currentTrack?.id == track.id ? Color.accentColor : .primary)
-                                    .lineLimit(1)
-                                Text(track.qualitySummary)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(track.title)
+                                        .font(.body)
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text(track.qualitySummary)
+                                        .font(.caption2)
+                                        .foregroundStyle(ReChordTheme.secondaryText)
+                                }
+
+                                Spacer()
+
+                                if track.isHiRes {
+                                    HiResPillBadge()
+                                }
+                                Text(TimeFormatting.mmss(track.durationSeconds))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(ReChordTheme.secondaryText)
                             }
-
-                            Spacer()
-
-                            Text(TimeFormatting.mmss(track.durationSeconds))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
+            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
         }
-        .listStyle(.plain)
+        .background(ReChordTheme.background.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
-        }
     }
 }
 
@@ -397,24 +807,27 @@ struct ArtistDetailView: View {
     let playback: PlaybackController
 
     var body: some View {
-        List {
-            ForEach(Array(artist.tracks.enumerated()), id: \.element.id) { index, track in
-                Button {
-                    playback.play(tracks: artist.tracks, startingAt: index)
-                } label: {
-                    TrackRowView(
-                        track: track,
-                        artwork: libraryStore.artworkImage(for: track.artworkFileName),
-                        isCurrent: playback.currentTrack?.id == track.id
-                    )
+        ScrollView {
+            LazyVStack(spacing: 2) {
+                ForEach(Array(artist.tracks.enumerated()), id: \.element.id) { index, track in
+                    Button {
+                        playback.play(tracks: artist.tracks, startingAt: index)
+                    } label: {
+                        TrackRowView(
+                            track: track,
+                            artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                            isCurrent: playback.currentTrack?.id == track.id
+                        )
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
         }
-        .listStyle(.plain)
+        .background(ReChordTheme.background.ignoresSafeArea())
         .navigationTitle(artist.name)
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
-        }
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -3,55 +3,112 @@
 
 import SwiftUI
 
-struct ExploreSearchView: View {
-    let playback: PlaybackController
+// MARK: - Home Screen (matching upstream dabestakoh/ReChord home.jpg)
 
-    @State private var searchQuery: String = ""
-    @State private var searchResults: [Track] = []
-    @State private var isSearching = false
-    @State private var searchError: String?
+struct HomeFeedView: View {
+    let playback: PlaybackController
+    let libraryStore: LibraryStore
+    let spotify: SpotifyAccountStore
+    let historyStore: ListeningHistoryStore
+    let onOpenSettings: () -> Void
 
     @State private var shelves: [MusicShelf] = []
-    @State private var isLoadingHome = false
-    @State private var homeError: String?
+    @State private var isLoading = false
+    @State private var loadError: String?
+    @State private var showingSpotifyDestination = false
 
-    @State private var showingSpotifyImport = false
+    private var featuredTracks: [Track] {
+        var picks: [Track] = []
+        if let current = playback.currentTrack {
+            picks.append(current)
+        }
+        for shelf in shelves {
+            for track in shelf.tracks where !picks.contains(where: { $0.id == track.id || ($0.youtubeVideoId != nil && $0.youtubeVideoId == track.youtubeVideoId) }) {
+                picks.append(track)
+                if picks.count >= 6 { break }
+            }
+            if picks.count >= 6 { break }
+        }
+        return picks
+    }
 
-    private let quickChips = [
-        "Top Hits", "OPM Classics", "Lo-Fi Beats", "J-Pop", "R&B Chill", "Acoustic",
-    ]
+    private var recentColumnTracks: [Track] {
+        let localRecents = historyStore.recentTracks
+        if !localRecents.isEmpty {
+            return Array(localRecents.prefix(12))
+        }
+        return Array((shelves.first?.tracks ?? []).prefix(12))
+    }
 
     var body: some View {
         NavigationStack {
-            Group {
-                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    searchResultsView
-                } else {
-                    homeFeedView
-                }
-            }
-            .navigationTitle("Discover")
-            .searchable(text: $searchQuery, prompt: "Search YouTube Music songs & artists")
-            .onSubmit(of: .search) {
-                Task { await runSearch(query: searchQuery) }
-            }
-            .onChange(of: searchQuery) { _, newValue in
-                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    searchResults = []
-                    searchError = nil
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingSpotifyImport = true
-                    } label: {
-                        Label("Spotify", systemImage: "link.badge.plus")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    topBar
+
+                    if isLoading && shelves.isEmpty {
+                        HStack {
+                            Spacer()
+                            VStack(spacing: 10) {
+                                ProgressView().tint(.white)
+                                Text("Loading YouTube Music…")
+                                    .font(.caption)
+                                    .foregroundStyle(ReChordTheme.secondaryText)
+                            }
+                            .padding(.vertical, 60)
+                            Spacer()
+                        }
+                    } else if let loadError, shelves.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.largeTitle)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                            Text("Could Not Load Feed")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text(loadError)
+                                .font(.caption)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .multilineTextAlignment(.center)
+                            Button("Try Again") {
+                                Task { await loadHome() }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(Color.white, in: Capsule())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                        .padding(.horizontal, 24)
+                    } else {
+                        if !featuredTracks.isEmpty {
+                            featuredSection
+                        }
+
+                        if !recentColumnTracks.isEmpty {
+                            recentsSection
+                        }
+
+                        ForEach(shelves) { shelf in
+                            shelfCarousel(shelf)
+                        }
                     }
                 }
+                .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
             }
-            .sheet(isPresented: $showingSpotifyImport) {
-                SpotifyImportSheet(playback: playback)
+            .background(ReChordTheme.background.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showingSpotifyDestination) {
+                SpotifyLibraryView(
+                    spotify: spotify,
+                    historyStore: historyStore,
+                    playback: playback
+                )
+            }
+            .refreshable {
+                await loadHome()
             }
             .task {
                 if shelves.isEmpty {
@@ -61,165 +118,612 @@ struct ExploreSearchView: View {
         }
     }
 
-    // MARK: - Home Shelves
-
-    private var homeFeedView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                // Quick mood/genre search chips
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(quickChips, id: \.self) { chip in
-                            Button {
-                                searchQuery = chip
-                                Task { await runSearch(query: chip) }
-                            } label: {
-                                Text(chip)
-                                    .font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal)
-                }
-
-                // Spotify Import banner
+    private var topBar: some View {
+        HStack {
+            ReChordLogoMark(size: 30)
+            Spacer()
+            HStack(spacing: 10) {
                 Button {
-                    showingSpotifyImport = true
+                    showingSpotifyDestination = true
                 } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "music.note.list")
-                            .font(.title3)
-                            .foregroundStyle(.green)
-                            .frame(width: 40, height: 40)
-                            .background(.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Import from Spotify")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Paste a public Spotify link, or connect his Spotify account for liked songs, playlists, and history")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(spotify.isConnected ? ReChordTheme.spotifyGreen : .white)
+                        .frame(width: 40, height: 40)
+                        .background(ReChordTheme.surfaceElevated, in: Circle())
+                        .overlay(Circle().stroke(ReChordTheme.glassEdge, lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
-                .padding(.horizontal)
+                .accessibilityLabel("Spotify")
 
-                if isLoadingHome && shelves.isEmpty {
-                    HStack {
-                        Spacer()
-                        VStack(spacing: 10) {
-                            ProgressView()
-                            Text("Loading YouTube Music…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 40)
-                        Spacer()
-                    }
-                } else if let homeError, shelves.isEmpty {
-                    ContentUnavailableView {
-                        Label("Could Not Load Feed", systemImage: "wifi.exclamationmark")
-                    } description: {
-                        Text(homeError)
-                    } actions: {
-                        Button("Try Again") {
-                            Task { await loadHome() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else {
-                    ForEach(shelves) { shelf in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(shelf.title)
-                                .font(.title3.bold())
-                                .padding(.horizontal)
+                ReChordGlassCircleButton(
+                    systemImage: "person.crop.circle.fill",
+                    label: "Settings",
+                    size: 40,
+                    iconSize: 19,
+                    action: onOpenSettings
+                )
+                .accessibilityIdentifier("button_settings")
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+    }
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 14) {
-                                    ForEach(Array(shelf.tracks.enumerated()), id: \.element.id) { index, track in
-                                        Button {
-                                            playback.play(tracks: shelf.tracks, startingAt: index)
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                ArtworkView(
-                                                    image: nil,
-                                                    remoteURL: track.remoteArtworkURL,
-                                                    cornerRadius: 12
-                                                )
-                                                .frame(width: 142, height: 142)
+    private var featuredSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Featured")
+                .font(.title3.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 20)
 
-                                                Text(track.title)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .lineLimit(1)
-                                                    .foregroundStyle(playback.currentTrack?.youtubeVideoId == track.youtubeVideoId ? Color.accentColor : .primary)
-
-                                                Text(track.artist)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
-                                            }
-                                            .frame(width: 142, alignment: .leading)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.horizontal)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(Array(featuredTracks.enumerated()), id: \.element.id) { index, track in
+                        let isCurrent = playback.currentTrack?.id == track.id
+                            || (track.youtubeVideoId != nil && playback.currentTrack?.youtubeVideoId == track.youtubeVideoId)
+                        Button {
+                            if isCurrent {
+                                playback.togglePlayPause()
+                            } else if track.isOnline {
+                                playback.playOnlineTrackWithRadio(track)
+                            } else {
+                                playback.play(tracks: [track], startingAt: 0)
                             }
+                        } label: {
+                            ZStack(alignment: .bottomLeading) {
+                                ArtworkView(
+                                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                                    remoteURL: track.remoteArtworkURL,
+                                    cornerRadius: 20
+                                )
+                                .frame(width: 318, height: 340)
+
+                                LinearGradient(
+                                    colors: [
+                                        .clear,
+                                        .black.opacity(0.28),
+                                        .black.opacity(0.84),
+                                    ],
+                                    startPoint: .center,
+                                    endPoint: .bottom
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(index == 0 && playback.currentTrack != nil ? "Continue Listening" : "Featured Pick")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.white.opacity(0.78))
+                                    Text(track.title)
+                                        .font(.title3.bold())
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text(track.artist)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white.opacity(0.78))
+                                        .lineLimit(1)
+
+                                    HStack(spacing: 6) {
+                                        Image(systemName: isCurrent && playback.isPlaying ? "waveform" : "play.fill")
+                                            .font(.caption2.bold())
+                                        Text(isCurrent ? "Now Playing" : "Play Now")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(.black.opacity(0.52), in: Capsule())
+                                    .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.7))
+                                    .padding(.top, 4)
+                                }
+                                .padding(18)
+                            }
+                            .frame(width: 318, height: 340)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                    .stroke(ReChordTheme.hairline, lineWidth: 0.8)
+                            )
                         }
+                        .buttonStyle(.plain)
                     }
                 }
+                .padding(.horizontal, 20)
             }
-            .padding(.top, 6)
-            .padding(.bottom, playback.currentTrack == nil ? 20 : 96)
-        }
-        .refreshable {
-            await loadHome()
         }
     }
 
-    // MARK: - Search Results
+    private var recentsSection: some View {
+        let chunks = stride(from: 0, to: recentColumnTracks.count, by: 4).map {
+            Array(recentColumnTracks[$0..<min($0 + 4, recentColumnTracks.count)])
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Recents")
+                .font(.title3.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 20)
 
-    private var searchResultsView: some View {
-        Group {
-            if isSearching {
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text("Searching YouTube Music…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let searchError {
-                ContentUnavailableView(
-                    "Search Failed",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(searchError)
-                )
-            } else if searchResults.isEmpty {
-                ContentUnavailableView {
-                    Label("Press Search to Find Songs", systemImage: "magnifyingglass")
-                } description: {
-                    Text("Tap the keyboard Search button to query YouTube Music for \"\(searchQuery)\".")
-                } actions: {
-                    Button("Search Now") {
-                        Task { await runSearch(query: searchQuery) }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 16) {
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, column in
+                        VStack(spacing: 10) {
+                            ForEach(column) { track in
+                                let isCurrent = playback.currentTrack?.id == track.id
+                                    || (track.youtubeVideoId != nil && playback.currentTrack?.youtubeVideoId == track.youtubeVideoId)
+                                Button {
+                                    if track.isOnline {
+                                        playback.playOnlineTrackWithRadio(track)
+                                    } else {
+                                        playback.play(tracks: [track], startingAt: 0)
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ArtworkView(
+                                            image: libraryStore.artworkImage(for: track.artworkFileName),
+                                            remoteURL: track.remoteArtworkURL,
+                                            cornerRadius: 8
+                                        )
+                                        .frame(width: 48, height: 48)
+                                        .overlay {
+                                            if isCurrent {
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .fill(.black.opacity(0.45))
+                                                Image(systemName: "waveform")
+                                                    .font(.caption.bold())
+                                                    .foregroundStyle(.white)
+                                            }
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(track.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(track.artist)
+                                                .font(.caption)
+                                                .foregroundStyle(ReChordTheme.secondaryText)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer(minLength: 4)
+
+                                        Image(systemName: "ellipsis")
+                                            .font(.caption)
+                                            .foregroundStyle(ReChordTheme.secondaryText)
+                                            .rotationEffect(.degrees(90))
+                                    }
+                                    .frame(width: 300)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button {
+                                        playback.enqueueNext(track)
+                                    } label: {
+                                        Label("Play Next", systemImage: "text.insert")
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
                 }
-            } else {
-                List {
-                    ForEach(searchResults) { track in
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
+    private func shelfCarousel(_ shelf: MusicShelf) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(shelf.title)
+                .font(.title3.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 20)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(Array(shelf.tracks.enumerated()), id: \.element.id) { index, track in
+                        Button {
+                            playback.play(tracks: shelf.tracks, startingAt: index)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ArtworkView(
+                                    image: nil,
+                                    remoteURL: track.remoteArtworkURL,
+                                    cornerRadius: 12
+                                )
+                                .frame(width: 144, height: 144)
+
+                                Text(track.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+
+                                Text(track.artist)
+                                    .font(.caption)
+                                    .foregroundStyle(ReChordTheme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 144, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
+    private func loadHome() async {
+        isLoading = true
+        loadError = nil
+        do {
+            shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
+        } catch {
+            loadError = error.localizedDescription
+        }
+        isLoading = false
+    }
+}
+
+// MARK: - Explore Screen
+
+struct ExploreCatalogView: View {
+    let playback: PlaybackController
+    let spotify: SpotifyAccountStore
+    let historyStore: ListeningHistoryStore
+    let onOpenSettings: () -> Void
+
+    @State private var selectedMood: String?
+    @State private var moodTracks: [Track] = []
+    @State private var isLoadingMood = false
+    @State private var shelves: [MusicShelf] = []
+    @State private var isLoadingShelves = false
+    @State private var showingSpotify = false
+
+    private let moods = [
+        "Top Hits", "OPM Classics", "Lo-Fi Beats", "J-Pop", "R&B Chill", "Acoustic", "Workout", "Late Night",
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    HStack {
+                        Text("Explore")
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        ReChordGlassCircleButton(
+                            systemImage: "person.crop.circle.fill",
+                            label: "Settings",
+                            size: 40,
+                            iconSize: 19,
+                            action: onOpenSettings
+                        )
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+
+                    // Mood pills
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(moods, id: \.self) { mood in
+                                let active = selectedMood == mood
+                                Button {
+                                    if active {
+                                        selectedMood = nil
+                                        moodTracks = []
+                                    } else {
+                                        selectedMood = mood
+                                        Task { await loadMood(mood) }
+                                    }
+                                } label: {
+                                    Text(mood)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(active ? .black : .white)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 9)
+                                        .background(active ? Color.white : ReChordTheme.surfaceElevated, in: Capsule())
+                                        .overlay(
+                                            Capsule().stroke(ReChordTheme.hairline, lineWidth: active ? 0 : 0.8)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    }
+
+                    // Spotify Library entry card
+                    Button {
+                        showingSpotify = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle()
+                                    .fill(ReChordTheme.spotifyGreen)
+                                    .frame(width: 40, height: 40)
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.headline.bold())
+                                    .foregroundStyle(.black)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(spotify.isConnected ? "Open Your Spotify Library" : "Connect Spotify")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                Text("Liked Songs, Top Songs, Songs History, Recent Playlists, or public links")
+                                    .font(.caption)
+                                    .foregroundStyle(ReChordTheme.secondaryText)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                        }
+                        .padding(14)
+                        .background(ReChordTheme.surfaceContainer, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(ReChordTheme.hairline, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 20)
+
+                    if let selectedMood {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text(selectedMood)
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                if isLoadingMood {
+                                    ProgressView().controlSize(.small).tint(.white)
+                                }
+                            }
+                            .padding(.horizontal, 20)
+
+                            LazyVStack(spacing: 4) {
+                                ForEach(moodTracks) { track in
+                                    Button {
+                                        playback.playOnlineTrackWithRadio(track)
+                                    } label: {
+                                        TrackRowView(
+                                            track: track,
+                                            artwork: nil,
+                                            isCurrent: playback.currentTrack?.youtubeVideoId == track.youtubeVideoId
+                                        )
+                                        .padding(.horizontal, 20)
+                                        .padding(.vertical, 6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    } else if isLoadingShelves && shelves.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView().tint(.white).padding(.vertical, 40)
+                            Spacer()
+                        }
+                    } else {
+                        ForEach(shelves) { shelf in
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text(shelf.title)
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 20)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(spacing: 14) {
+                                        ForEach(Array(shelf.tracks.enumerated()), id: \.element.id) { index, track in
+                                            Button {
+                                                playback.play(tracks: shelf.tracks, startingAt: index)
+                                            } label: {
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    ArtworkView(image: nil, remoteURL: track.remoteArtworkURL, cornerRadius: 12)
+                                                        .frame(width: 144, height: 144)
+                                                    Text(track.title)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.white)
+                                                        .lineLimit(1)
+                                                    Text(track.artist)
+                                                        .font(.caption)
+                                                        .foregroundStyle(ReChordTheme.secondaryText)
+                                                        .lineLimit(1)
+                                                }
+                                                .frame(width: 144, alignment: .leading)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 20)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+            }
+            .background(ReChordTheme.background.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showingSpotify) {
+                SpotifyLibraryView(
+                    spotify: spotify,
+                    historyStore: historyStore,
+                    playback: playback
+                )
+            }
+            .task {
+                if shelves.isEmpty {
+                    isLoadingShelves = true
+                    shelves = (try? await YouTubeMusicClient.shared.fetchHomeShelves()) ?? []
+                    isLoadingShelves = false
+                }
+            }
+        }
+    }
+
+    private func loadMood(_ mood: String) async {
+        isLoadingMood = true
+        moodTracks = (try? await YouTubeMusicClient.shared.searchSongs(query: mood)) ?? []
+        isLoadingMood = false
+    }
+}
+
+// MARK: - Search Screen (dedicated detached Search button matching upstream)
+
+private enum SearchScope: String, CaseIterable, Identifiable {
+    case online = "YouTube Music"
+    case local = "Local Library"
+
+    var id: String { rawValue }
+}
+
+struct SearchCatalogView: View {
+    let playback: PlaybackController
+    let libraryStore: LibraryStore
+    let onOpenSettings: () -> Void
+
+    @State private var query: String = ""
+    @State private var scope: SearchScope = .online
+    @State private var onlineResults: [Track] = []
+    @State private var isSearching = false
+    @State private var searchError: String?
+
+    private let suggestions = ["Stars Align", "Lo-Fi Chill", "OPM Acoustic", "City Pop", "Wuthering Waves OST"]
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                HStack {
+                    Text("Search")
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    ReChordGlassCircleButton(
+                        systemImage: "person.crop.circle.fill",
+                        label: "Settings",
+                        size: 40,
+                        iconSize: 19,
+                        action: onOpenSettings
+                    )
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+
+                // Custom OLED pill search field
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(ReChordTheme.secondaryText)
+                    TextField("Search songs, artists…", text: $query)
+                        .foregroundStyle(.white)
+                        .submitLabel(.search)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("search_text_field")
+                        .onSubmit {
+                            Task { await runSearch() }
+                        }
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            onlineResults = []
+                            searchError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(ReChordTheme.surfaceElevated, in: Capsule())
+                .overlay(Capsule().stroke(ReChordTheme.hairline, lineWidth: 0.8))
+                .padding(.horizontal, 20)
+
+                // Scope pills
+                HStack(spacing: 8) {
+                    ForEach(SearchScope.allCases) { item in
+                        let selected = scope == item
+                        Button {
+                            scope = item
+                        } label: {
+                            Text(item.rawValue)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .black : .white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(selected ? Color.white : ReChordTheme.surfaceElevated, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+
+                if scope == .local {
+                    let localMatches = libraryStore.search(query: query)
+                    if localMatches.isEmpty {
+                        Spacer()
+                        Text(libraryStore.tracks.isEmpty ? "No local tracks imported yet." : "No matching local tracks.")
+                            .font(.subheadline)
+                            .foregroundStyle(ReChordTheme.secondaryText)
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 2) {
+                                ForEach(Array(localMatches.enumerated()), id: \.element.id) { idx, track in
+                                    Button {
+                                        playback.play(tracks: localMatches, startingAt: idx)
+                                    } label: {
+                                        TrackRowView(
+                                            track: track,
+                                            artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                                            isCurrent: playback.currentTrack?.id == track.id
+                                        )
+                                        .padding(.horizontal, 20)
+                                        .padding(.vertical, 6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                        }
+                    }
+                } else {
+                    onlineSearchBody
+                }
+            }
+            .background(ReChordTheme.background.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    @ViewBuilder
+    private var onlineSearchBody: some View {
+        if isSearching {
+            Spacer()
+            VStack(spacing: 10) {
+                ProgressView().tint(.white)
+                Text("Searching YouTube Music…")
+                    .font(.subheadline)
+                    .foregroundStyle(ReChordTheme.secondaryText)
+            }
+            Spacer()
+        } else if let searchError {
+            Spacer()
+            Text(searchError)
+                .font(.subheadline)
+                .foregroundStyle(.orange)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            Spacer()
+        } else if !onlineResults.isEmpty {
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(onlineResults) { track in
                         Button {
                             playback.playOnlineTrackWithRadio(track)
                         } label: {
@@ -228,8 +732,11 @@ struct ExploreSearchView: View {
                                 artwork: nil,
                                 isCurrent: playback.currentTrack?.youtubeVideoId == track.youtubeVideoId
                             )
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 6)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("search_result_row")
                         .contextMenu {
                             Button {
                                 playback.enqueueNext(track)
@@ -239,370 +746,75 @@ struct ExploreSearchView: View {
                         }
                     }
                 }
-                .listStyle(.plain)
-                .safeAreaInset(edge: .bottom) {
-                    Color.clear.frame(height: playback.currentTrack == nil ? 0 : 76)
+                .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+            }
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            Task { await runSearch() }
+                        } label: {
+                            HStack {
+                                Image(systemName: "magnifyingglass")
+                                Text("Search YouTube Music for \"\(query)\"")
+                                    .lineLimit(1)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color.white, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 20)
+                    }
+
+                    Text("Quick Searches")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ReChordTheme.secondaryText)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 6)
+
+                    ForEach(suggestions, id: \.self) { term in
+                        Button {
+                            query = term
+                            Task { await runSearch() }
+                        } label: {
+                            HStack {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.caption)
+                                    .foregroundStyle(ReChordTheme.secondaryText)
+                                Text(term)
+                                    .font(.body)
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Image(systemName: "arrow.up.left")
+                                    .font(.caption)
+                                    .foregroundStyle(ReChordTheme.secondaryText)
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
             }
         }
     }
 
-    private func loadHome() async {
-        isLoadingHome = true
-        homeError = nil
-        do {
-            shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
-        } catch {
-            homeError = error.localizedDescription
-        }
-        isLoadingHome = false
-    }
-
-    private func runSearch(query: String) async {
+    private func runSearch() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         isSearching = true
         searchError = nil
         do {
-            searchResults = try await YouTubeMusicClient.shared.searchSongs(query: trimmed)
+            onlineResults = try await YouTubeMusicClient.shared.searchSongs(query: trimmed)
         } catch {
             searchError = error.localizedDescription
         }
         isSearching = false
-    }
-}
-
-// MARK: - Spotify Playlist / Track Import Sheet
-
-struct SpotifyImportSheet: View {
-    let playback: PlaybackController
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var spotify = SpotifyAccountStore()
-    @State private var spotifyPlaylists: [SpotifyPlaylistSummary] = []
-    @State private var isLoadingAccountTracks = false
-    @State private var clientIDInput = ""
-    @State private var showingWebLogin = false
-
-    @State private var urlInput: String = ""
-    @State private var isLoading = false
-    @State private var isResolvingAll = false
-    @State private var resolveProgress: String?
-    @State private var errorMessage: String?
-    @State private var imported: SpotifyImportResult?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    if spotify.isConnected {
-                        if let name = spotify.accountName {
-                            LabeledContent("Connected", value: name)
-                        }
-                        Button {
-                            Task { await loadLikedTracks() }
-                        } label: {
-                            Label("Liked Songs", systemImage: "heart.fill")
-                        }
-                        Button {
-                            Task { await loadRecentlyPlayed() }
-                        } label: {
-                            Label("Recently Played", systemImage: "clock.arrow.circlepath")
-                        }
-                        Button {
-                            Task { await loadTopTracks() }
-                        } label: {
-                            Label("Top Tracks", systemImage: "chart.bar.fill")
-                        }
-                        Button {
-                            Task { await loadPlaylists() }
-                        } label: {
-                            Label("Playlists", systemImage: "music.note.list")
-                        }
-                        if isLoadingAccountTracks {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Loading from Spotify…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Button(role: .destructive) {
-                            spotify.disconnect()
-                            spotifyPlaylists = []
-                        } label: {
-                            Label("Disconnect Spotify", systemImage: "rectangle.portrait.and.arrow.right")
-                        }
-                    } else {
-                        Button {
-                            showingWebLogin = true
-                        } label: {
-                            HStack {
-                                if spotify.isBusy {
-                                    ProgressView().controlSize(.small)
-                                }
-                                Text(spotify.isBusy ? "Connecting to Spotify…" : "Connect with Spotify Login")
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(spotify.isBusy)
-
-                        if spotify.isConfigured {
-                            Button("Connect with Client ID") {
-                                Task { await spotify.connect() }
-                            }
-                            .disabled(spotify.isBusy)
-                        } else {
-                            Text("Alternative: use a free Spotify Client ID instead of the Spotify login page.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            TextField("Spotify Client ID", text: $clientIDInput)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            Button("Save Client ID") {
-                                spotify.saveClientID(clientIDInput)
-                                clientIDInput = ""
-                            }
-                            .disabled(clientIDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-                    if let spotifyError = spotify.errorMessage {
-                        Text(spotifyError)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                } header: {
-                    Text("Spotify Account")
-                } footer: {
-                    Text("Sign in on Spotify's own page to load liked songs, recently played, top tracks, and playlists. If that stops working, connect with a Spotify Client ID instead. Each song is matched on YouTube Music for playback.")
-                }
-
-                if !spotifyPlaylists.isEmpty {
-                    Section("Spotify Playlists") {
-                        ForEach(spotifyPlaylists) { playlist in
-                            Button {
-                                Task { await loadPlaylist(spotifyPlaylists: playlist) }
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(playlist.name)
-                                            .font(.body)
-                                            .lineLimit(1)
-                                        if playlist.trackCount > 0 {
-                                            Text("\(playlist.trackCount) tracks")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if isLoadingAccountTracks {
-                                        ProgressView().controlSize(.small)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Section {
-                    TextField("https://open.spotify.com/playlist/...", text: $urlInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-
-                    Button {
-                        Task { await loadSpotifyLink() }
-                    } label: {
-                        HStack {
-                            if isLoading {
-                                ProgressView().controlSize(.small)
-                            }
-                            Text(isLoading ? "Loading Tracklist…" : "Load Spotify Link")
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(isLoading || urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } header: {
-                    Text("Public Spotify Link")
-                } footer: {
-                    Text("Reads public track metadata from Spotify and matches each song on YouTube Music for playback.")
-                }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                if let imported {
-                    Section {
-                        Button {
-                            Task { await resolveAndPlayAll(imported.tracks) }
-                        } label: {
-                            HStack {
-                                if isResolvingAll {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "play.fill")
-                                }
-                                Text(resolveProgress ?? "Play All (\(imported.tracks.count) tracks)")
-                            }
-                        }
-                        .disabled(isResolvingAll)
-                    } header: {
-                        Text(imported.collectionTitle)
-                    }
-
-                    Section("Tracks") {
-                        ForEach(imported.tracks) { ref in
-                            Button {
-                                Task { await resolveAndPlaySingle(ref) }
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(ref.title)
-                                            .font(.body)
-                                            .lineLimit(1)
-                                        if !ref.artist.isEmpty {
-                                            Text(ref.artist)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if ref.durationSeconds > 0 {
-                                        Text(TimeFormatting.mmss(ref.durationSeconds))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Spotify")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Close") { dismiss() }
-                }
-            }
-            .task {
-                if spotify.isConnected && spotify.accountName == nil {
-                    await spotify.loadAccountName()
-                }
-            }
-            .sheet(isPresented: $showingWebLogin) {
-                SpotifyWebLoginSheet { cookie in
-                    Task { await spotify.connectWithWebLogin(cookie: cookie) }
-                }
-            }
-        }
-    }
-
-    private func loadLikedTracks() async {
-        await loadAccountCollection(title: "Liked Songs") { try await spotify.likedTracks() }
-    }
-
-    private func loadRecentlyPlayed() async {
-        await loadAccountCollection(title: "Recently Played") { try await spotify.recentlyPlayed() }
-    }
-
-    private func loadTopTracks() async {
-        await loadAccountCollection(title: "Top Tracks") { try await spotify.topTracks() }
-    }
-
-    private func loadPlaylists() async {
-        isLoadingAccountTracks = true
-        errorMessage = nil
-        spotify.clearError()
-        do {
-            spotifyPlaylists = try await spotify.playlists()
-            if spotifyPlaylists.isEmpty {
-                errorMessage = "No playlists found on this Spotify account."
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        isLoadingAccountTracks = false
-    }
-
-    private func loadPlaylist(spotifyPlaylists playlist: SpotifyPlaylistSummary) async {
-        await loadAccountCollection(title: playlist.name) { try await spotify.playlistTracks(id: playlist.id) }
-    }
-
-    private func loadAccountCollection(title: String, fetch: @escaping () async throws -> [SpotifyTrackReference]) async {
-        isLoadingAccountTracks = true
-        errorMessage = nil
-        spotify.clearError()
-        do {
-            let tracks = try await fetch()
-            if tracks.isEmpty {
-                errorMessage = "No tracks found in \(title)."
-            } else {
-                imported = SpotifyImportResult(collectionTitle: title, tracks: tracks)
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        isLoadingAccountTracks = false
-    }
-
-    private func loadSpotifyLink() async {
-        isLoading = true
-        errorMessage = nil
-        do {
-            imported = try await YouTubeMusicClient.shared.importSpotify(url: urlInput)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        isLoading = false
-    }
-
-    private func resolveAndPlaySingle(_ ref: SpotifyTrackReference) async {
-        errorMessage = nil
-        do {
-            let matches = try await YouTubeMusicClient.shared.searchSongs(query: ref.searchQuery)
-            guard let best = matches.first else {
-                errorMessage = "No YouTube Music match found for \"\(ref.title)\"."
-                return
-            }
-            playback.playOnlineTrackWithRadio(best)
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    private func resolveAndPlayAll(_ refs: [SpotifyTrackReference]) async {
-        isResolvingAll = true
-        errorMessage = nil
-        var resolved: [Track] = []
-        let limit = min(refs.count, 25)
-        for (idx, ref) in refs.prefix(limit).enumerated() {
-            resolveProgress = "Matching \(idx + 1) of \(limit)…"
-            if let matches = try? await YouTubeMusicClient.shared.searchSongs(query: ref.searchQuery),
-               let best = matches.first {
-                resolved.append(best)
-            }
-        }
-        isResolvingAll = false
-        resolveProgress = nil
-        guard !resolved.isEmpty else {
-            errorMessage = "Could not match any tracks on YouTube Music."
-            return
-        }
-        playback.play(tracks: resolved, startingAt: 0)
-        dismiss()
     }
 }

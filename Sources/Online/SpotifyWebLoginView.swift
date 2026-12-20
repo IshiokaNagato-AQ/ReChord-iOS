@@ -195,6 +195,24 @@ struct SpotifyWebLoginSheet: View {
             }
             .navigationTitle("Connect Spotify")
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 8) {
+                    Image(systemName: "envelope.badge.shield.half.filled")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text("Google sign-in is blocked inside in-app browsers. Enter your Gmail address above to sign in with Spotify's 6-digit email code.")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.72))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color(red: 0.08, green: 0.08, blue: 0.09))
+                .overlay(alignment: .top) {
+                    Divider().background(.white.opacity(0.1))
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Close") { dismiss() }

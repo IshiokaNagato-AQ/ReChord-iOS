@@ -3,17 +3,32 @@
 
 import Foundation
 
-public struct SpotifyTrackReference: Identifiable, Equatable, Hashable, Sendable {
+public struct SpotifyTrackReference: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let id: String
     public let title: String
     public let artist: String
+    public let album: String?
     public let durationSeconds: Double
+    public let imageURLString: String?
 
-    public init(id: String = UUID().uuidString, title: String, artist: String, durationSeconds: Double = 0) {
+    public init(
+        id: String = UUID().uuidString,
+        title: String,
+        artist: String,
+        album: String? = nil,
+        durationSeconds: Double = 0,
+        imageURLString: String? = nil
+    ) {
         self.id = id
         self.title = title
         self.artist = artist
+        self.album = album
         self.durationSeconds = durationSeconds
+        self.imageURLString = imageURLString
+    }
+
+    public var imageURL: URL? {
+        imageURLString.flatMap(URL.init(string:))
     }
 
     public var searchQuery: String {
