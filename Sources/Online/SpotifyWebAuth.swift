@@ -697,7 +697,8 @@ enum SpotifyWebLibrary {
     static func playlists(headers: [String: String], order: String? = nil, session: URLSession = .shared) async throws -> [SpotifyPlaylistSummary] {
         var collected: [SpotifyPlaylistSummary] = []
         var offset = 0
-        for _ in 0..<maxPages {
+        var pagesLoaded = 0
+        for pageIndex in 0..<maxPages {
             let root = try await gql(
                 operation: "libraryV3",
                 hash: SpotifyWebSupport.libraryHash,
@@ -708,15 +709,19 @@ enum SpotifyWebLibrary {
             let page = SpotifyWebParsers.parsePlaylistPage(root: root)
             collected.append(contentsOf: page.items)
             offset += page.rawCount
+            pagesLoaded += 1
+            AppLog.log("Spotify-Auth", "Library page \(pageIndex + 1): +\(page.items.count) playlists (offset=\(offset)/\(page.total))", level: .debug)
             if page.rawCount == 0 || offset >= page.total { break }
         }
+        AppLog.log("Spotify-Auth", "Loaded library (\(collected.count) playlists, pages=\(pagesLoaded), spclientFallback=false)", level: .info)
         return collected
     }
 
     static func likedTracks(headers: [String: String], session: URLSession = .shared) async throws -> [SpotifyTrackReference] {
         var collected: [SpotifyTrackReference] = []
         var offset = 0
-        for _ in 0..<maxPages {
+        var pagesLoaded = 0
+        for pageIndex in 0..<maxPages {
             let root = try await gql(
                 operation: "fetchLibraryTracks",
                 hash: SpotifyWebSupport.likedHash,
@@ -727,15 +732,19 @@ enum SpotifyWebLibrary {
             let page = SpotifyWebParsers.parseLikedPage(root: root)
             collected.append(contentsOf: page.items)
             offset += page.rawCount
+            pagesLoaded += 1
+            AppLog.log("Spotify-Auth", "Liked tracks page \(pageIndex + 1): +\(page.items.count) tracks (offset=\(offset)/\(page.total))", level: .debug)
             if page.rawCount == 0 || offset >= page.total { break }
         }
+        AppLog.log("Spotify-Auth", "Loaded liked tracks (\(collected.count) tracks, pages=\(pagesLoaded), spclientFallback=false)", level: .info)
         return collected
     }
 
     static func playlistTracks(id: String, headers: [String: String], session: URLSession = .shared) async throws -> [SpotifyTrackReference] {
         var collected: [SpotifyTrackReference] = []
         var offset = 0
-        for _ in 0..<maxPages {
+        var pagesLoaded = 0
+        for pageIndex in 0..<maxPages {
             let root = try await gql(
                 operation: "fetchPlaylist",
                 hash: SpotifyWebSupport.playlistHash,
@@ -746,8 +755,11 @@ enum SpotifyWebLibrary {
             let page = SpotifyWebParsers.parseTrackPage(root: root)
             collected.append(contentsOf: page.items)
             offset += page.rawCount
+            pagesLoaded += 1
+            AppLog.log("Spotify-Auth", "Playlist page \(pageIndex + 1): +\(page.items.count) tracks (offset=\(offset)/\(page.total))", level: .debug)
             if page.rawCount == 0 || offset >= page.total { break }
         }
+        AppLog.log("Spotify-Auth", "Loaded playlist (\(collected.count) tracks, pages=\(pagesLoaded), spclientFallback=false)", level: .info)
         return collected
     }
 

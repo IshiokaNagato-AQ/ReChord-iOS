@@ -14,6 +14,22 @@ struct AudioSettingsView: View {
     @State private var ytAuth = YouTubeAuthStore.shared
     @State private var showYouTubeLogin = false
     @State private var copiedLogs = false
+    @State private var selectedLogCategory = "All"
+
+    private var logCategories: [String] {
+        ["All"] + appLog.availableCategories
+    }
+
+    private var filteredLogEntries: [AppLogEntry] {
+        appLog.filteredEntries(category: selectedLogCategory)
+    }
+
+    private var diagnosticsSectionTitle: String {
+        if selectedLogCategory == "All" {
+            return "Diagnostics Log (\(appLog.entries.count))"
+        }
+        return "Diagnostics Log (\(filteredLogEntries.count)/\(appLog.entries.count))"
+    }
 
     private var appVersion: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.4"
@@ -96,42 +112,70 @@ struct AudioSettingsView: View {
                     }
                 }
 
-                Section("Diagnostics Log (\(appLog.entries.count))") {
-                    HStack {
+                Section(diagnosticsSectionTitle) {
+                    Picker("Category", selection: $selectedLogCategory) {
+                        ForEach(logCategories, id: \.self) { category in
+                            Text(category).tag(category)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("diagnostics_category_filter")
+
+                    HStack(spacing: 12) {
                         Button {
-                            UIPasteboard.general.string = appLog.formattedExport
+                            UIPasteboard.general.string = appLog.formattedExport(category: selectedLogCategory)
                             copiedLogs = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 copiedLogs = false
                             }
                         } label: {
-                            Label(copiedLogs ? "Copied!" : "Copy Log", systemImage: copiedLogs ? "checkmark" : "doc.on.doc")
+                            Label(copiedLogs ? "Copied!" : "Copy", systemImage: copiedLogs ? "checkmark" : "doc.on.doc")
                         }
-                        .disabled(appLog.entries.isEmpty)
+                        .buttonStyle(.borderless)
+                        .disabled(filteredLogEntries.isEmpty)
+
+                        if let fileURL = appLog.logFileURL {
+                            ShareLink(item: fileURL, subject: Text("ReChord Diagnostics Log")) {
+                                Label("Share", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(appLog.entries.isEmpty)
+                            .accessibilityIdentifier("diagnostics_share_log")
+                        }
 
                         Spacer()
 
                         Button(role: .destructive) {
                             appLog.clear()
+                            selectedLogCategory = "All"
                         } label: {
                             Label("Clear", systemImage: "trash")
                         }
+                        .buttonStyle(.borderless)
                         .disabled(appLog.entries.isEmpty)
                     }
 
-                    if appLog.entries.isEmpty {
-                        Text("No log entries yet. Play a track or sign in to record stream and auth diagnostics.")
+                    if filteredLogEntries.isEmpty {
+                        Text(appLog.entries.isEmpty
+                             ? "No log entries yet. Play a track or sign in to record stream and auth diagnostics."
+                             : "No log entries in category \"\(selectedLogCategory)\".")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
                         ScrollView(.vertical) {
-                            Text(appLog.entries.joined(separator: "\n"))
+                            Text(filteredLogEntries.map(\.line).joined(separator: "\n"))
                                 .font(.system(.caption2, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
                         .frame(maxHeight: 240)
                     }
+                }
+                .onAppear {
+                    appLog.flushAsync()
+                }
+                .onChange(of: appLog.entries.count) { _, _ in
+                    appLog.flushAsync()
                 }
 
                 Section("About & License") {
