@@ -4,81 +4,162 @@
 import SwiftUI
 import UIKit
 
+// Adapted from dabestakoh/ReChord (GPL-3.0):
+//   - app/src/main/java/com/music/bitchord/ui/components/MiniPlayer.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/NowPlayingScreen.kt
+
+/// Pure gesture classification for `MiniPlayerBar` horizontal track swipes and vertical pull-up.
+public enum MiniPlayerGestureAction: Equatable, Sendable {
+    case next
+    case previous
+    case expand
+
+    public static func resolveDrag(
+        translation: CGSize,
+        horizontalThreshold: CGFloat = 72,
+        verticalExpandThreshold: CGFloat = 48,
+        verticalBias: CGFloat = 1.5
+    ) -> MiniPlayerGestureAction? {
+        if translation.height <= -verticalExpandThreshold,
+           abs(translation.height) >= abs(translation.width) * verticalBias {
+            return .expand
+        }
+        if translation.width <= -horizontalThreshold,
+           abs(translation.width) > abs(translation.height) {
+            return .next
+        }
+        if translation.width >= horizontalThreshold,
+           abs(translation.width) > abs(translation.height) {
+            return .previous
+        }
+        return nil
+    }
+}
+
 /// Floating Liquid Glass Mini Player pill matching upstream `dabestakoh/ReChord` (`home.jpg` / `local-music.jpg`).
 struct MiniPlayerBar: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
     let onTap: () -> Void
+    var onOpenQueue: () -> Void = {}
+
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @State private var dragOffset: CGSize = .zero
 
     var body: some View {
         if let track = playback.currentTrack {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button(action: onTap) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         ArtworkView(
                             image: libraryStore.artworkImage(for: track.artworkFileName),
                             remoteURL: track.remoteArtworkURL,
-                            cornerRadius: 8
+                            cornerRadius: ReChordRadius.rowThumb
                         )
                         .frame(width: 40, height: 40)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(track.title)
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(palette.onSurface)
                                 .lineLimit(1)
                             Text(playback.isLoadingStream ? "Connecting stream…" : track.artist)
                                 .font(.caption)
-                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .foregroundStyle(palette.onSurfaceVariant)
                                 .lineLimit(1)
                         }
 
-                        Spacer(minLength: 8)
+                        Spacer(minLength: 4)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Now Playing: \(track.title) by \(track.artist)")
                 .accessibilityIdentifier("mini_player_open")
 
                 if playback.isLoadingStream {
                     ProgressView()
-                        .tint(.white)
+                        .tint(palette.onSurface)
                         .frame(width: 34, height: 34)
                 } else {
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         playback.togglePlayPause()
                     } label: {
                         Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.onSurface)
                             .frame(width: 34, height: 34)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
                 }
 
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     playback.nextTrack()
                 } label: {
                     Image(systemName: "forward.fill")
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.onSurface)
                         .frame(width: 32, height: 34)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Next Track")
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onOpenQueue()
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(palette.onSurface.opacity(0.88))
+                        .frame(width: 32, height: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Queue")
+                .accessibilityIdentifier("mini_player_queue")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background {
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule().fill(Color.black.opacity(0.45)))
-            }
-            .overlay(
-                Capsule()
-                    .stroke(ReChordTheme.glassEdge, lineWidth: 0.85)
+            .rechordGlassCapsule()
+            .shadow(color: .black.opacity(palette.isDark ? 0.48 : 0.14), radius: 14, y: 6)
+            .frame(maxWidth: 440)
+            .padding(.horizontal, ReChordSpacing.pageGutter)
+            .offset(
+                x: reduceAnimation ? 0 : max(-28, min(28, dragOffset.width * 0.25)),
+                y: reduceAnimation ? 0 : max(-18, min(0, dragOffset.height * 0.35))
             )
-            .shadow(color: .black.opacity(0.5), radius: 14, y: 6)
-            .padding(.horizontal, 18)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14)
+                    .onChanged { value in
+                        dragOffset = value.translation
+                    }
+                    .onEnded { value in
+                        let action = MiniPlayerGestureAction.resolveDrag(translation: value.translation)
+                        if reduceAnimation {
+                            dragOffset = .zero
+                        } else {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.68)) {
+                                dragOffset = .zero
+                            }
+                        }
+                        switch action {
+                        case .expand:
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onTap()
+                        case .next:
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            playback.nextTrack()
+                        case .previous:
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            playback.previousTrack()
+                        case nil:
+                            break
+                        }
+                    }
+            )
             .accessibilityIdentifier("mini_player_bar")
         }
     }
@@ -94,8 +175,14 @@ struct NowPlayingView: View {
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var showingAudioSheet = false
-    @State private var showingQueue = false
+    @State private var showingQueue: Bool
     @State private var palette: ArtworkMeshPalette = .fallback
+
+    init(libraryStore: LibraryStore, playback: PlaybackController, initialShowQueue: Bool = false) {
+        self.libraryStore = libraryStore
+        self.playback = playback
+        self._showingQueue = State(initialValue: initialShowQueue)
+    }
 
     private var displayedTime: Double {
         isScrubbing ? scrubValue : playback.currentTimeSeconds

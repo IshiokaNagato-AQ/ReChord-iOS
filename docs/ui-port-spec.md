@@ -185,17 +185,16 @@ Extracted from `app/src/main/java/com/music/bitchord/ui/theme/Theme.kt`.
 
 ## 7. Bottom Tab Bar & Navigation Transitions
 
-### 7.1 Exact Tabs & Order (`AppChromeBars.kt:830–849`)
-- **Online + Local Mode (Default — 4 tabs)**:
+### 7.1 Exact Tabs & Order (ReChord-iOS Decision)
+- **Bottom Tabs (4 tabs — overrides Android v1.30.1 order):**
   1. **Home** (`house.fill`)
-  2. **Library** (`square.stack.fill`)
-  3. **Local Music** (`music.note.house.fill` / `music.note.list`)
-  4. **Search** (`magnifyingglass`) — detached circular glass button on right when Liquid Glass is active.
-- **Local-Only Mode (3 tabs)**: `Local Music`, `Library`, `Search`.
+  2. **Explore** (`square.grid.2x2.fill`)
+  3. **Library** (`square.stack.fill`) — **Local Music** lives inside **Library**.
+  4. **Search** (`magnifyingglass`) — detached circular glass button on the right.
+- **Why:** Overrides Android v1.30.1's `Home / Library / Local Music / Search` order because **Explore** is already built and working cleanly in ReChord-iOS, and matches the classic ReChord `local-music.jpg` pill layout (`Home / Explore / Library` + detached `Search`).
 - **Reachability Requirements (Mandatory):**
-  - **Settings** (Audio & Settings, Diagnostics Log, YouTube Music Account, Spotify connect, Credits) **must** stay reachable via a gear button in the **Home** top bar. **The Diagnostics Log must never be hidden or removed.**
+  - **Home top bar** keeps the green broadcast-style Spotify icon until Phase 2.5 is built; the profile icon remains the Accounts/Settings entry (Audio & Settings, Spotify connect/disconnect, YouTube Music Account, Diagnostics Log, Credits). **The Diagnostics Log must never be hidden or removed.**
   - **Queue** **must** open from both the **Mini-Player** and **Now Playing** (matching Android).
-- **Important Note (Screenshot vs v1.30.1 Source):** `docs/screenshots/local-music.jpg` was taken on an earlier Android version that showed `Home / Explore / Library` + `Search`. In `v1.30.1` (`AppChromeBars.kt:830–849`), Android promoted **Local Music** to tab 3 and moved **Explore** and **Radio** into `HomeShortcutsBlock` right after **Recents** on the Home screen. We follow the **v1.30.1 source order (`Home`, `Library`, `Local Music`, `Search`)** and include the **Explore** & **Radio** shortcut rows on Home.
 
 ### 7.2 Collapsed (Inline) vs Expanded Bar (`GlassNavBar.kt`, `FloatingTabBar.kt`)
 - **Expanded**: `GlassNowPlaying` (`48 pt` tall) stacked `8 pt` above `[Home · Library · Local Music pill (62 pt)] [8 pt] [Search circle (62 pt)]`.
@@ -269,17 +268,30 @@ All durations and physics extracted verbatim from Android source (every animatio
 
 ---
 
-## 10. Phase Plan (Phases 1–10)
+## 10. Phase Plan (Phases 1–10 + Phase 2.5)
 
 Each phase is one focused run, one commit on `develop`, verified by `ReChord Check` (compile + unit tests) and extended `ReChordSmokeUITests` PNG captures. **Tape Deck** skin and **Equalizer** are skipped for now.
 
-1. **Phase 1 — Design System, Theme Modes, Shared Components & In-App Credits**
-   - Upgrade `ReChordTheme.swift` to full 3-mode tokens (`Dark`, `AMOLED` True-Black, `Light`, plus `System`), SF Pro optical typography scale, corner radii, spacing constants, and `UserDefaults`-backed `AppearanceSettings` (`themeMode`, `reduceAnimation`, `reduceBlur`).
-   - Add `Sources/UI/SharedComponents.swift`: `SquirclePillShape`, glass surface modifier (solid fallback when `Reduce Blur` is on), cards, shimmer skeletons (`1400 ms` linear sweep, static when `Reduce Animation` is on), pill buttons, chips, segmented control, `ReChordThinSlider`, plus `#Preview`s and unit tests.
-   - Add Appearance controls (`Theme`, `Reduce Animation`, `Reduce Blur`) and the required in-app **Credits** row (`"UI adapted from ReChord by dabestakoh (GPL-3.0), which is a fork of BitChord by kushagrasinghx (GPL-3.0)."`) to `AudioSettingsView.swift`, keeping **Diagnostics Log** untouched and reachable.
+1. **Phase 1 — Design System, Theme Modes, Shared Components & In-App Credits** *(completed)*
+   - `ReChordTheme.swift` 3-mode tokens (`Dark`, `AMOLED` True-Black, `Light`, `System`), SF Pro optical typography scale, corner radii, spacing, `AppearanceSettings` (`themeMode`, `reduceAnimation`, `reduceBlur` in `UserDefaults`), `SharedComponents.swift`, Appearance controls and verbatim in-app Credits row in `AudioSettingsView.swift`.
 2. **Phase 2 — Navigation Shell**
-   - Update `ContentView.swift` to match Android v1.30.1's exact 4 tabs (**Home**, **Library**, **Local Music**, **Search**) with Liquid Glass grouped pill + detached circular Search button, scroll-triggered inline collapse (`48 pt`), Settings gear in Home top bar, `MiniPlayerBar` (swipe left/right to skip, pull-up to expand, Queue access), bottom fade scrim, and reduced-motion-aware transitions.
-3. **Phase 3 — Lyrics Engine + Expanded Lyrics View**
+   - Floating Liquid Glass bottom tab bar keeping **Home / Explore / Library / Search** (Local Music inside Library), fixed icon & label vertical baselines across all tabs, bottom scroll clearance (`144 pt` / `216 pt`) + fade/blur backdrop scrim behind the bar (respecting `Reduce Blur`), Mini-Player with swipe left/right skip, pull-up expand, and direct **Queue** button (Queue opens from both Mini-Player and Now Playing), fade/slide tab transitions, and Explore error logging via `AppLog`.
+3. **Phase 2.5 (immediately after Phase 2) — Spotify on the Front Screen** *(spec only — build after Phase 2 is approved)*
+   - **Goal:** Once Spotify is connected, show the user's Spotify data directly on the Home tab without needing to open the top-right icon.
+   - **0. Prerequisite:** `SpotifyAccountStore` must be ONE shared instance owned by `AppModel` and injected into views so the harvested bearer token stays warm *(already satisfied in `ContentView.swift:48`)*. Zero changes to `SpotifyWebAuth`, `SpotifyWebLoginView`, or `SpotifyOAuth`.
+   - **1. Home tab (when connected):** 4 shelves below Recents, in order:
+     - **Liked Songs** (with total count; tap opens full list)
+     - **Your Playlists** (horizontal row of playlist cards; tap opens playlist track list)
+     - **Your Top Songs**
+     - **Listening History** (Spotify recently played)
+     - Each shelf has a **"See all"** action opening the full list screen.
+   - **2. Library tab (when connected):** Spotify section with the same four entries (Liked Songs, Playlists, Top Songs, History) as full lists.
+   - **3. Loading & Caching:** Lazy (only when Home appears and Spotify is connected), shimmer skeletons while loading, in-memory cache for the session, independent shelf loading so one failure never blocks others or Home; a failed shelf shows `"Couldn't load, tap to retry"` and logs via `AppLog`.
+   - **4. Not connected:** Home and Library show a compact `"Connect Spotify"` card opening the existing connect flow (never remove the ability to connect).
+   - **5. Playback:** Uses existing Spotify-to-YouTube matching with normal loading state.
+   - **6. Home header cleanup:** Remove the green broadcast Spotify icon from the Home header once Phase 2.5 is built; keep the profile icon as the Accounts/Settings entry (Spotify connect/disconnect, YouTube account, Diagnostics Log, Credits).
+   - **7. Rules:** UI reads existing services only (no new auth code); log via `AppLog` category `"Spotify-UI"` (no tokens, cookies, or emails); `#Preview` mocks for connected, not-connected, loading, and failed states; unit tests for view-model logic (independent shelf loading, cache, error fallback); `ReChord Check` must pass.
+4. **Phase 3 — Lyrics Engine + Expanded Lyrics View**
    - New files under `Sources/Lyrics/` only; zero edits to guarded playback/auth files (`YouTubeMusicClient` remains untouched).
    - `LyricsProvider` protocol with verified Android providers from `dabestakoh/ReChord`:
      - **BetterLyrics** (`https://lyrics-api.boidu.dev/getLyrics`, keyless, word/syllable-timed TTML/LRC)
@@ -290,17 +302,17 @@ Each phase is one focused run, one commit on `develop`, verified by `ReChord Che
    - LRC parser (`[mm:ss.xx]`, multi-timestamp lines, `[offset:]`, enhanced word tags `<mm:ss.xx>`), `Caches` disk cache with size cap & ~24 h negative cache, per-song offset in `0.1 s` steps with reset (no Auto-sync yet), Romanization toggle via `StringTransform.toLatin`.
    - Expanded Lyrics view matching Android's 4 animation styles (**Motion**, **Lift**, **Wave**, **Plain**), auto-scroll to active line, tap-to-seek, plain-text fallback, `"source: <provider>"` footer, respects `Reduce Animation`, word-by-word only when provider supplies word timings.
    - Privacy: send only title, artist, album, duration; log via `AppLog` category `"Lyrics"` with scheme+host only. Unit tests with mock providers and fixtures only (CI never hits live servers).
-4. **Phase 4 — Home, Explore, Radio & Search**
-   - Upgrade `ExploreSearchView.swift`: Home (`TopPicksShelf` hero carousel with blurred bottom backdrop, 4-row multi-column Recents, **Explore** & **Radio** shortcut rows, Find Your Mood tiles, YouTube shelves), Explore (New Releases + 2-column duotone Moods & Genres sleeves), Radio (Signature Stations blurred tiles + Made for You wash cards), and Search (top-bar squircle field, YouTube/Library scope toggle, filter pills, Recent Searches, Top Result card).
-5. **Phase 5 — Library & Local Music**
+5. **Phase 4 — Home, Explore, Radio & Search**
+   - Upgrade `ExploreSearchView.swift`: Home (`TopPicksShelf` hero carousel with blurred bottom backdrop, 4-row multi-column Recents, Find Your Mood tiles, YouTube shelves), Explore (New Releases + 2-column duotone Moods & Genres sleeves), Radio (Signature Stations blurred tiles + Made for You wash cards), and Search (top-bar squircle field, YouTube/Library scope toggle, filter pills, Recent Searches, Top Result card).
+6. **Phase 5 — Library & Local Music**
    - Upgrade `LibraryView.swift`: Library hub (Spotify, Local Music, Listening History rows + On Device & Playlists shelves) and Local Music with Hub + Tabs toggle, categories (Songs, Hi-Res, Albums, Artists, Folders, Recently Added, Recently Played, Most Played), **A–Z jump rail**, sort menu, and pinned inline search with **Play / Shuffle** buttons.
-6. **Phase 6 — Queue Screen**
+7. **Phase 6 — Queue Screen**
    - Rebuild `QueueView.swift` (and inline Queue sheet inside `NowPlayingView.swift`, reachable from both Mini-Player and Now Playing): `Queue` header with **Familiar | Discovery** segmented pill and `Select` mode, section headers (`Previously played`, `Next in queue`, `Next from…`, `AutoPlay`), drag-to-reorder, 45% swipe-left Remove / swipe-right Queue with **Undo** toast, and compact bottom controls.
-7. **Phase 7 — Now Playing: Default Skin (Portrait & Landscape)**
+8. **Phase 7 — Now Playing: Default Skin (Portrait & Landscape)**
    - Upgrade `NowPlayingView.swift`: full-bleed banner / `8 pt` framed card, `ArtworkMeshBackdrop`, `NerdStats` line, title/artist marquee + `GlassDiscPair` (Like/More), single-line lyric strip (wired to `LyricsService`), `ThinSlider` + `Lossless` shimmer badge, Play/Pause spring morph & Skip conveyor, Volume row, native AirPlay (`AVRoutePickerView`) route button, and full 2-column **Landscape** layout.
-8. **Phase 8 — Now Playing: Vinyl Skin, Vinyl Studio & Skin Picker**
+9. **Phase 8 — Now Playing: Vinyl Skin, Vinyl Studio & Skin Picker**
    - Add `VinylNowPlayingView.swift`, `VinylStudioView.swift`, and `PlayerSkinPickerView.swift`: all **16 finishes** (cached `640×640` wax texture), `Black / Match album art / Custom` color modes, `28°/s` rotation, metallic **tonearm with drag-to-seek** + lift/drop/peek animations, portrait right-rail & landscape 2-column layouts, and skin picker (`Default`, `Vinyl`, `Poster`).
-9. **Phase 9 — Now Playing: Poster Skin**
-   - Add `PosterNowPlayingView.swift`: curved Bezier artwork mask (portrait & landscape), curved **rim seekbar** + **24-bar rim visualizer**, expressive **word-by-word lyrics** (`1.55×` emphasis, per-word enter/exit, singing sweep & glow, 3-dot interlude) + multi-line lyrics preview powered by the real `LyricsService` from Phase 3.
-10. **Phase 10 — Settings & Display-Only Audio Pipeline**
+10. **Phase 9 — Now Playing: Poster Skin**
+    - Add `PosterNowPlayingView.swift`: curved Bezier artwork mask (portrait & landscape), curved **rim seekbar** + **24-bar rim visualizer**, expressive **word-by-word lyrics** (`1.55×` emphasis, per-word enter/exit, singing sweep & glow, 3-dot interlude) + multi-line lyrics preview powered by the real `LyricsService` from Phase 3.
+11. **Phase 10 — Settings & Display-Only Audio Pipeline**
     - Upgrade `AudioSettingsView.swift`: iOS inset grouped cards (`14 pt`), live settings search, Appearance section (Theme Dark/AMOLED/Light, Player Skin, Vinyl Studio, Reduce Animation, Reduce Blur), Accounts (YouTube, Spotify), Local Folders, Diagnostics Log (always reachable), Credits, and the **Audio Pipeline** modal (5-stage signal bus + Fidelity summary strictly **DISPLAY-ONLY** from real `AudioSessionSnapshot` data — no fake bit-perfect claims).

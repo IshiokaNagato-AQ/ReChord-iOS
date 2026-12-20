@@ -424,9 +424,9 @@ enum ReChordTheme {
     static let hairline = Color.white.opacity(0.08)
 
     /// Bottom padding required for scrollable pages so content clears the floating
-    /// bottom bar (+ optional Mini Player pill).
+    /// bottom bar (+ optional Mini Player pill) and home indicator without overlap.
     static func bottomScrollClearance(hasActiveTrack: Bool) -> CGFloat {
-        hasActiveTrack ? 170 : 104
+        hasActiveTrack ? 216 : 144
     }
 }
 

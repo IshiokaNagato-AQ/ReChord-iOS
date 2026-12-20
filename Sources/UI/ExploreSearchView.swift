@@ -357,8 +357,10 @@ struct HomeFeedView: View {
         loadError = nil
         do {
             shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
+            AppLog.log("Home", "Loaded \(shelves.count) YouTube Music shelves", level: .debug)
         } catch {
             loadError = error.localizedDescription
+            AppLog.log("Home", "Failed to load feed: \(error.localizedDescription)", level: .error)
         }
         isLoading = false
     }
@@ -377,6 +379,7 @@ struct ExploreCatalogView: View {
     @State private var isLoadingMood = false
     @State private var shelves: [MusicShelf] = []
     @State private var isLoadingShelves = false
+    @State private var loadError: String?
     @State private var showingSpotify = false
 
     private let moods = [
@@ -506,6 +509,30 @@ struct ExploreCatalogView: View {
                             ProgressView().tint(.white).padding(.vertical, 40)
                             Spacer()
                         }
+                    } else if let loadError, shelves.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.title)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                            Text("Couldn't load Explore")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text(loadError)
+                                .font(.caption)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .multilineTextAlignment(.center)
+                            Button("Try Again") {
+                                Task { await loadExploreShelves() }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(Color.white, in: Capsule())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                        .padding(.horizontal, 24)
                     } else {
                         ForEach(shelves) { shelf in
                             VStack(alignment: .leading, spacing: 12) {
@@ -556,17 +583,34 @@ struct ExploreCatalogView: View {
             }
             .task {
                 if shelves.isEmpty {
-                    isLoadingShelves = true
-                    shelves = (try? await YouTubeMusicClient.shared.fetchHomeShelves()) ?? []
-                    isLoadingShelves = false
+                    await loadExploreShelves()
                 }
             }
         }
     }
 
+    private func loadExploreShelves() async {
+        isLoadingShelves = true
+        loadError = nil
+        do {
+            shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
+            AppLog.log("Explore", "Loaded \(shelves.count) shelves", level: .debug)
+        } catch {
+            loadError = error.localizedDescription
+            AppLog.log("Explore", "Failed to load shelves: \(error.localizedDescription)", level: .error)
+        }
+        isLoadingShelves = false
+    }
+
     private func loadMood(_ mood: String) async {
         isLoadingMood = true
-        moodTracks = (try? await YouTubeMusicClient.shared.searchSongs(query: mood)) ?? []
+        do {
+            moodTracks = try await YouTubeMusicClient.shared.searchSongs(query: mood)
+            AppLog.log("Explore", "Loaded \(moodTracks.count) tracks for mood \(mood)", level: .debug)
+        } catch {
+            moodTracks = []
+            AppLog.log("Explore", "Failed to load mood \(mood): \(error.localizedDescription)", level: .error)
+        }
         isLoadingMood = false
     }
 }

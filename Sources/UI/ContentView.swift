@@ -1,8 +1,13 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
+// Navigation shell adapted from dabestakoh/ReChord (GPL-3.0):
+//   - app/src/main/java/com/music/bitchord/ui/app/AppChromeBars.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/FloatingBottomBar.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/BottomFadeScrim.kt
 
 import Observation
 import SwiftUI
+import UIKit
 
 enum ReChordTab: Int, CaseIterable, Identifiable {
     case home = 0
@@ -55,6 +60,7 @@ struct ContentView: View {
     @State private var appearance = AppearanceSettings.shared
     @State private var selectedTab: ReChordTab = .home
     @State private var showingNowPlaying = false
+    @State private var openNowPlayingInQueue = false
     @State private var showingSettings = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -62,11 +68,12 @@ struct ContentView: View {
     var body: some View {
         let palette = appearance.resolvedPalette(systemColorScheme: colorScheme)
         let reduceAnimation = appearance.effectiveReduceAnimation(systemReduceMotion: systemReduceMotion)
+        let hasActiveTrack = model.playback.currentTrack != nil
 
         ZStack(alignment: .bottom) {
             palette.background.ignoresSafeArea()
 
-            // Main tab host (keeps each tab's NavigationStack state alive).
+            // Main tab host (keeps each tab's NavigationStack & scroll state alive).
             ZStack {
                 HomeFeedView(
                     playback: model.playback,
@@ -105,36 +112,36 @@ struct ContentView: View {
                 .opacity(selectedTab == .search ? 1 : 0)
                 .allowsHitTesting(selectedTab == .search)
             }
+            .animation(reduceAnimation ? nil : .easeInOut(duration: 0.14), value: selectedTab)
 
-            // Bottom fade scrim + floating glass Mini Player + floating glass Bottom Bar
-            // matching upstream dabestakoh/ReChord.
-            VStack(spacing: 10) {
-                if model.playback.currentTrack != nil {
-                    MiniPlayerBar(libraryStore: model.libraryStore, playback: model.playback) {
-                        showingNowPlaying = true
+            // Bottom fade/blur backdrop + floating glass Mini Player + floating glass Bottom Bar.
+            ZStack(alignment: .bottom) {
+                BottomChromeBackdrop(hasMiniPlayer: hasActiveTrack)
+
+                VStack(spacing: 8) {
+                    if hasActiveTrack {
+                        MiniPlayerBar(
+                            libraryStore: model.libraryStore,
+                            playback: model.playback,
+                            onTap: {
+                                openNowPlayingInQueue = false
+                                showingNowPlaying = true
+                            },
+                            onOpenQueue: {
+                                openNowPlayingInQueue = true
+                                showingNowPlaying = true
+                            }
+                        )
+                        .transition(reduceAnimation ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
 
-                FloatingGlassNavBar(selectedTab: $selectedTab)
-            }
-            .padding(.bottom, 6)
-            .background(alignment: .bottom) {
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0),
-                        Color.black.opacity(0.72),
-                        Color.black.opacity(0.95),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: model.playback.currentTrack == nil ? 110 : 172)
-                .allowsHitTesting(false)
-                .ignoresSafeArea(edges: .bottom)
+                    FloatingGlassNavBar(selectedTab: $selectedTab)
+                }
+                .padding(.bottom, 6)
+                .animation(reduceAnimation ? nil : .spring(response: 0.34, dampingFraction: 0.82), value: hasActiveTrack)
             }
         }
-        .tint(.white)
+        .tint(palette.primary)
         .onChange(of: model.playback.currentTrack?.id) { _, _ in
             if let track = model.playback.currentTrack {
                 model.historyStore.recordPlay(track)
@@ -144,7 +151,14 @@ struct ContentView: View {
         .environment(\.rechordReduceAnimation, reduceAnimation)
         .environment(\.rechordReduceBlur, appearance.reduceBlur)
         .fullScreenCover(isPresented: $showingNowPlaying) {
-            NowPlayingView(libraryStore: model.libraryStore, playback: model.playback)
+            NowPlayingView(
+                libraryStore: model.libraryStore,
+                playback: model.playback,
+                initialShowQueue: openNowPlayingInQueue
+            )
+            .environment(\.rechordPalette, palette)
+            .environment(\.rechordReduceAnimation, reduceAnimation)
+            .environment(\.rechordReduceBlur, appearance.reduceBlur)
         }
         .sheet(isPresented: $showingSettings) {
             AudioSettingsView(
@@ -152,8 +166,60 @@ struct ContentView: View {
                 playback: model.playback,
                 spotify: model.spotify
             )
-            .preferredColorScheme(.dark)
+            .environment(\.rechordPalette, palette)
+            .environment(\.rechordReduceAnimation, reduceAnimation)
+            .environment(\.rechordReduceBlur, appearance.reduceBlur)
+            .preferredColorScheme(appearance.themeMode.preferredColorScheme)
         }
+    }
+}
+
+/// Bottom fade and optional progressive blur scrim behind the floating tab bar and mini-player,
+/// matching Android `BottomFadeScrim.kt` (`180pt` / `254pt`) and respecting `Reduce Blur`.
+private struct BottomChromeBackdrop: View {
+    let hasMiniPlayer: Bool
+
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceBlur) private var reduceBlur
+
+    var body: some View {
+        let height: CGFloat = hasMiniPlayer ? 254 : 180
+
+        ZStack(alignment: .bottom) {
+            if !reduceBlur {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .clear, location: 0.28),
+                                .init(color: .black.opacity(0.65), location: 0.58),
+                                .init(color: .black, location: 0.82),
+                                .init(color: .black, location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            }
+
+            LinearGradient(
+                stops: [
+                    .init(color: palette.background.opacity(0.0), location: 0.0),
+                    .init(color: palette.background.opacity(0.12), location: 0.25),
+                    .init(color: palette.background.opacity(0.48), location: 0.52),
+                    .init(color: palette.background.opacity(0.84), location: 0.76),
+                    .init(color: palette.background.opacity(0.98), location: 1.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        .allowsHitTesting(false)
+        .ignoresSafeArea(edges: .bottom)
     }
 }
 
@@ -163,31 +229,43 @@ private struct FloatingGlassNavBar: View {
     @Binding var selectedTab: ReChordTab
     @Namespace private var pillNamespace
 
+    @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             HStack(spacing: 4) {
                 ForEach(ReChordTab.pillTabs) { tab in
                     let isSelected = selectedTab == tab
                     Button {
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                        guard selectedTab != tab else { return }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        if reduceAnimation {
                             selectedTab = tab
+                        } else {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                                selectedTab = tab
+                            }
                         }
                     } label: {
-                        VStack(spacing: 2) {
+                        VStack(spacing: 3) {
                             Image(systemName: tab.systemImage)
                                 .font(.system(size: 19, weight: .semibold))
-                                .scaleEffect(isSelected ? 1.06 : 1.0)
+                                .scaleEffect(isSelected && !reduceAnimation ? 1.06 : 1.0)
+                                .frame(width: 24, height: 22, alignment: .center)
+
                             Text(tab.title)
-                                .font(.system(size: 10, weight: .semibold))
-                                .tracking(0.3)
+                                .rechordTypography(ReChordTypography.tabLabel)
+                                .lineLimit(1)
+                                .frame(height: 13, alignment: .center)
                         }
-                        .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.62))
+                        .foregroundStyle(isSelected ? palette.glassContent : palette.glassContent.opacity(0.62))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .frame(height: 54)
                         .background {
                             if isSelected {
                                 Capsule()
-                                    .fill(Color.white.opacity(0.16))
+                                    .fill(palette.glassIndicator)
                                     .matchedGeometryEffect(id: "rechordActivePill", in: pillNamespace)
                             }
                         }
@@ -195,39 +273,44 @@ private struct FloatingGlassNavBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(tab.title)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                     .accessibilityIdentifier("tab_\(tab.title.lowercased())")
                 }
             }
             .padding(4)
-            .background {
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule().fill(Color.black.opacity(0.42)))
-            }
-            .overlay(
-                Capsule()
-                    .stroke(ReChordTheme.glassEdge, lineWidth: 0.85)
-            )
-            .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
+            .rechordGlassCapsule()
+            .shadow(color: .black.opacity(palette.isDark ? 0.50 : 0.14), radius: 16, y: 8)
 
             ReChordGlassCircleButton(
                 systemImage: "magnifyingglass",
                 label: "Search",
-                size: 54,
+                size: 58,
                 iconSize: 20,
                 isActive: selectedTab == .search
             ) {
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                guard selectedTab != .search else { return }
+                UISelectionFeedbackGenerator().selectionChanged()
+                if reduceAnimation {
                     selectedTab = .search
+                } else {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                        selectedTab = .search
+                    }
                 }
             }
             .accessibilityIdentifier("tab_search")
         }
-        .padding(.horizontal, 18)
+        .frame(maxWidth: 440)
+        .padding(.horizontal, ReChordSpacing.navBarGutter)
     }
 }
 
-#Preview {
+#Preview("Navigation Shell · Dark") {
     ContentView()
         .preferredColorScheme(.dark)
+}
+
+#Preview("Navigation Shell · Light") {
+    ContentView()
+        .preferredColorScheme(.light)
 }

@@ -143,6 +143,14 @@ final class ReChordSmokeUITests: XCTestCase {
                     capture("11_now_playing_fullbleed")
                     dismissPresentedSheet()
                 }
+
+                let miniQueue = app.buttons["mini_player_queue"].firstMatch
+                if miniQueue.waitForExistence(timeout: 3) && miniQueue.isHittable {
+                    miniQueue.tap()
+                    sleep(2)
+                    capture("11b_queue_from_mini_player")
+                    dismissPresentedSheet()
+                }
             }
         }
 
