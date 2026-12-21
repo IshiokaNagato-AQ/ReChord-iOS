@@ -496,3 +496,70 @@ Ordered by **biggest immediate visible difference** to a user comparing Android 
    - Upgrading the flat `AudioSettingsView` list into `14 pt` inset grouped category cards with live search, Skin Picker / Vinyl Studio links, and appearance toggles while keeping Diagnostics Log and Credits always reachable.
 10. **Track & Browse Context Menus (`SongActionsMenu` / `BrowseActionsMenu`) + Search Typeahead** *(Effort: M)*
     - Wiring interactive `⋮` / `⋯` popovers across Home, Explore, Search, Library, and Now Playing (`Like`, `Play Next`, `Add to Queue`, `Start Radio`, `Go to Album/Artist`, `Song Info`, `Sleep Timer`), plus live search autocomplete, auto-hiding scope switcher, and Explore duotone artwork sleeves.
+
+
+---
+
+## 21. Screenshot Visual Verification Notes (Text Reference for Future Chats)
+
+Everything observed directly from the 9 Android `v1.30.1` reference screenshots in `../ReChord-android-ref/docs/screenshots/`, recorded as text so future conversations have exact pixel/copy/layout details without re-opening the images:
+
+- **`home.jpg` (Home Screen, Scrolled State):**
+  - Top bar: white `ReChord` monogram (`36 pt`) on left, circular user avatar inside a subtle hairline glass ring on right.
+  - `Featured` section: large rounded hero card (`12 pt` radius, ~86% viewport width so the next card peeks on the right edge) with bottom blurred gradient readability band. Bottom-left text stack: muted eyebrow `"Continue Listening"`, bold white title (`"Psycho"`), muted artist (`"Red Velvet"`), and a dark translucent capsule pill reading `"Now Playing"` with **no leading icon**. **No ReChord watermark** stamped on artwork-led Featured cards.
+  - `Recents` section: 4-row vertical track column with the next column peeking on the right. Each row has `48 pt` rounded square art (`7 pt` radius), bold white title, muted gray artist, and a trailing vertical 3-dot icon (`⋮`). The currently playing track overlays an **animated white 3-bar equalizer (`SearchPlayingBars`)** centered over its darkened artwork.
+  - Bottom chrome (scrolled/collapsed inline state): single horizontal `48 pt` row — circular glass `[Home]` button on left, compact glass `[Art + Title/Artist + Pause (no Next button)]` pill in center, circular glass `[Search]` button on right.
+
+- **`local-music.jpg` (Local Music Tabs View + Expanded Bottom Chrome):**
+  - Top chrome: floating `44 pt` circular glass Back (`<`) button on top-left; floating glass capsule pill on top-right grouping `[Search | Sort (3 descending bars) | User Avatar]`.
+  - Centered header: bold `"Local Music"`, muted gray `"Audio files on device"`, smaller muted `"30 Tracks · 1h 31m"`.
+  - Action buttons: equal-width full-capsule row — solid white `"▶ Play"` (black text/icon) on left, dark bordered `"🔀 Shuffle"` (white text/icon) on right.
+  - Sticky category bar: dark capsule track containing pill tabs (`Songs` active with elevated gray capsule fill, `Hi-Res`, `Albums`, `Artists`, `Album Artists`, scrolling horizontally).
+  - Track rows: `52 pt` rounded artwork (`8 pt` radius), white title (single-line ellipsis), muted gray artist, trailing outlined **`Hi-Res` capsule badge** (mini waveform icon + `"Hi-Res"` text, `0.8 pt` light border), trailing `⋮` button, and subtle inset horizontal hairline divider aligned with the text column (`84 pt` inset).
+  - Bottom chrome (expanded state): full-width glass Mini-Player pill (`Art + Title/Artist + Pause + Next`, no Queue button on Android) stacked `8 pt` above `[Home · Explore · Library glass pill]` + detached circular glass `[Search]` button. Active tab (`Library`) has a soft radial glass highlight pill behind its icon + label.
+
+- **`now-playing-default.jpg` (Now Playing Default Skin — Portrait):**
+  - Background: rich dynamic color mesh extracted from album art (deep emerald/teal wash with soft crimson/blue ambient bloom).
+  - Top chrome: centered translucent white grabber bar (`38×5 pt`), with `"Playing from Looks Can Kill"` directly underneath in small tinted caption text. **No top-left close/chevron button** — dismiss is swipe-down.
+  - Artwork: full-bleed edge-to-edge top banner seamlessly dissolving via smooth alpha curve into the colored mesh backdrop below.
+  - Spec line: centered small muted text `"FLAC · 16-bit · 44.1 kHz · Stereo"`.
+  - Metadata row: left-aligned bold accent-tinted title (`"Psycho"`) and softer accent/white artist (`"Red Velvet"`); right-aligned **`GlassDiscPair`** — two `36 pt` circular tinted glass discs side-by-side: filled Star/Favorite disc (bright accent fill when active) + `⋯` More disc.
+  - Single-line synced lyric strip: directly above the scrubber, single line with bright sung prefix + dimmed unsung suffix + trailing `>` chevron (`"ulil bogo malhae jakku jakku  >"`), tapping opens Expanded Lyrics.
+  - Scrubber: thumb-less `ThinSlider` capsule bar (bright accent fill, muted translucent track), with elapsed (`"2:47"`) left, centered `Lossless` wave emblem + `"Lossless"` text, and total/remaining (`"3:30"`) right.
+  - Transport: large bold accent-tinted `⏮` / `⏸` / `⏭` centered with generous spacing.
+  - Volume row: `ThinSlider` flanked by small low-volume (`🔈`) and high-volume (`🔊`) icons.
+  - Bottom row: 3 evenly spaced icons — `Lyrics` (quote bubble), `Output/Cast` (replaced by AirPlay on iOS), `Queue` (bulleted list) — with output device name (`"Marlon's Phone"`) centered beneath.
+
+- **`landscape-default.jpg` (Now Playing Default Skin — Landscape):**
+  - 2-column split: left half shows full-bleed artwork dissolving horizontally (`28%` right-edge fade) into the right column's dark teal mesh backdrop, with the 3-icon bottom action row (`Lyrics | Output | Queue`) centered along the bottom of the left artwork column.
+  - Right half: small grabber bar top-left, bold white title + muted artist + `GlassDiscPair` (`☆` / `⋯`) on right, `"Playing from Search"` origin caption, single-line synced lyric strip (`"naui sidaega sijag-iya Baby, we are champions  >"`), `ThinSlider` with `1:15` / `-1:25`, large centered `⏮ ⏸ ⏭`, volume `ThinSlider`, and centered spec line (`"Opus · 48.0 kHz · Stereo"`) at the bottom.
+
+- **`queue-autoplay.jpg` (Queue Screen):**
+  - Backdrop: inherits Now Playing's dynamic artwork mesh gradient.
+  - Header: centered grabber pill; below it, bold white `"Queue"` on left, centered **`Familiar | Discovery`** glass segmented pill, `"Select"` text button on right.
+  - Section header: `∞` icon + bold `"AutoPlay"` + muted subtitle `"Similar music, selected to play next"`, with a trailing add-to-playlist icon on right.
+  - Queue rows: `48 pt` rounded art (`6 pt` radius), bold white title, muted artist, and trailing `=` drag-to-reorder handle on the right.
+  - Bottom dock: bold accent-tinted title + muted artist, row of **5 circular glass buttons** (`⏮`, `⏸`, `⏭`, `♥`, `⋯`), centered spec line (`"FLAC · 16-bit · 44.1 kHz · Stereo"`), volume `ThinSlider`, centered `Lossless` wave badge, bottom control row `[Lyrics icon]` `[Shuffle | Repeat | AutoPlay 3-segment glass capsule]` `[Active Queue accent-filled rounded square]`, and centered output device name (`"Marlon's Phone"`).
+
+- **`now-playing-vinyl.jpg` (Now Playing Vinyl Skin — Portrait):**
+  - Upper-left oversized spinning vinyl disc (`Marbled` emerald-tinted wax matching album art, concentric specular groove sheen, large circular center album art label) clipped off the top-left edge; metallic S-shaped tonearm pivoted in top-right with counterweight, tubular arm, and black headshell resting on the active groove with a thin white progress arc.
+  - Right-rail vertical stack of **6 circular tinted glass pills**: `Skin Switcher` (top), `⋯`, `♥`, `⏮`, `⏸`, `⏭` (bottom).
+  - Lower-left stack (clearing the right rail): bold accent title, muted artist, `"Playing from Looks Can Kill"`, single-line lyric strip with `>`.
+  - Bottom full-width strip: centered spec line, volume `ThinSlider`, `Lossless` badge, 3-icon row (`Lyrics | Output | Queue`), output device caption.
+
+- **`vinyl-studio.jpg` (Vinyl Studio Editor):**
+  - Top bar: floating circular glass Back (`<`) button overlapping a `"Record color"` header + `Black | Match album art | Custom` full-width segmented pill.
+  - `"Record finish"` section: 3-column grid of `16 pt` rounded dark surface cards (`#141416`), each showing a rendered preview disc + centered finish name below (`Plain`, `Translucent`, `Smoked`, `Marbled` [highlighted with crisp white `2 pt` border], `Swirl`, `Galaxy`, `Splatter`, `Split`, `Color-in-color`, `Shimmer`, `Metallic`, `Glitter`, `Picture disc`, `Pinwheel`, `Tri-Color`, `Gold Record`).
+
+- **`now-playing-poster.jpg` (Now Playing Poster Skin — Portrait):**
+  - Top artwork fills ~40% of the screen and is clipped along its bottom edge by a smooth upward-sweeping Bezier curve.
+  - Curved rim seekbar hugs directly beneath the Bezier curve with elapsed (`"1:42"`) on the left and remaining (`"-0:58"`) on the right.
+  - Middle-left expressive lyrics block: large bold white active words (`"tteugeobgeona chagabji"`, active word emphasized larger with subtle white glow), dimmed upcoming lines (`"nan geug-eseo"` / `"bichnaneun Star"`), and smaller original-script sub-line underneath (`"뜨겁거나 차갑지 난 극에서 빛나는 Star"`).
+  - Right-rail 6-button vertical `PlaybackPill` stack (`Skin Switcher`, `⋯`, `♥`, `⏮`, `⏸`, `⏭`), lower-left title/artist/`"Playing from Search"`, centered spec line (`"Opus · 48.0 kHz · 286 kbps · Stereo"`), volume `ThinSlider`, quality badge (`🎧 High quality`), 3-icon bottom row, output device name.
+
+- **`audio-pipeline-fidelity.jpg` (Audio Pipeline Modal):**
+  - Frosted dark rounded floating card (`22 pt` radius) centered over dimmed Now Playing backdrop.
+  - Centered title `"Audio Pipeline"`, muted subtitle `"Live signal path, decoder to output"`.
+  - Elevated `18 pt` Fidelity card: left side has an open-bottom circular gauge (`"100 / 100"`), right side has eyebrow `"FIDELITY"`, bold `"PCM Preserved"`, subtitle `"Standard Output"`, and footer line `"No PCM conversion detected"`.
+  - Below: vertical signal-bus line connecting circular stage icons (`TRACK INFO`, `DECODER`, `RESAMPLER`, `DSP`, `OUTPUT DEVICE`) with bold-key / muted-value metadata rows (`Source`, `Format`, `Bit Depth`, `Sample Rate`, `Bitrate`, `PCM Data Rate`, `Channels`, `Decoder Name`, `Format`).
+  - Bottom full-width hairline separator + centered `"Done"` action button.
