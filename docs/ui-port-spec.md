@@ -292,8 +292,8 @@ Each phase is one focused run, one commit on `develop`, verified by `ReChord Che
      - `SpotifyQueueCoordinator`: queues Spotify list tracks in order, pre-matches the next 2 tracks while current plays, never falls back to YouTube radio unless the user taps `"Start radio"`, skips unmatchable tracks (logged via `AppLog` category `"Spotify-Match"`, no tokens, host only), and marks failed rows unavailable (greyed out visibly).
    - **5. Loading & Header:** Lazy loading, shimmer skeletons, in-memory session cache, independent shelf loading & error recovery (`"Couldn't load, tap to retry"`, logged via `AppLog` category `"Spotify-UI"`). Green broadcast Spotify icon removed from Home header; profile icon stays as Accounts/Settings.
    - **6. Previews & Tests:** `#Preview` mocks for connected, not-connected, loading, failed, and each source-switch state; offline unit tests covering shelf loading/independence, mix name matching, match cache, duration/variant result picking, and queue pre-matching order.
-4. **Phase 3 — Lyrics Engine + Expanded Lyrics View**
-   - New files under `Sources/Lyrics/` only; zero edits to guarded playback/auth files (`YouTubeMusicClient` remains untouched).
+4. **Phase 3 — Lyrics Engine + Expanded Lyrics View** *(completed)*
+   - New files under `Sources/Lyrics/` (`LyricsModels.swift`, `LRCParser.swift`, `LyricsCache.swift`, `LyricsProviders.swift`, `LyricsService.swift`) + `Sources/UI/ExpandedLyricsView.swift` (wired from `NowPlayingView.swift` & `ContentView.swift`); zero edits to guarded playback/auth files (`YouTubeMusicClient` untouched).
    - `LyricsProvider` protocol with verified Android providers from `dabestakoh/ReChord`:
      - **BetterLyrics** (`https://lyrics-api.boidu.dev/getLyrics`, keyless, word/syllable-timed TTML/LRC)
      - **LRCLIB** (`https://lrclib.net/api/get` & `/api/search`, keyless, synced LRC + plain)

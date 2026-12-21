@@ -46,6 +46,7 @@ final class AppModel {
     let spotify: SpotifyAccountStore
     let spotifyFrontStore: SpotifyFrontScreenStore
     let spotifyQueue: SpotifyQueueCoordinator
+    let lyricsService: LyricsService
     let historyStore: ListeningHistoryStore
 
     init() {
@@ -58,6 +59,7 @@ final class AppModel {
             dataSource: LiveSpotifyShelfDataSource(accountStore: spotifyAccount)
         )
         self.spotifyQueue = SpotifyQueueCoordinator()
+        self.lyricsService = LyricsService()
         self.historyStore = ListeningHistoryStore()
     }
 }
@@ -182,6 +184,7 @@ struct ContentView: View {
             NowPlayingView(
                 libraryStore: model.libraryStore,
                 playback: model.playback,
+                lyricsService: model.lyricsService,
                 initialShowQueue: openNowPlayingInQueue
             )
             .environment(\.rechordPalette, palette)

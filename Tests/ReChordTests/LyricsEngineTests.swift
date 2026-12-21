@@ -1,0 +1,371 @@
+// ReChord for iOS/iPadOS — GNU GPL-3.0
+// See LICENSE and NOTICE for full license text and upstream credits.
+
+import Foundation
+import XCTest
+@testable import ReChord
+
+// MARK: - Offline Mocks (Zero Live Network)
+
+private final class MockLyricsHTTPClient: LyricsHTTPClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: @Sendable (URLRequest) async throws -> (Data, Int)
+    private var capturedRequests: [URLRequest] = []
+
+    init(handler: @escaping @Sendable (URLRequest) async throws -> (Data, Int)) {
+        self.handler = handler
+    }
+
+    var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return capturedRequests
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, Int) {
+        lock.lock()
+        capturedRequests.append(request)
+        lock.unlock()
+        return try await handler(request)
+    }
+}
+
+private final class MockLyricsProvider: LyricsProvider, @unchecked Sendable {
+    let name: String
+    private let delayNanoseconds: UInt64
+    private let result: LyricsDocument?
+    private let lock = NSLock()
+    private var calls = 0
+
+    init(name: String, result: LyricsDocument?, delayNanoseconds: UInt64 = 0) {
+        self.name = name
+        self.result = result
+        self.delayNanoseconds = delayNanoseconds
+    }
+
+    var callCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+
+    func fetchLyrics(for query: LyricsQuery) async throws -> LyricsDocument? {
+        lock.lock()
+        calls += 1
+        lock.unlock()
+        if delayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delayNanoseconds)
+        }
+        return result
+    }
+}
+
+// MARK: - Unit Tests
+
+final class LyricsEngineTests: XCTestCase {
+
+    // MARK: 1. Standard LRC, Multi-Timestamp, Offset & Enhanced Word Tags
+
+    func testLRCParserHandlesMultiTimestampsOffsetAndEnhancedWords() {
+        let lrc = """
+        [ti:Sample Song]
+        [ar:Test Artist]
+        [offset:+500]
+        [00:10.00][01:02.50]Repeated chorus line
+        [00:15.25]<00:15.25>Hello <00:15.80>world <00:16.40>tonight
+        """
+
+        let doc = LRCParser.parseLRC(lrc, provider: "LRCLIB")
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.provider, "LRCLIB")
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.offsetSeconds ?? 0, 0.5, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines.count, 3)
+
+        // Sorted chronologically: 10.0, 15.25, 62.5
+        XCTAssertEqual(doc?.lines[0].startTime ?? -1, 10.0, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[0].text, "Repeated chorus line")
+
+        XCTAssertEqual(doc?.lines[1].startTime ?? -1, 15.25, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[1].text, "Hello world tonight")
+        XCTAssertEqual(doc?.lines[1].words.count, 3)
+        XCTAssertEqual(doc?.lines[1].words[0].text, "Hello ")
+        XCTAssertEqual(doc?.lines[1].words[1].startTime ?? -1, 15.80, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[1].words[2].text, "tonight")
+
+        XCTAssertEqual(doc?.lines[2].startTime ?? -1, 62.5, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[2].text, "Repeated chorus line")
+
+        // Active line & word lookup accounts for [offset:+500] (+0.5s)
+        XCTAssertEqual(doc?.activeLineIndex(at: 9.6), 0) // 9.6 + 0.5 = 10.1 >= 10.0
+        XCTAssertEqual(doc?.activeLineIndex(at: 15.4), 1) // 15.4 + 0.5 = 15.9 >= 15.25
+        if let line1 = doc?.lines[1] {
+            XCTAssertEqual(doc?.activeWordIndex(in: line1, at: 15.4), 1) // 15.9 >= 15.80
+        }
+    }
+
+    // MARK: 2. NetEase YRC & BetterLyrics TTML Parsers
+
+    func testNetEaseYRCParserProducesWordSyncedLines() {
+        let yrc = """
+        {"t":0,"c":[{"tx":"Composer"}]}
+        [12000,3000](12000,500,0)Star(12500,700,0)light (13200,1800,0)fades
+        [15500,2500](15500,1000,0)Into (16500,1500,0)dawn
+        """
+
+        let doc = LRCParser.parseYRC(yrc, provider: "NetEase")
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.count, 2)
+        XCTAssertEqual(doc?.lines[0].text, "Starlight fades")
+        XCTAssertEqual(doc?.lines[0].words.count, 3)
+        XCTAssertEqual(doc?.lines[0].words[0].startTime ?? -1, 12.0, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[0].words[2].endTime ?? -1, 15.0, accuracy: 0.001)
+    }
+
+    func testBetterLyricsTTMLParserExtractsWordsAndBackingVocals() {
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:00:08.500" end="00:00:11.000">
+                <span begin="00:00:08.500" end="00:00:09.400">Hold </span>
+                <span begin="00:00:09.400" end="00:00:11.000">on</span>
+              </p>
+              <p begin="11.5s" end="13.0s" ttm:role="x-bg">(stay right here)</p>
+            </div>
+          </body>
+        </tt>
+        """
+
+        let doc = LRCParser.parseTTML(ttml, provider: "BetterLyrics")
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.count, 2)
+        XCTAssertEqual(doc?.lines[0].words.count, 2)
+        XCTAssertEqual(doc?.lines[0].startTime ?? -1, 8.5, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[1].isBackingVocal, true)
+        XCTAssertEqual(doc?.lines[1].startTime ?? -1, 11.5, accuracy: 0.001)
+    }
+
+    // MARK: 3. Romanization & Match Validation (±3s Duration Tolerance)
+
+    func testRomanizerTransformsNonLatinOnly() {
+        XCTAssertNil(LyricsRomanizer.romanizeIfNonLatin("Midnight city lights"))
+        let jp = LyricsRomanizer.romanizeIfNonLatin("ありがとう")
+        XCTAssertNotNil(jp)
+        XCTAssertTrue(jp?.lowercased().contains("arigat") == true)
+    }
+
+    func testMatchValidatorEnforcesThreeSecondDurationAndTitleArtist() {
+        let query = LyricsQuery(title: "Blinding Lights", artist: "The Weeknd", durationSeconds: 200)
+
+        XCTAssertTrue(LyricsMatchValidator.isAcceptableMatch(
+            query: query,
+            candidateTitle: "Blinding Lights (Remastered)",
+            candidateArtist: "The Weeknd",
+            candidateDuration: 202.5
+        ))
+
+        // Rejects > 3 s duration drift
+        XCTAssertFalse(LyricsMatchValidator.isAcceptableMatch(
+            query: query,
+            candidateTitle: "Blinding Lights",
+            candidateArtist: "The Weeknd",
+            candidateDuration: 206.0
+        ))
+
+        // Rejects wrong artist
+        XCTAssertFalse(LyricsMatchValidator.isAcceptableMatch(
+            query: query,
+            candidateTitle: "Blinding Lights",
+            candidateArtist: "Tribute Cover Band",
+            candidateDuration: 200.0
+        ))
+    }
+
+    // MARK: 4. Disk Cache (Positive, ~24h Negative TTL & Eviction)
+
+    func testLyricsCacheHandlesPositiveNegativeTTLAndSizeCap() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord-lyrics-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("lyrics.json")
+
+        let cache = LyricsCache(
+            cacheFileURL: fileURL,
+            maxEntries: 2,
+            maxBytes: 64 * 1024,
+            negativeTTLSeconds: 24 * 3600
+        )
+
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        let doc = LyricsDocument(
+            provider: "LRCLIB",
+            syncMode: .lineSynced,
+            lines: [LyricsLine(id: 0, startTime: 1.0, endTime: 4.0, text: "Line one")]
+        )
+        cache.storePositive(doc, for: "song1|artist1|200", now: t0)
+        cache.storeNegative(for: "missing|artist|180", now: t0)
+
+        // Positive hit & negative hit within 24h
+        XCTAssertEqual(cache.lookup(for: "song1|artist1|200", now: t0.addingTimeInterval(3600)), .hit(doc))
+        XCTAssertEqual(cache.lookup(for: "missing|artist|180", now: t0.addingTimeInterval(3600)), .negativeHit)
+
+        // Disk reload preserves entries
+        let reloaded = LyricsCache(cacheFileURL: fileURL, maxEntries: 10, negativeTTLSeconds: 24 * 3600)
+        XCTAssertEqual(reloaded.lookup(for: "song1|artist1|200", now: t0.addingTimeInterval(10)), .hit(doc))
+        XCTAssertEqual(reloaded.lookup(for: "missing|artist|180", now: t0.addingTimeInterval(10)), .negativeHit)
+
+        // Negative cache expires after 24h
+        XCTAssertEqual(reloaded.lookup(for: "missing|artist|180", now: t0.addingTimeInterval(24 * 3600 + 10)), .miss)
+    }
+
+    // MARK: 5. Provider Fixtures (All 4 Providers Offline)
+
+    func testAllFourProvidersParseOfflineFixtures() async throws {
+        let query = LyricsQuery(
+            title: "Starlight",
+            artist: "Muse",
+            album: "Black Holes",
+            durationSeconds: 240,
+            youtubeVideoId: "abc123XYZ00"
+        )
+
+        // 1) BetterLyrics
+        let betterHTTP = MockLyricsHTTPClient { _ in
+            let payload = #"{"ttml":"<tt><body><div><p begin=\"1.0s\" end=\"3.0s\"><span begin=\"1.0s\" end=\"2.0s\">Far </span><span begin=\"2.0s\" end=\"3.0s\">away</span></p></div></body></tt>"}"#
+            return (Data(payload.utf8), 200)
+        }
+        let betterDoc = try await BetterLyricsProvider(http: betterHTTP).fetchLyrics(for: query)
+        XCTAssertEqual(betterDoc?.provider, "BetterLyrics")
+        XCTAssertEqual(betterDoc?.syncMode, .wordSynced)
+
+        // 2) LRCLIB (/get 404 -> /search fallback with ±3s validation)
+        let lrclibHTTP = MockLyricsHTTPClient { req in
+            if req.url?.path.contains("/api/get") == true {
+                return (Data("{}".utf8), 404)
+            }
+            let searchJSON = """
+            [
+              {"trackName":"Starlight","artistName":"Muse","duration":280,"syncedLyrics":"[00:01.00]Wrong duration"},
+              {"trackName":"Starlight","artistName":"Muse","duration":241,"syncedLyrics":"[00:05.00]Far away"}
+            ]
+            """
+            return (Data(searchJSON.utf8), 200)
+        }
+        let lrclibDoc = try await LRCLIBProvider(http: lrclibHTTP).fetchLyrics(for: query)
+        XCTAssertEqual(lrclibDoc?.provider, "LRCLIB")
+        XCTAssertEqual(lrclibDoc?.syncMode, .lineSynced)
+        XCTAssertEqual(lrclibDoc?.lines.first?.text, "Far away")
+
+        // 3) NetEase (/api/search/get -> /api/song/lyric yrc)
+        let neteaseHTTP = MockLyricsHTTPClient { req in
+            if req.url?.path.contains("/api/search/get") == true {
+                let search = #"{"result":{"songs":[{"id":999,"name":"Starlight","artists":[{"name":"Muse"}],"duration":240500}]}}"#
+                return (Data(search.utf8), 200)
+            }
+            let lyric = #"{"yrc":{"lyric":"[5000,2000](5000,900,0)Far (5900,1100,0)away"}}"#
+            return (Data(lyric.utf8), 200)
+        }
+        let neteaseDoc = try await NetEaseLyricsProvider(http: neteaseHTTP).fetchLyrics(for: query)
+        XCTAssertEqual(neteaseDoc?.provider, "NetEase")
+        XCTAssertEqual(neteaseDoc?.syncMode, .wordSynced)
+
+        // 4) YouTube Music Lyrics (/next -> MPLYt -> /browse)
+        let ytHTTP = MockLyricsHTTPClient { req in
+            if req.url?.path.contains("/youtubei/v1/next") == true {
+                let nextJSON = #"{"contents":{"tabs":[{"tabRenderer":{"endpoint":{"browseEndpoint":{"browseId":"MPLYt_test123"}}}}]}}"#
+                return (Data(nextJSON.utf8), 200)
+            }
+            let browseJSON = #"{"contents":{"musicDescriptionShelfRenderer":{"description":{"runs":[{"text":"Far away\nThis ship is taking me far away"}]}}}}"#
+            return (Data(browseJSON.utf8), 200)
+        }
+        let ytDoc = try await YouTubeMusicLyricsProvider(http: ytHTTP).fetchLyrics(for: query)
+        XCTAssertEqual(ytDoc?.provider, "YouTube Music")
+        XCTAssertEqual(ytDoc?.syncMode, .plain)
+        XCTAssertEqual(ytDoc?.lines.count, 2)
+    }
+
+    // MARK: 6. LyricsService Priority, Synced-Over-Plain, Offsets & Negative Cache
+
+    @MainActor
+    func testLyricsServicePrefersSyncedOverPlainAndPersistsOffsets() async {
+        let suiteName = "rechord.test.lyrics.prefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let plainDoc = LyricsDocument(
+            provider: "ProviderPlain",
+            syncMode: .plain,
+            lines: [LyricsLine(id: 0, text: "Plain line")]
+        )
+        let syncedDoc = LyricsDocument(
+            provider: "ProviderSynced",
+            syncMode: .lineSynced,
+            lines: [LyricsLine(id: 0, startTime: 4.0, endTime: 8.0, text: "Synced line")]
+        )
+
+        let p1 = MockLyricsProvider(name: "ProviderPlain", result: plainDoc)
+        let p2 = MockLyricsProvider(name: "ProviderSynced", result: syncedDoc)
+        let p3 = MockLyricsProvider(name: "ProviderUnused", result: plainDoc)
+
+        let cache = LyricsCache(cacheFileURL: nil)
+        let prefs = LyricsPreferencesStore(defaults: defaults)
+        let service = LyricsService(providers: [p1, p2, p3], cache: cache, preferences: prefs)
+
+        let query = LyricsQuery(title: "Test Song", artist: "Test Artist", durationSeconds: 180)
+        await service.load(query: query)
+
+        // Prefers synced (p2) over plain (p1), stops before calling p3
+        XCTAssertEqual(service.currentDocument?.provider, "ProviderSynced")
+        XCTAssertEqual(p1.callCount, 1)
+        XCTAssertEqual(p2.callCount, 1)
+        XCTAssertEqual(p3.callCount, 0)
+
+        // Second load hits cache (0 new provider calls)
+        await service.load(query: query)
+        XCTAssertEqual(p2.callCount, 1)
+
+        // Per-song 0.1s offset & reset
+        service.adjustOffset(by: 0.1)
+        service.adjustOffset(by: 0.1)
+        XCTAssertEqual(service.currentOffsetSeconds, 0.2, accuracy: 0.001)
+        XCTAssertEqual(prefs.offsetSeconds(for: query.offsetKey), 0.2, accuracy: 0.001)
+        service.resetOffset()
+        XCTAssertEqual(service.currentOffsetSeconds, 0.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testLyricsServiceEnforcesProviderTimeoutAndNegativeCachesMisses() async {
+        let suiteName = "rechord.test.lyrics.timeout.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let slowProvider = MockLyricsProvider(
+            name: "Slow",
+            result: LyricsDocument(provider: "Slow", syncMode: .plain, lines: [LyricsLine(id: 0, text: "Too late")]),
+            delayNanoseconds: 2_000_000_000 // 2s > 0.25s timeout
+        )
+        let fastMiss = MockLyricsProvider(name: "FastMiss", result: nil)
+
+        let cache = LyricsCache(cacheFileURL: nil)
+        let prefs = LyricsPreferencesStore(defaults: defaults)
+        let service = LyricsService(
+            providers: [slowProvider, fastMiss],
+            cache: cache,
+            preferences: prefs,
+            providerTimeoutSeconds: 0.25
+        )
+
+        let query = LyricsQuery(title: "Instrumental", artist: "Nobody", durationSeconds: 120)
+        await service.load(query: query)
+
+        XCTAssertEqual(service.state, .notFound)
+        XCTAssertEqual(fastMiss.callCount, 1)
+
+        // Negative cache prevents re-querying on second load
+        await service.load(query: query)
+        XCTAssertEqual(fastMiss.callCount, 1)
+    }
+}

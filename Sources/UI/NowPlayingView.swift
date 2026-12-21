@@ -170,18 +170,31 @@ struct MiniPlayerBar: View {
 struct NowPlayingView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
+    private let injectedLyricsService: LyricsService?
     @Environment(\.dismiss) private var dismiss
 
+    @State private var fallbackLyricsService = LyricsService()
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var showingAudioSheet = false
     @State private var showingQueue: Bool
+    @State private var showingLyrics = false
     @State private var palette: ArtworkMeshPalette = .fallback
 
-    init(libraryStore: LibraryStore, playback: PlaybackController, initialShowQueue: Bool = false) {
+    init(
+        libraryStore: LibraryStore,
+        playback: PlaybackController,
+        lyricsService: LyricsService? = nil,
+        initialShowQueue: Bool = false
+    ) {
         self.libraryStore = libraryStore
         self.playback = playback
+        self.injectedLyricsService = lyricsService
         self._showingQueue = State(initialValue: initialShowQueue)
+    }
+
+    private var activeLyricsService: LyricsService {
+        injectedLyricsService ?? fallbackLyricsService
     }
 
     private var displayedTime: Double {
@@ -193,7 +206,25 @@ struct NowPlayingView: View {
             meshBackground
 
             if let track = playback.currentTrack {
-                if showingQueue {
+                if showingLyrics {
+                    ExpandedLyricsView(
+                        track: track,
+                        currentTimeSeconds: playback.currentTimeSeconds,
+                        accentColor: palette.accent,
+                        lyricsService: activeLyricsService,
+                        onSeek: { playback.seek(to: $0) },
+                        onClose: { showingLyrics = false },
+                        onOpenQueue: {
+                            showingLyrics = false
+                            showingQueue = true
+                        },
+                        isPlaying: playback.isPlaying,
+                        onPrevious: { playback.previousTrack() },
+                        onTogglePlayPause: { playback.togglePlayPause() },
+                        onNext: { playback.nextTrack() }
+                    )
+                    .transition(.opacity)
+                } else if showingQueue {
                     inlineQueueContent(track: track)
                         .transition(.opacity)
                 } else {
@@ -211,8 +242,13 @@ struct NowPlayingView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: showingQueue)
+        .animation(.easeInOut(duration: 0.25), value: showingLyrics)
         .task(id: playback.currentTrack?.id) {
             await updatePalette(for: playback.currentTrack)
+        }
+        .task(id: "\(playback.currentTrack?.id.uuidString ?? "none")-\(showingLyrics)") {
+            guard showingLyrics else { return }
+            await activeLyricsService.load(for: playback.currentTrack)
         }
         .sheet(isPresented: $showingAudioSheet) {
             if let track = playback.currentTrack {
@@ -423,8 +459,20 @@ struct NowPlayingView: View {
 
                 Spacer(minLength: 4)
 
-                // Bottom action strip (Shuffle / Output / Repeat / Queue)
+                // Bottom action strip (Lyrics / Shuffle / Output / Repeat / Queue)
                 HStack(spacing: 0) {
+                    Button {
+                        showingQueue = false
+                        showingLyrics = true
+                    } label: {
+                        Image(systemName: showingLyrics ? "quote.bubble.fill" : "quote.bubble")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(showingLyrics ? palette.accent : .white.opacity(0.75))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .accessibilityLabel("Show Lyrics")
+                    .accessibilityIdentifier("now_playing_lyrics_button")
+
                     Button {
                         playback.toggleShuffle()
                     } label: {
