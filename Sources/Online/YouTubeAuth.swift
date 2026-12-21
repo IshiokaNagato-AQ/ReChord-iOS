@@ -249,7 +249,7 @@ public final class YouTubeAuthStore {
     public static let shared = YouTubeAuthStore()
 
     private static let credLock = NSLock()
-    private nonisolated(unsafe) static var cachedCreds: YouTubeAuthCredentials? = Self.loadValidatedCredentials()
+    private nonisolated(unsafe) static var cachedCreds: YouTubeAuthCredentials? = YouTubeAuthStore.loadValidatedCredentials()
 
     public private(set) var isSignedIn: Bool
 
