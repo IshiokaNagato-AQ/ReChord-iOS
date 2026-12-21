@@ -84,6 +84,7 @@ struct ContentView: View {
                 )
                 .opacity(selectedTab == .home ? 1 : 0)
                 .allowsHitTesting(selectedTab == .home)
+                .accessibilityHidden(selectedTab != .home)
 
                 ExploreCatalogView(
                     playback: model.playback,
@@ -93,6 +94,7 @@ struct ContentView: View {
                 )
                 .opacity(selectedTab == .explore ? 1 : 0)
                 .allowsHitTesting(selectedTab == .explore)
+                .accessibilityHidden(selectedTab != .explore)
 
                 LibraryView(
                     libraryStore: model.libraryStore,
@@ -103,6 +105,7 @@ struct ContentView: View {
                 )
                 .opacity(selectedTab == .library ? 1 : 0)
                 .allowsHitTesting(selectedTab == .library)
+                .accessibilityHidden(selectedTab != .library)
 
                 SearchCatalogView(
                     playback: model.playback,
@@ -111,6 +114,7 @@ struct ContentView: View {
                 )
                 .opacity(selectedTab == .search ? 1 : 0)
                 .allowsHitTesting(selectedTab == .search)
+                .accessibilityHidden(selectedTab != .search)
             }
             .animation(reduceAnimation ? nil : .easeInOut(duration: 0.14), value: selectedTab)
 

@@ -533,6 +533,30 @@ struct ExploreCatalogView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 36)
                         .padding(.horizontal, 24)
+                    } else if shelves.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "music.note.list")
+                                .font(.title)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                            Text("Nothing to explore right now")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text("YouTube Music returned no shelves. Tap Retry to check again.")
+                                .font(.caption)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .multilineTextAlignment(.center)
+                            Button("Retry") {
+                                Task { await loadExploreShelves() }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(Color.white, in: Capsule())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                        .padding(.horizontal, 24)
                     } else {
                         ForEach(shelves) { shelf in
                             VStack(alignment: .leading, spacing: 12) {
@@ -594,7 +618,11 @@ struct ExploreCatalogView: View {
         loadError = nil
         do {
             shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
-            AppLog.log("Explore", "Loaded \(shelves.count) shelves", level: .debug)
+            if shelves.isEmpty {
+                AppLog.log("Explore", "Explore returned 0 shelves", level: .info)
+            } else {
+                AppLog.log("Explore", "Loaded \(shelves.count) shelves", level: .debug)
+            }
         } catch {
             loadError = error.localizedDescription
             AppLog.log("Explore", "Failed to load shelves: \(error.localizedDescription)", level: .error)
