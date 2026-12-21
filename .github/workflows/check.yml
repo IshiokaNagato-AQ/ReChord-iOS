@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - develop
+      - ui-parity
       - 'feat/**'
       - 'feature/**'
       - 'fix/**'

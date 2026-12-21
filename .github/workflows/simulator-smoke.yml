@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - develop
+      - ui-parity
     paths:
       - 'Tests/ReChordUITests/**'
   workflow_dispatch:
