@@ -173,4 +173,99 @@ final class OnlineBackendTests: XCTestCase {
         XCTAssertEqual(webHeaders["Origin"], "https://music.youtube.com")
         XCTAssertEqual(webHeaders["Referer"], "https://music.youtube.com/")
     }
+
+    func testYouTubeAuthSupportFiltersDomainAndRequiresLoginInfo() throws {
+        XCTAssertTrue(YouTubeAuthSupport.isYouTubeCookieDomain(".youtube.com"))
+        XCTAssertTrue(YouTubeAuthSupport.isYouTubeCookieDomain("music.youtube.com"))
+        XCTAssertFalse(YouTubeAuthSupport.isYouTubeCookieDomain(".google.com"))
+        XCTAssertFalse(YouTubeAuthSupport.isYouTubeCookieDomain("notyoutube.com"))
+
+        XCTAssertTrue(YouTubeAuthSupport.isYouTubeAppHost("music.youtube.com"))
+        XCTAssertTrue(YouTubeAuthSupport.isYouTubeAppHost("m.youtube.com"))
+        XCTAssertFalse(YouTubeAuthSupport.isYouTubeAppHost("accounts.youtube.com"))
+        XCTAssertFalse(YouTubeAuthSupport.isYouTubeAppHost("accounts.google.com"))
+
+        let googleSapisid = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "SAPISID",
+            .value: "google-val",
+            .domain: ".google.com",
+            .path: "/",
+            .secure: "TRUE",
+        ]))
+        let ytSapisid = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "SAPISID",
+            .value: "yt-val",
+            .domain: ".youtube.com",
+            .path: "/",
+            .secure: "TRUE",
+        ]))
+        let ytLoginInfo = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "LOGIN_INFO",
+            .value: "AFmmF2swtest",
+            .domain: ".youtube.com",
+            .path: "/",
+            .secure: "TRUE",
+        ]))
+        let yt3p = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "__Secure-3PAPISID",
+            .value: "yt-3p",
+            .domain: ".youtube.com",
+            .path: "/",
+            .secure: "TRUE",
+        ]))
+
+        // Google-only cookies or YouTube cookies missing LOGIN_INFO must be rejected.
+        XCTAssertNil(YouTubeAuthSupport.buildCredentials(from: [googleSapisid]))
+        XCTAssertNil(YouTubeAuthSupport.buildCredentials(from: [googleSapisid, ytSapisid]))
+
+        // Complete .youtube.com cookies succeed and exclude .google.com cookies.
+        let creds = try XCTUnwrap(YouTubeAuthSupport.buildCredentials(from: [googleSapisid, ytSapisid, ytLoginInfo, yt3p]))
+        XCTAssertTrue(creds.hasLoginInfo)
+        XCTAssertEqual(creds.sapisid, "yt-val")
+        XCTAssertEqual(creds.cookieValue(named: "SAPISID"), "yt-val")
+        XCTAssertEqual(creds.cookieCount, 3)
+
+        let rebuilt = creds.makeWebViewCookies(host: "m.youtube.com")
+        XCTAssertEqual(rebuilt.count, 3)
+        XCTAssertTrue(rebuilt.allSatisfy { $0.domain == ".youtube.com" })
+    }
+
+    func testYouTubeWebStreamSupportValidationAndSignalParsing() {
+        XCTAssertNotNil(YouTubeWebStreamSupport.watchURL(videoId: "DuQGokwsWF8"))
+        XCTAssertNil(YouTubeWebStreamSupport.watchURL(videoId: "bad/id?x=1"))
+
+        XCTAssertTrue(YouTubeWebStreamSupport.isPlayableMediaURL("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=18&expire=999"))
+        XCTAssertTrue(YouTubeWebStreamSupport.isPlayableMediaURL("https://manifest.googlevideo.com/api/manifest/hls_variant/example.m3u8"))
+        XCTAssertFalse(YouTubeWebStreamSupport.isPlayableMediaURL("https://rr1.googlevideo.com/videoplayback?sabr=1&ump=1"))
+        XCTAssertFalse(YouTubeWebStreamSupport.isPlayableMediaURL("blob:https://m.youtube.com/1234"))
+        XCTAssertFalse(YouTubeWebStreamSupport.isPlayableMediaURL("https://evil.example.com/videoplayback"))
+
+        let hlsSignal = YouTubeWebStreamSupport.parseSignal(
+            from: #"{"url":"https://manifest.googlevideo.com/api/manifest/hls_variant/test.m3u8","isHLS":true,"duration":184.5}"#
+        )
+        XCTAssertEqual(
+            hlsSignal,
+            .stream(
+                url: URL(string: "https://manifest.googlevideo.com/api/manifest/hls_variant/test.m3u8")!,
+                isHLS: true,
+                mimeType: "application/vnd.apple.mpegurl",
+                durationSeconds: 184.5
+            )
+        )
+
+        let errSignal = YouTubeWebStreamSupport.parseSignal(from: #"{"error":"LOGIN_REQUIRED: Sign in to confirm your age"}"#)
+        XCTAssertEqual(errSignal, .failed(reason: "LOGIN_REQUIRED: Sign in to confirm your age"))
+    }
+
+    func testExtractSignatureTimestampFromHTML() {
+        XCTAssertEqual(
+            YouTubeMusicClient.extractSignatureTimestamp(from: #"{"STS":20802001,"INNERTUBE_API_KEY":"x"}"#),
+            20802001
+        )
+        XCTAssertEqual(
+            YouTubeMusicClient.extractSignatureTimestamp(from: #"{"signatureTimestamp":20512}"#),
+            20512
+        )
+        XCTAssertNil(YouTubeMusicClient.extractSignatureTimestamp(from: "<html>no sts</html>"))
+    }
 }

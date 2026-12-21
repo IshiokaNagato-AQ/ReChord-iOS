@@ -9,6 +9,78 @@ import SwiftUI
 import UIKit
 import WebKit
 
+/// Pure helpers for filtering and validating YouTube login cookies (unit tested).
+public enum YouTubeAuthSupport {
+    /// Returns true only for cookies scoped to `youtube.com` or its subdomains (never `google.com`).
+    public static func isYouTubeCookieDomain(_ domain: String) -> Bool {
+        let normalized = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "youtube.com"
+            || normalized == ".youtube.com"
+            || normalized.hasSuffix(".youtube.com")
+    }
+
+    /// Returns true for main YouTube app hosts where `SetSID` has already completed
+    /// (intentionally excludes `accounts.youtube.com` and `accounts.google.com`).
+    public static func isYouTubeAppHost(_ host: String?) -> Bool {
+        guard let host = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        return host == "music.youtube.com"
+            || host == "www.youtube.com"
+            || host == "m.youtube.com"
+            || host == "youtube.com"
+    }
+
+    /// Returns true when the cookie jar contains a real authenticated `.youtube.com` session
+    /// (`LOGIN_INFO` plus at least one SAPISID signing cookie).
+    public static func hasRequiredSessionCookies(_ cookies: [HTTPCookie]) -> Bool {
+        buildCredentials(from: cookies) != nil
+    }
+
+    /// Builds YouTube-only credentials from WebView cookies, requiring `.youtube.com` domain,
+    /// `LOGIN_INFO`, and at least one SAPISID cookie.
+    public static func buildCredentials(from cookies: [HTTPCookie]) -> YouTubeAuthCredentials? {
+        let ytCookies = cookies.filter { cookie in
+            !cookie.value.isEmpty && isYouTubeCookieDomain(cookie.domain)
+        }
+        guard !ytCookies.isEmpty else { return nil }
+
+        // Deduplicate by name, preferring broad `.youtube.com` cookies or replacing narrower ones cleanly.
+        var byName: [String: HTTPCookie] = [:]
+        for cookie in ytCookies {
+            let domain = cookie.domain.lowercased()
+            if let existing = byName[cookie.name] {
+                let existingIsRoot = existing.domain.lowercased() == ".youtube.com" || existing.domain.lowercased() == "youtube.com"
+                let currentIsRoot = domain == ".youtube.com" || domain == "youtube.com"
+                if currentIsRoot && !existingIsRoot {
+                    byName[cookie.name] = cookie
+                }
+            } else {
+                byName[cookie.name] = cookie
+            }
+        }
+
+        // `LOGIN_INFO` is the definitive `.youtube.com` logged-in marker (set by accounts.youtube.com/accounts/SetSID).
+        guard let loginInfo = byName["LOGIN_INFO"]?.value, !loginInfo.isEmpty else {
+            return nil
+        }
+
+        let sapisid = byName["SAPISID"]?.value
+            ?? byName["__Secure-3PAPISID"]?.value
+            ?? byName["__Secure-1PAPISID"]?.value
+        guard let sapisid, !sapisid.isEmpty else { return nil }
+
+        let header = byName.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value.value)" }
+            .joined(separator: "; ")
+        guard !header.isEmpty else { return nil }
+
+        return YouTubeAuthCredentials(cookieHeader: header, sapisid: sapisid)
+    }
+}
+
 /// Snapshot of stored YouTube session credentials safe to read from background tasks.
 public struct YouTubeAuthCredentials: Sendable {
     public let cookieHeader: String
@@ -31,6 +103,45 @@ public struct YouTubeAuthCredentials: Sendable {
             }
         }
         return nil
+    }
+
+    /// True when the stored `.youtube.com` cookie jar includes `LOGIN_INFO` (proving `SetSID` finished).
+    public var hasLoginInfo: Bool {
+        cookieValue(named: "LOGIN_INFO") != nil
+    }
+
+    /// Number of serialized cookies in `cookieHeader` (safe for diagnostics logging).
+    public var cookieCount: Int {
+        cookieHeader.split(separator: ";").reduce(0) { count, part in
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            return trimmed.contains("=") ? count + 1 : count
+        }
+    }
+
+    /// Reconstructs `HTTPCookie` instances for injecting into a private `WKWebView` session.
+    public func makeWebViewCookies(host: String = "m.youtube.com") -> [HTTPCookie] {
+        var result: [HTTPCookie] = []
+        for part in cookieHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !value.isEmpty else { continue }
+
+            // `__Host-` cookies require an exact host match (no leading dot).
+            let domain = name.hasPrefix("__Host-") ? host : ".youtube.com"
+            let properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: domain,
+                .path: "/",
+                .secure: "TRUE",
+            ]
+            if let cookie = HTTPCookie(properties: properties) {
+                result.append(cookie)
+            }
+        }
+        return result
     }
 
     /// Privacy-safe summary of which SAPISID hash schemes can be signed (no secrets).
@@ -138,9 +249,21 @@ public final class YouTubeAuthStore {
     public static let shared = YouTubeAuthStore()
 
     private static let credLock = NSLock()
-    private nonisolated(unsafe) static var cachedCreds: YouTubeAuthCredentials? = YouTubeCookieKeychain.read()
+    private nonisolated(unsafe) static var cachedCreds: YouTubeAuthCredentials? = Self.loadValidatedCredentials()
 
     public private(set) var isSignedIn: Bool
+
+    private nonisolated static func loadValidatedCredentials() -> YouTubeAuthCredentials? {
+        guard let stored = YouTubeCookieKeychain.read() else { return nil }
+        // Earlier builds captured `.google.com` cookies at `accounts.youtube.com` before `SetSID`
+        // wrote YouTube's `LOGIN_INFO`. Clear incomplete sessions so the user is prompted cleanly.
+        guard stored.hasLoginInfo else {
+            YouTubeCookieKeychain.clear()
+            AppLog.log("YT-Auth", "Cleared incomplete YouTube session (missing LOGIN_INFO); sign in again")
+            return nil
+        }
+        return stored
+    }
 
     private init() {
         self.isSignedIn = Self.currentCredentials() != nil
@@ -154,34 +277,13 @@ public final class YouTubeAuthStore {
     }
 
     public func saveCookies(_ cookies: [HTTPCookie]) -> Bool {
-        let ytCookies = cookies.filter { cookie in
-            let domain = cookie.domain.lowercased()
-            return domain.contains("youtube.com") || domain.contains("google.com")
-        }
-        let sapisid = ytCookies.first(where: { $0.name == "SAPISID" })?.value
-            ?? ytCookies.first(where: { $0.name == "__Secure-3PAPISID" })?.value
-            ?? ytCookies.first(where: { $0.name == "__Secure-1PAPISID" })?.value
-        guard let sapisid, !sapisid.isEmpty else { return false }
-
-        // Deduplicate cookie names, preferring youtube.com cookies over generic google.com ones.
-        var byName: [String: String] = [:]
-        for cookie in ytCookies where !cookie.value.isEmpty {
-            if byName[cookie.name] == nil || cookie.domain.lowercased().contains("youtube.com") {
-                byName[cookie.name] = cookie.value
-            }
-        }
-        let header = byName.sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value)" }
-            .joined(separator: "; ")
-        guard !header.isEmpty else { return false }
-
-        let creds = YouTubeAuthCredentials(cookieHeader: header, sapisid: sapisid)
+        guard let creds = YouTubeAuthSupport.buildCredentials(from: cookies) else { return false }
         YouTubeCookieKeychain.save(creds)
         Self.credLock.lock()
         Self.cachedCreds = creds
         Self.credLock.unlock()
         isSignedIn = true
-        AppLog.log("YT-Auth", "Saved YouTube session (\(byName.count) cookies, schemes=\(creds.authSchemeSummary))")
+        AppLog.log("YT-Auth", "Saved YouTube session (\(creds.cookieCount) youtube.com cookies, loginInfo=\(creds.hasLoginInfo), schemes=\(creds.authSchemeSummary))")
         return true
     }
 
@@ -235,10 +337,7 @@ struct YouTubeWebLoginView: UIViewRepresentable {
             guard !finished else { return }
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                 guard !self.finished else { return }
-                let hasAuth = cookies.contains {
-                    ($0.name == "SAPISID" || $0.name == "__Secure-3PAPISID") && !$0.value.isEmpty
-                }
-                guard hasAuth else { return }
+                guard YouTubeAuthSupport.hasRequiredSessionCookies(cookies) else { return }
                 self.finished = true
                 DispatchQueue.main.async {
                     self.parent.onConnected(cookies)
@@ -257,10 +356,6 @@ struct YouTubeWebLoginView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if let host = url.host?.lowercased(),
-               host.hasSuffix("youtube.com") {
-                checkCookies(in: webView)
-            }
             decisionHandler(Self.allowWithoutAppLink)
         }
 
@@ -275,8 +370,12 @@ struct YouTubeWebLoginView: UIViewRepresentable {
             DispatchQueue.main.async {
                 self.parent.isLoading = false
             }
-            if let host = webView.url?.host?.lowercased(), host.hasSuffix("youtube.com") {
-                checkCookies(in: webView)
+            guard YouTubeAuthSupport.isYouTubeAppHost(webView.url?.host) else { return }
+            checkCookies(in: webView)
+            // Retry once shortly after load in case WKHTTPCookieStore flushes `SetSID` cookies asynchronously.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, weak webView] in
+                guard let self, let webView, !self.finished else { return }
+                self.checkCookies(in: webView)
             }
         }
 

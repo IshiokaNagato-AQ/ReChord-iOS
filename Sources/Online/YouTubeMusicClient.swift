@@ -74,6 +74,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     private let visitorLock = NSLock()
     private var cachedVisitorData: String?
     private var visitorDataFetchedAt: Date?
+    private let stsLock = NSLock()
+    private var cachedSTS: Int?
+    private var stsFetchedAt: Date?
 
     /// True when requests are routed through the ReChord account backend.
     public var isUsingBackend: Bool { backendBaseURL != nil }
@@ -95,6 +98,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         public let deviceModel: String?
         public let androidSdkVersion: String?
         public let loginSupported: Bool
+        public let requiresSTS: Bool
+        public let requiresAuth: Bool
 
         public init(
             clientName: String,
@@ -106,7 +111,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             deviceMake: String? = nil,
             deviceModel: String? = nil,
             androidSdkVersion: String? = nil,
-            loginSupported: Bool = false
+            loginSupported: Bool = false,
+            requiresSTS: Bool = false,
+            requiresAuth: Bool = false
         ) {
             self.clientName = clientName
             self.clientId = clientId
@@ -118,6 +125,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             self.deviceModel = deviceModel
             self.androidSdkVersion = androidSdkVersion
             self.loginSupported = loginSupported
+            self.requiresSTS = requiresSTS
+            self.requiresAuth = requiresAuth
         }
 
         public var mediaHeaders: [String: String] {
@@ -144,17 +153,40 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             loginSupported: false
         ),
         StreamClientIdentity(
+            clientName: "WEB",
+            clientId: "1",
+            clientVersion: "2.20260708.00.00",
+            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)",
+            loginSupported: true,
+            requiresSTS: true,
+            requiresAuth: true
+        ),
+        StreamClientIdentity(
+            clientName: "WEB_CREATOR",
+            clientId: "62",
+            clientVersion: "1.20260708.06.00",
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+            loginSupported: true,
+            requiresSTS: true,
+            requiresAuth: true
+        ),
+        StreamClientIdentity(
             clientName: "TVHTML5",
             clientId: "7",
-            clientVersion: "7.20260114.00.00",
-            userAgent: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
-            loginSupported: true
+            clientVersion: "5.20260707",
+            userAgent: "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+            osName: "Tizen",
+            osVersion: "2.4.0",
+            deviceMake: "Samsung",
+            deviceModel: "UKS9800",
+            loginSupported: true,
+            requiresSTS: true
         ),
         StreamClientIdentity(
             clientName: "WEB_EMBEDDED_PLAYER",
             clientId: "56",
-            clientVersion: "1.20260114.01.00",
-            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+            clientVersion: "1.20260707.01.00",
+            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)",
             loginSupported: true
         ),
         StreamClientIdentity(
@@ -367,8 +399,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     /// Every candidate is probed from this device before being accepted.
     public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
         var lastReason = "no client succeeded"
-        let ytAuthSummary = YouTubeAuthStore.currentCredentials()?.authSchemeSummary ?? "off"
-        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backendBaseURL != nil), ytAuth=\(ytAuthSummary))")
+        let ytCreds = YouTubeAuthStore.currentCredentials()
+        let ytAuthSummary = ytCreds?.authSchemeSummary ?? "off"
+        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backendBaseURL != nil), ytAuth=\(ytAuthSummary), loginInfo=\(ytCreds?.hasLoginInfo ?? false))")
 
         // 1) Backend (if configured), only trusted if this device can actually fetch the URL.
         if let baseURL = backendBaseURL {
@@ -408,9 +441,21 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
         // 2) On-device client chain (with fresh YouTube visitorData so VISIONOS & native clients pass bot checks)
         let visitorData = await fetchVisitorDataIfNeeded()
+        var signatureTimestamp: Int?
         for client in Self.streamClients {
+            if client.requiresAuth && ytCreds == nil {
+                continue
+            }
+            if client.requiresSTS && signatureTimestamp == nil {
+                signatureTimestamp = await fetchSignatureTimestampIfNeeded(videoId: videoId)
+            }
             do {
-                let data = try await postPlayer(videoId: videoId, client: client, visitorData: visitorData)
+                let data = try await postPlayer(
+                    videoId: videoId,
+                    client: client,
+                    visitorData: visitorData,
+                    signatureTimestamp: signatureTimestamp
+                )
                 let candidates = Self.parsePlayerCandidates(data: data, client: client)
                 if !candidates.isEmpty {
                     for stream in candidates {
@@ -435,6 +480,46 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) error: \(error.localizedDescription)")
             }
         }
+
+        // 3) Authenticated hidden-WebView fallback: lets YouTube's own mobile web player
+        // handle age-gate verification, signatureCipher, n-parameter, and PO tokens natively.
+        if let creds = ytCreds, creds.hasLoginInfo {
+            AppLog.log("YT-Stream", "Fast HTTP clients failed for videoId=\(videoId); trying authenticated MWEB_WEBVIEW")
+            do {
+                let webStream = try await YouTubeWebStreamResolver.resolve(videoId: videoId, credentials: creds)
+                let host = webStream.url.host ?? "-"
+                AppLog.log("YT-Stream", "MWEB_WEBVIEW candidate → \(webStream.mimeType) hls=\(webStream.isHLS) host=\(host)")
+                if await probeStream(webStream) {
+                    AppLog.log("YT-Stream", "Selected MWEB_WEBVIEW (hls=\(webStream.isHLS))")
+                    return webStream
+                }
+                var cookieHeaders = webStream.headers
+                cookieHeaders["Cookie"] = creds.cookieHeader
+                let cookieStream = ResolvedAudioStream(
+                    url: webStream.url,
+                    headers: cookieHeaders,
+                    mimeType: webStream.mimeType,
+                    bitrateKbps: webStream.bitrateKbps,
+                    sampleRateHz: webStream.sampleRateHz,
+                    clientName: webStream.clientName,
+                    isHLS: webStream.isHLS,
+                    durationSeconds: webStream.durationSeconds
+                )
+                if await probeStream(cookieStream) {
+                    AppLog.log("YT-Stream", "Selected MWEB_WEBVIEW with session cookies (hls=\(cookieStream.isHLS))")
+                    return cookieStream
+                }
+                lastReason = "MWEB_WEBVIEW: URL rejected by googlevideo"
+            } catch {
+                lastReason = error.localizedDescription
+                AppLog.log("YT-Stream", "MWEB_WEBVIEW failed: \(error.localizedDescription)")
+            }
+        } else if lastReason.localizedCaseInsensitiveContains("confirm your age")
+            || lastReason.localizedCaseInsensitiveContains("inappropriate")
+            || lastReason.localizedCaseInsensitiveContains("LOGIN_REQUIRED") {
+            lastReason += " — Sign in to YouTube in Settings to play age-restricted tracks."
+        }
+
         AppLog.log("YT-Stream", "All clients failed for videoId=\(videoId): \(lastReason)")
         throw YouTubeMusicError.noPlayableStream(lastReason)
     }
@@ -562,7 +647,72 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         }
     }
 
-    private func postPlayer(videoId: String, client: StreamClientIdentity, visitorData: String?) async throws -> Data {
+    /// Extracts YouTube's current `signatureTimestamp` (`STS`) from a watch or embed HTML page.
+    public static func extractSignatureTimestamp(from html: String) -> Int? {
+        let patterns = [
+            #""STS"\s*:\s*(\d+)"#,
+            #""signatureTimestamp"\s*:\s*(\d+)"#,
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(html.startIndex..., in: html)
+            if let match = regex.firstMatch(in: html, range: range),
+               match.numberOfRanges > 1,
+               let numRange = Range(match.range(at: 1), in: html),
+               let value = Int(html[numRange]),
+               value > 0 {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private func fetchSignatureTimestampIfNeeded(videoId: String) async -> Int? {
+        stsLock.lock()
+        let existing = cachedSTS
+        let fetchedAt = stsFetchedAt
+        stsLock.unlock()
+
+        if let existing, let fetchedAt, Date().timeIntervalSince(fetchedAt) < 6 * 3600 {
+            return existing
+        }
+
+        guard let url = URL(string: "https://www.youtube.com/watch?v=\(videoId)") else {
+            return existing
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 10
+        request.setValue(Self.webUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let html = String(data: data, encoding: .utf8),
+                  let sts = Self.extractSignatureTimestamp(from: html)
+            else {
+                return existing
+            }
+            stsLock.lock()
+            cachedSTS = sts
+            stsFetchedAt = Date()
+            stsLock.unlock()
+            AppLog.log("YT-Stream", "Fetched signatureTimestamp=\(sts)", level: .debug)
+            return sts
+        } catch {
+            AppLog.log("YT-Stream", "signatureTimestamp fetch error: \(error.localizedDescription)", level: .debug)
+            return existing
+        }
+    }
+
+    private func postPlayer(
+        videoId: String,
+        client: StreamClientIdentity,
+        visitorData: String?,
+        signatureTimestamp: Int? = nil
+    ) async throws -> Data {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
             throw YouTubeMusicError.invalidResponse
         }
@@ -574,6 +724,9 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             "hl": locale.language.languageCode?.identifier ?? "en",
             "gl": locale.region?.identifier ?? "US",
         ]
+        if client.clientName == "WEB" || client.clientName == "WEB_EMBEDDED_PLAYER" {
+            clientDict["userAgent"] = client.userAgent
+        }
         // Only send anonymous visitorData on unauthenticated requests; mixing an anonymous
         // visitorData token with logged-in cookies can cause YouTube to reject age verification.
         if authCreds == nil, let visitorData, !visitorData.isEmpty {
@@ -587,15 +740,22 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
         var contextDict: [String: Any] = ["client": clientDict]
         if client.clientName == "WEB_EMBEDDED_PLAYER" {
-            contextDict["thirdParty"] = ["embedUrl": "https://www.youtube.com/"]
+            contextDict["thirdParty"] = ["embedUrl": "https://www.reddit.com/"]
         }
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "context": contextDict,
             "videoId": videoId,
             "contentCheckOk": true,
             "racyCheckOk": true,
         ]
+        if client.requiresSTS, let sts = signatureTimestamp {
+            body["playbackContext"] = [
+                "contentPlaybackContext": [
+                    "signatureTimestamp": sts
+                ]
+            ]
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -615,6 +775,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             request.setValue(origin, forHTTPHeaderField: "X-Origin")
             request.setValue("\(origin)/", forHTTPHeaderField: "Referer")
             request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+            request.setValue("true", forHTTPHeaderField: "X-Youtube-Bootstrap-Logged-In")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -676,9 +837,15 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         if effectiveName == "TVHTML5" || effectiveName == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" || effectiveName == "TVHTML5_SIMPLY" {
             headers["Origin"] = "https://www.youtube.com"
             headers["Referer"] = "https://www.youtube.com/tv"
-        } else if effectiveName == "WEB" || effectiveName == "WEB_REMIX" || effectiveName == "MWEB" || effectiveName == "WEB_CREATOR" || effectiveName == "WEB_EMBEDDED_PLAYER" {
+        } else if effectiveName == "WEB_REMIX" {
             headers["Origin"] = "https://music.youtube.com"
             headers["Referer"] = "https://music.youtube.com/"
+        } else if effectiveName == "MWEB" || effectiveName == "MWEB_WEBVIEW" {
+            headers["Origin"] = "https://m.youtube.com"
+            headers["Referer"] = "https://m.youtube.com/"
+        } else if effectiveName == "WEB" || effectiveName == "WEB_CREATOR" || effectiveName == "WEB_EMBEDDED_PLAYER" {
+            headers["Origin"] = "https://www.youtube.com"
+            headers["Referer"] = "https://www.youtube.com/"
         }
         return headers
     }
