@@ -68,6 +68,7 @@ struct HomeFeedView: View {
                                 frontStore: spotifyFrontStore,
                                 spotifyQueue: spotifyQueue,
                                 playback: playback,
+                                historyStore: historyStore,
                                 onSeeAll: { spotifyDestination = $0 }
                             )
                         }
@@ -187,6 +188,7 @@ struct HomeFeedView: View {
                     frontStore: spotifyFrontStore,
                     spotifyQueue: spotifyQueue,
                     playback: playback,
+                    historyStore: historyStore,
                     onSeeAll: { spotifyDestination = $0 }
                 )
             case .youtube(let id):

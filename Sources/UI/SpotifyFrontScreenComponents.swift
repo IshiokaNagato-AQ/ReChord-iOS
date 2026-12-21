@@ -117,6 +117,7 @@ struct SpotifyHomeShelfSection: View {
     let frontStore: SpotifyFrontScreenStore
     let spotifyQueue: SpotifyQueueCoordinator
     let playback: PlaybackController
+    var historyStore: ListeningHistoryStore? = nil
     let onSeeAll: (SpotifyFrontDestination) -> Void
 
     var body: some View {
@@ -125,6 +126,7 @@ struct SpotifyHomeShelfSection: View {
             trackShelf(
                 title: likedSongsTitle,
                 state: frontStore.likedSongsState,
+                fallbackLocalTracks: [],
                 seeAllDestination: .collection(.likedSongs),
                 onRetry: { Task { await frontStore.loadLikedSongs(force: true) } }
             )
@@ -150,6 +152,7 @@ struct SpotifyHomeShelfSection: View {
             trackShelf(
                 title: "Your Top Songs",
                 state: frontStore.topSongsState,
+                fallbackLocalTracks: historyStore?.topTracks ?? [],
                 seeAllDestination: .collection(.topSongs),
                 onRetry: { Task { await frontStore.loadTopSongs(force: true) } }
             )
@@ -157,6 +160,7 @@ struct SpotifyHomeShelfSection: View {
             trackShelf(
                 title: "Listening History",
                 state: frontStore.listeningHistoryState,
+                fallbackLocalTracks: historyStore?.recentTracks ?? [],
                 seeAllDestination: .collection(.songsHistory),
                 onRetry: { Task { await frontStore.loadListeningHistory(force: true) } }
             )
@@ -190,6 +194,7 @@ struct SpotifyHomeShelfSection: View {
     private func trackShelf(
         title: String,
         state: ShelfLoadState<[SpotifyTrackReference]>,
+        fallbackLocalTracks: [Track],
         seeAllDestination: SpotifyFrontDestination,
         onRetry: @escaping () -> Void
     ) -> some View {
@@ -202,7 +207,54 @@ struct SpotifyHomeShelfSection: View {
             case .idle, .loading:
                 ReChordShelfSkeleton(count: 4)
             case .failed(let message):
-                shelfRetryCard(message: message, onRetry: onRetry)
+                if !fallbackLocalTracks.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text("From ReChord History · \(message)")
+                                .font(.caption)
+                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Retry", action: onRetry)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 20)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 14) {
+                                ForEach(Array(fallbackLocalTracks.prefix(16).enumerated()), id: \.element.id) { index, track in
+                                    Button {
+                                        if track.isOnline {
+                                            playback.play(tracks: fallbackLocalTracks, startingAt: index)
+                                        } else {
+                                            playback.play(tracks: fallbackLocalTracks, startingAt: index)
+                                        }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            ArtworkView(image: nil, remoteURL: track.remoteArtworkURL, cornerRadius: 12)
+                                                .frame(width: 144, height: 144)
+                                            Text(track.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(track.artist)
+                                                .font(.caption)
+                                                .foregroundStyle(ReChordTheme.secondaryText)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(width: 144, alignment: .leading)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                        }
+                    }
+                } else {
+                    shelfRetryCard(message: message, onRetry: onRetry)
+                }
             case .loaded(let tracks):
                 if tracks.isEmpty {
                     shelfEmptyNote("No tracks yet")

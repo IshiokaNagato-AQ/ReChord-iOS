@@ -14,13 +14,61 @@ public struct YouTubeAuthCredentials: Sendable {
     public let cookieHeader: String
     public let sapisid: String
 
-    /// Computes YouTube's `SAPISIDHASH <timestamp>_<sha1>` authorization header.
+    public init(cookieHeader: String, sapisid: String) {
+        self.cookieHeader = cookieHeader
+        self.sapisid = sapisid
+    }
+
+    /// Reads an individual cookie value from the serialized `Cookie` header.
+    public func cookieValue(named name: String) -> String? {
+        for part in cookieHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
+            if key == name {
+                let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
+    /// Privacy-safe summary of which SAPISID hash schemes can be signed (no secrets).
+    public var authSchemeSummary: String {
+        var names: [String] = []
+        if (cookieValue(named: "SAPISID") ?? sapisid).isEmpty == false {
+            names.append("SAPISIDHASH")
+        }
+        if cookieValue(named: "__Secure-1PAPISID") != nil {
+            names.append("1P")
+        }
+        if cookieValue(named: "__Secure-3PAPISID") != nil {
+            names.append("3P")
+        }
+        return names.isEmpty ? "none" : names.joined(separator: "+")
+    }
+
+    /// Computes YouTube's combined `SAPISIDHASH`, `SAPISID1PHASH`, and `SAPISID3PHASH`
+    /// authorization header from the corresponding cookies so age-restricted tracks pass verification.
     public func authorizationHeader(origin: String = "https://www.youtube.com", now: Date = Date()) -> String {
         let timestamp = Int(now.timeIntervalSince1970)
-        let raw = "\(timestamp) \(sapisid) \(origin)"
+        var parts: [String] = []
+
+        if let s0 = cookieValue(named: "SAPISID") ?? (sapisid.isEmpty ? nil : sapisid) {
+            parts.append("SAPISIDHASH \(timestamp)_\(Self.sha1Hex("\(timestamp) \(s0) \(origin)"))")
+        }
+        if let s1 = cookieValue(named: "__Secure-1PAPISID") {
+            parts.append("SAPISID1PHASH \(timestamp)_\(Self.sha1Hex("\(timestamp) \(s1) \(origin)"))")
+        }
+        if let s3 = cookieValue(named: "__Secure-3PAPISID") {
+            parts.append("SAPISID3PHASH \(timestamp)_\(Self.sha1Hex("\(timestamp) \(s3) \(origin)"))")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func sha1Hex(_ raw: String) -> String {
         let digest = Insecure.SHA1.hash(data: Data(raw.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return "SAPISIDHASH \(timestamp)_\(hex)"
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -110,8 +158,9 @@ public final class YouTubeAuthStore {
             let domain = cookie.domain.lowercased()
             return domain.contains("youtube.com") || domain.contains("google.com")
         }
-        let sapisid = ytCookies.first(where: { $0.name == "__Secure-3PAPISID" })?.value
-            ?? ytCookies.first(where: { $0.name == "SAPISID" })?.value
+        let sapisid = ytCookies.first(where: { $0.name == "SAPISID" })?.value
+            ?? ytCookies.first(where: { $0.name == "__Secure-3PAPISID" })?.value
+            ?? ytCookies.first(where: { $0.name == "__Secure-1PAPISID" })?.value
         guard let sapisid, !sapisid.isEmpty else { return false }
 
         // Deduplicate cookie names, preferring youtube.com cookies over generic google.com ones.
@@ -132,7 +181,7 @@ public final class YouTubeAuthStore {
         Self.cachedCreds = creds
         Self.credLock.unlock()
         isSignedIn = true
-        AppLog.log("YT-Auth", "Saved YouTube session (\(byName.count) cookies)")
+        AppLog.log("YT-Auth", "Saved YouTube session (\(byName.count) cookies, schemes=\(creds.authSchemeSummary))")
         return true
     }
 

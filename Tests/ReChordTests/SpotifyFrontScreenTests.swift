@@ -382,4 +382,58 @@ final class SpotifyFrontScreenTests: XCTestCase {
         await coordinator.startRadio(for: tA, sink: sink)
         XCTAssertEqual(sink.radioCalls.map(\.youtubeVideoId), ["vidA"])
     }
+
+    // MARK: 7. HTTP 429 Cooldown & YouTube SAPISID1P/3P Auth Headers
+
+    @MainActor
+    func testSpotify429EnforcesCooldownAndRecoversAfterExpiry() async {
+        let suiteName = "rechord.test.429.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let mock = MockSpotifyShelfDataSource()
+        mock.topResult = .failure(SpotifyAccountError.http(status: 429, message: "retry-after=30"))
+
+        let store = SpotifyFrontScreenStore(dataSource: mock, defaults: defaults, rateLimitCooldownSeconds: 60)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        await store.loadTopSongs(force: false, now: t0)
+        XCTAssertEqual(mock.topCallCount, 1)
+        XCTAssertTrue(store.isRateLimited(.yourTopSongs, now: t0.addingTimeInterval(10)))
+        XCTAssertEqual(store.topSongsState.errorMessage, "Spotify Web API rate-limited (429)")
+
+        // Retry within 30s Retry-After window is suppressed (prevents hammering 429)
+        await store.loadTopSongs(force: true, now: t0.addingTimeInterval(15))
+        XCTAssertEqual(mock.topCallCount, 1)
+
+        // After 30s Retry-After expires, retry proceeds and recovers
+        mock.topResult = .success([
+            SpotifyTrackReference(id: "tp-1", title: "Recovered", artist: "Artist", durationSeconds: 180),
+        ])
+        await store.loadTopSongs(force: true, now: t0.addingTimeInterval(35))
+        XCTAssertEqual(mock.topCallCount, 2)
+        XCTAssertFalse(store.isRateLimited(.yourTopSongs, now: t0.addingTimeInterval(35)))
+        XCTAssertEqual(store.topSongsState.value?.count, 1)
+    }
+
+    func testYouTubeAuthGeneratesCombinedSAPISID1PAnd3PHeaders() {
+        // Simulates legacy Keychain credentials where `sapisid` held __Secure-3PAPISID
+        // while `cookieHeader` holds distinct SAPISID, __Secure-1PAPISID, and __Secure-3PAPISID values.
+        let creds = YouTubeAuthCredentials(
+            cookieHeader: "SAPISID=base_val; __Secure-1PAPISID=onep_val; __Secure-3PAPISID=threep_val",
+            sapisid: "threep_val"
+        )
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let header = creds.authorizationHeader(origin: "https://www.youtube.com", now: fixedNow)
+
+        XCTAssertEqual(creds.authSchemeSummary, "SAPISIDHASH+1P+3P")
+        XCTAssertTrue(header.contains("SAPISIDHASH 1700000000_"))
+        XCTAssertTrue(header.contains("SAPISID1PHASH 1700000000_"))
+        XCTAssertTrue(header.contains("SAPISID3PHASH 1700000000_"))
+
+        // Verify SAPISIDHASH used `base_val` (SAPISID), NOT `threep_val` (__Secure-3PAPISID)
+        let parts = header.split(separator: " ").map(String.init)
+        XCTAssertEqual(parts.count, 6)
+        XCTAssertNotEqual(parts[1], parts[5], "SAPISIDHASH must hash SAPISID, distinct from SAPISID3PHASH")
+    }
 }

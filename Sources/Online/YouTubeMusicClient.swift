@@ -144,6 +144,20 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             loginSupported: false
         ),
         StreamClientIdentity(
+            clientName: "TVHTML5",
+            clientId: "7",
+            clientVersion: "7.20260114.00.00",
+            userAgent: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
+            loginSupported: true
+        ),
+        StreamClientIdentity(
+            clientName: "WEB_EMBEDDED_PLAYER",
+            clientId: "56",
+            clientVersion: "1.20260114.01.00",
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+            loginSupported: true
+        ),
+        StreamClientIdentity(
             clientName: "ANDROID_MUSIC",
             clientId: "21",
             clientVersion: "7.27.52",
@@ -175,13 +189,6 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             osVersion: "18.3.2.22D82",
             deviceMake: "Apple",
             deviceModel: "iPhone16,2",
-            loginSupported: true
-        ),
-        StreamClientIdentity(
-            clientName: "TVHTML5",
-            clientId: "7",
-            clientVersion: "7.20260114.00.00",
-            userAgent: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
             loginSupported: true
         ),
         StreamClientIdentity(
@@ -360,7 +367,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     /// Every candidate is probed from this device before being accepted.
     public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
         var lastReason = "no client succeeded"
-        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backendBaseURL != nil))")
+        let ytAuthSummary = YouTubeAuthStore.currentCredentials()?.authSchemeSummary ?? "off"
+        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backendBaseURL != nil), ytAuth=\(ytAuthSummary))")
 
         // 1) Backend (if configured), only trusted if this device can actually fetch the URL.
         if let baseURL = backendBaseURL {
@@ -558,6 +566,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
             throw YouTubeMusicError.invalidResponse
         }
+        let authCreds = client.loginSupported ? YouTubeAuthStore.currentCredentials() : nil
         let locale = Locale.current
         var clientDict: [String: Any] = [
             "clientName": client.clientName,
@@ -565,15 +574,24 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             "hl": locale.language.languageCode?.identifier ?? "en",
             "gl": locale.region?.identifier ?? "US",
         ]
-        if let visitorData, !visitorData.isEmpty { clientDict["visitorData"] = visitorData }
+        // Only send anonymous visitorData on unauthenticated requests; mixing an anonymous
+        // visitorData token with logged-in cookies can cause YouTube to reject age verification.
+        if authCreds == nil, let visitorData, !visitorData.isEmpty {
+            clientDict["visitorData"] = visitorData
+        }
         if let osName = client.osName { clientDict["osName"] = osName }
         if let osVersion = client.osVersion { clientDict["osVersion"] = osVersion }
         if let make = client.deviceMake { clientDict["deviceMake"] = make }
         if let model = client.deviceModel { clientDict["deviceModel"] = model }
         if let sdk = client.androidSdkVersion { clientDict["androidSdkVersion"] = sdk }
 
+        var contextDict: [String: Any] = ["client": clientDict]
+        if client.clientName == "WEB_EMBEDDED_PLAYER" {
+            contextDict["thirdParty"] = ["embedUrl": "https://www.youtube.com/"]
+        }
+
         let body: [String: Any] = [
-            "context": ["client": clientDict],
+            "context": contextDict,
             "videoId": videoId,
             "contentCheckOk": true,
             "racyCheckOk": true,
@@ -586,15 +604,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
-        if let visitorData, !visitorData.isEmpty {
+        if authCreds == nil, let visitorData, !visitorData.isEmpty {
             request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
-        if client.loginSupported, let creds = YouTubeAuthStore.currentCredentials() {
+        if let creds = authCreds {
             let origin = "https://www.youtube.com"
             request.setValue(creds.cookieHeader, forHTTPHeaderField: "Cookie")
             request.setValue(creds.authorizationHeader(origin: origin), forHTTPHeaderField: "Authorization")
             request.setValue(origin, forHTTPHeaderField: "Origin")
             request.setValue(origin, forHTTPHeaderField: "X-Origin")
+            request.setValue("\(origin)/", forHTTPHeaderField: "Referer")
             request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

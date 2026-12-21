@@ -156,20 +156,29 @@ public final class SpotifyFrontScreenStore {
 
     /// Explicitly chosen Home source, or `nil` if the user has not overridden the automatic default.
     public private(set) var savedSourceOverride: HomeContentSource?
+    public private(set) var rateLimitedUntil: [SpotifyShelfKind: Date] = [:]
 
     private let dataSource: any SpotifyShelfDataSource
     private let defaults: UserDefaults
+    private let rateLimitCooldownSeconds: TimeInterval
 
     public init(
         dataSource: any SpotifyShelfDataSource,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        rateLimitCooldownSeconds: TimeInterval = 60
     ) {
         self.dataSource = dataSource
         self.defaults = defaults
+        self.rateLimitCooldownSeconds = max(1, rateLimitCooldownSeconds)
         if let raw = defaults.string(forKey: Self.sourceDefaultsKey),
            let parsed = HomeContentSource(rawValue: raw) {
             self.savedSourceOverride = parsed
         }
+    }
+
+    public func isRateLimited(_ kind: SpotifyShelfKind, now: Date = Date()) -> Bool {
+        guard let until = rateLimitedUntil[kind] else { return false }
+        return now < until
     }
 
     /// Default = `.spotify` when connected, `.youtubeMusic` when not; remembers user's last choice.
@@ -266,34 +275,56 @@ public final class SpotifyFrontScreenStore {
         }
     }
 
-    public func loadTopSongs(force: Bool = false) async {
+    public func loadTopSongs(force: Bool = false, now: Date = Date()) async {
         if !force {
             if case .loaded = topSongsState { return }
             if case .loading = topSongsState { return }
+            if isRateLimited(.yourTopSongs, now: now) { return }
+        } else if isRateLimited(.yourTopSongs, now: now) {
+            AppLog.log("Spotify-UI", "Skipping Top Songs retry while Spotify 429 cooldown is active", level: .debug)
+            return
         }
         topSongsState = .loading
         do {
             let tracks = try await dataSource.fetchTopTracks()
+            rateLimitedUntil.removeValue(forKey: .yourTopSongs)
             topSongsState = .loaded(tracks)
             AppLog.log("Spotify-UI", "Loaded Top Songs shelf (\(tracks.count) tracks)", level: .debug)
         } catch {
-            topSongsState = .failed("Couldn't load, tap to retry")
+            if Self.isHTTP429(error) {
+                let cooldown = Self.parseRetryAfter(from: error) ?? rateLimitCooldownSeconds
+                rateLimitedUntil[.yourTopSongs] = now.addingTimeInterval(cooldown)
+                topSongsState = .failed("Spotify Web API rate-limited (429)")
+            } else {
+                topSongsState = .failed("Couldn't load, tap to retry")
+            }
             AppLog.log("Spotify-UI", "Top Songs shelf failed: \(Self.safeErrorTag(error))", level: .error)
         }
     }
 
-    public func loadListeningHistory(force: Bool = false) async {
+    public func loadListeningHistory(force: Bool = false, now: Date = Date()) async {
         if !force {
             if case .loaded = listeningHistoryState { return }
             if case .loading = listeningHistoryState { return }
+            if isRateLimited(.listeningHistory, now: now) { return }
+        } else if isRateLimited(.listeningHistory, now: now) {
+            AppLog.log("Spotify-UI", "Skipping Listening History retry while Spotify 429 cooldown is active", level: .debug)
+            return
         }
         listeningHistoryState = .loading
         do {
             let tracks = try await dataSource.fetchRecentlyPlayed()
+            rateLimitedUntil.removeValue(forKey: .listeningHistory)
             listeningHistoryState = .loaded(tracks)
             AppLog.log("Spotify-UI", "Loaded Listening History shelf (\(tracks.count) tracks)", level: .debug)
         } catch {
-            listeningHistoryState = .failed("Couldn't load, tap to retry")
+            if Self.isHTTP429(error) {
+                let cooldown = Self.parseRetryAfter(from: error) ?? rateLimitCooldownSeconds
+                rateLimitedUntil[.listeningHistory] = now.addingTimeInterval(cooldown)
+                listeningHistoryState = .failed("Spotify Web API rate-limited (429)")
+            } else {
+                listeningHistoryState = .failed("Couldn't load, tap to retry")
+            }
             AppLog.log("Spotify-UI", "Listening History shelf failed: \(Self.safeErrorTag(error))", level: .error)
         }
     }
@@ -303,6 +334,7 @@ public final class SpotifyFrontScreenStore {
         playlistsState = .idle
         topSongsState = .idle
         listeningHistoryState = .idle
+        rateLimitedUntil.removeAll()
     }
 
     /// Injects deterministic preview states without touching network or Keychain.
@@ -318,6 +350,24 @@ public final class SpotifyFrontScreenStore {
         self.topSongsState = topSongs
         self.listeningHistoryState = listeningHistory
         self.savedSourceOverride = sourceOverride
+    }
+
+    private static func isHTTP429(_ error: Error) -> Bool {
+        if case SpotifyAccountError.http(let status, _) = error {
+            return status == 429
+        }
+        return false
+    }
+
+    private static func parseRetryAfter(from error: Error) -> TimeInterval? {
+        guard case SpotifyAccountError.http(429, let message) = error,
+              let range = message.range(of: "retry-after=")
+        else {
+            return nil
+        }
+        let raw = message[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let seconds = TimeInterval(raw), seconds > 0 else { return nil }
+        return min(max(seconds, 5), 300)
     }
 
     private static func safeErrorTag(_ error: Error) -> String {

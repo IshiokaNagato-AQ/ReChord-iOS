@@ -521,6 +521,8 @@ final class SpotifyWebTokenProvider {
     private var cached: SpotifyHarvestedToken?
     private var clientTokenValue: String?
     private var clientTokenExpiresAt: Date?
+    private var inFlightTokenTask: Task<SpotifyHarvestedToken, Error>?
+    private var inFlightClientTokenTask: Task<String?, Never>?
     private let session: URLSession
 
     init(session: URLSession = .shared) {
@@ -537,11 +539,21 @@ final class SpotifyWebTokenProvider {
         if !forceRefresh, let cached, cached.expiresAt > Date().addingTimeInterval(60) {
             return cached
         }
-        let harvested = try await harvestViaWebView(cookie: cookie)
-        cached = harvested
-        clientTokenValue = nil
-        clientTokenExpiresAt = nil
-        return harvested
+        if let existing = inFlightTokenTask {
+            AppLog.log("Spotify-Auth", "Coalescing concurrent hidden token harvest", level: .debug)
+            return try await existing.value
+        }
+        let task = Task { @MainActor [weak self] () throws -> SpotifyHarvestedToken in
+            guard let self else { throw SpotifyAccountError.cancelled }
+            let harvested = try await self.harvestViaWebView(cookie: cookie)
+            self.cached = harvested
+            self.clientTokenValue = nil
+            self.clientTokenExpiresAt = nil
+            return harvested
+        }
+        inFlightTokenTask = task
+        defer { inFlightTokenTask = nil }
+        return try await task.value
     }
 
     private func harvestViaWebView(cookie: String) async throws -> SpotifyHarvestedToken {
@@ -616,6 +628,19 @@ final class SpotifyWebTokenProvider {
         if let value = clientTokenValue, let expiry = clientTokenExpiresAt, expiry > Date().addingTimeInterval(30) {
             return value
         }
+        if let existing = inFlightClientTokenTask {
+            return await existing.value
+        }
+        let task = Task { @MainActor [weak self] () -> String? in
+            guard let self else { return nil }
+            return await self.fetchClientToken(for: token)
+        }
+        inFlightClientTokenTask = task
+        defer { inFlightClientTokenTask = nil }
+        return await task.value
+    }
+
+    private func fetchClientToken(for token: SpotifyHarvestedToken) async -> String? {
         guard let clientId = token.clientId, !clientId.isEmpty else { return nil }
         guard let sessionInfo = await webSession() else { return nil }
         let payload: [String: Any] = [

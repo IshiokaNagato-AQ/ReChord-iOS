@@ -734,6 +734,12 @@ public final class SpotifyAccountStore {
             throw SpotifyAccountError.webSessionExpired
         }
         guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 429 {
+                let retryAfter = http.value(forHTTPHeaderField: "Retry-After") ?? "unknown"
+                AppLog.log("Spotify-Auth", "Web API \(SpotifyWebSupport.redactedURLSummary(url)) HTTP 429 (retry-after=\(retryAfter))")
+                let message = "retry-after=\(retryAfter)"
+                throw SpotifyAccountError.http(status: 429, message: message)
+            }
             AppLog.log("Spotify-Auth", "Web API \(SpotifyWebSupport.redactedURLSummary(url)) HTTP \(http.statusCode)")
             let message = SpotifyAPIParsers.errorMessage(from: data) ?? ""
             throw SpotifyAccountError.http(status: http.statusCode, message: message)
