@@ -268,4 +268,29 @@ final class OnlineBackendTests: XCTestCase {
         )
         XCTAssertNil(YouTubeMusicClient.extractSignatureTimestamp(from: "<html>no sts</html>"))
     }
+
+    func testFirstHLSPlaylistEntryURLPrefersAudioRenditionAndResolvesSegments() throws {
+        let base = try XCTUnwrap(URL(string: "https://manifest.googlevideo.com/api/manifest/hls_variant/file/index.m3u8"))
+        let master = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="en",URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/140/index.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="audio"
+        https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/134/index.m3u8
+        """
+        XCTAssertEqual(
+            YouTubeMusicClient.firstHLSPlaylistEntryURL(from: master, baseURL: base)?.absoluteString,
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/140/index.m3u8"
+        )
+
+        let mediaPlaylist = """
+        #EXTM3U
+        #EXT-X-TARGETDURATION:5
+        #EXTINF:5.0,
+        https://rr1---sn-test.googlevideo.com/videoplayback/sq/0/itag/140
+        """
+        XCTAssertEqual(
+            YouTubeMusicClient.firstHLSPlaylistEntryURL(from: mediaPlaylist, baseURL: base)?.absoluteString,
+            "https://rr1---sn-test.googlevideo.com/videoplayback/sq/0/itag/140"
+        )
+    }
 }

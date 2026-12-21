@@ -156,7 +156,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             clientName: "WEB",
             clientId: "1",
             clientVersion: "2.20260708.00.00",
-            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)",
+            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15",
             loginSupported: true,
             requiresSTS: true,
             requiresAuth: true
@@ -186,7 +186,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             clientName: "WEB_EMBEDDED_PLAYER",
             clientId: "56",
             clientVersion: "1.20260707.01.00",
-            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)",
+            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15",
             loginSupported: true
         ),
         StreamClientIdentity(
@@ -353,26 +353,60 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     // MARK: - Stream Resolution (iOS-Native AAC/M4A or HLS)
 
-    /// Probes the stream with a bounded byte range using the exact headers our chunked loader
-    /// will send, rejecting non-2xx responses, HTML error pages, and 1 MB PO-token-capped URLs.
+    /// Extracts the first playable child playlist or media segment URL from an HLS `.m3u8` text,
+    /// preferring an `#EXT-X-MEDIA:TYPE=AUDIO` URI when present.
+    public static func firstHLSPlaylistEntryURL(from playlistText: String, baseURL: URL) -> URL? {
+        let lines = playlistText.components(separatedBy: .newlines)
+        // Prefer audio-only rendition URI in master playlists when available.
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("#EXT-X-MEDIA:"),
+                  line.contains("TYPE=AUDIO"),
+                  let uriRange = line.range(of: "URI=\"")
+            else {
+                continue
+            }
+            let afterPrefix = line[uriRange.upperBound...]
+            if let endQuote = afterPrefix.firstIndex(of: "\"") {
+                let uri = String(afterPrefix[..<endQuote])
+                if let resolved = URL(string: uri, relativeTo: baseURL)?.absoluteURL {
+                    return resolved
+                }
+            }
+        }
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                return resolved
+            }
+        }
+        return nil
+    }
+
+    /// Probes the stream with a bounded byte range using the exact headers our loader/player
+    /// will send, rejecting non-2xx responses, HTML error pages, 1 MB PO-token-capped URLs,
+    /// and HLS manifests whose child media segments return HTTP 403 (e.g. unsolved `/n/` challenge).
     private func probeStream(_ stream: ResolvedAudioStream) async -> Bool {
+        if stream.isHLS {
+            return await probeHLSStream(stream)
+        }
+
         var req = URLRequest(url: stream.url)
         req.httpMethod = "GET"
         req.timeoutInterval = 8
         for (key, value) in stream.headers {
             req.setValue(value, forHTTPHeaderField: key)
         }
-        if !stream.isHLS {
-            // If the track is larger than 1 MB, probe past the 1,048,576-byte boundary so we
-            // immediately reject PO-token-capped streams (e.g., IOS without pot=) that 403 after 1 MB.
-            let clen = URLComponents(url: stream.url, resolvingAgainstBaseURL: false)?
-                .queryItems?
-                .first(where: { $0.name == "clen" })?
-                .value
-                .flatMap(Int64.init) ?? 0
-            let probeRange = clen > 1_200_000 ? "bytes=1100000-1104095" : "bytes=0-65535"
-            req.setValue(probeRange, forHTTPHeaderField: "Range")
-        }
+        // If the track is larger than 1 MB, probe past the 1,048,576-byte boundary so we
+        // immediately reject PO-token-capped streams (e.g., IOS without pot=) that 403 after 1 MB.
+        let clen = URLComponents(url: stream.url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "clen" })?
+            .value
+            .flatMap(Int64.init) ?? 0
+        let probeRange = clen > 1_200_000 ? "bytes=1100000-1104095" : "bytes=0-65535"
+        req.setValue(probeRange, forHTTPHeaderField: "Range")
 
         do {
             // .bytes returns as soon as headers arrive; cancel immediately so we don't buffer extra bytes.
@@ -391,6 +425,65 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             return ok
         } catch {
             AppLog.log("YT-Stream", "probe \(stream.clientName) error: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Follows master HLS manifest → variant playlist → first media segment to verify that
+    /// `googlevideo.com` actually allows downloading media bytes (not just HTTP 200 on the master playlist).
+    private func probeHLSStream(_ stream: ResolvedAudioStream) async -> Bool {
+        var currentURL = stream.url
+        do {
+            for depth in 0..<2 {
+                var req = URLRequest(url: currentURL)
+                req.httpMethod = "GET"
+                req.timeoutInterval = 8
+                for (key, value) in stream.headers {
+                    req.setValue(value, forHTTPHeaderField: key)
+                }
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else { return false }
+                let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "-"
+                guard (200..<300).contains(http.statusCode),
+                      !contentType.lowercased().contains("text/html")
+                else {
+                    AppLog.log("YT-Stream", "probe \(stream.clientName) HLS playlist[\(depth)] failed: HTTP \(http.statusCode) type=\(contentType)")
+                    return false
+                }
+                guard let text = String(data: data, encoding: .utf8),
+                      text.contains("#EXTM3U"),
+                      let nextURL = Self.firstHLSPlaylistEntryURL(from: text, baseURL: currentURL)
+                else {
+                    AppLog.log("YT-Stream", "probe \(stream.clientName) HLS playlist[\(depth)] invalid/empty")
+                    return false
+                }
+                currentURL = nextURL
+                // If this playlist directly contains media segments (has #EXTINF), stop walking and probe the segment.
+                if text.contains("#EXTINF:") {
+                    break
+                }
+            }
+
+            var segReq = URLRequest(url: currentURL)
+            segReq.httpMethod = "GET"
+            segReq.timeoutInterval = 8
+            for (key, value) in stream.headers {
+                segReq.setValue(value, forHTTPHeaderField: key)
+            }
+            segReq.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
+            let (bytes, segResponse) = try await session.bytes(for: segReq)
+            bytes.task.cancel()
+            guard let segHTTP = segResponse as? HTTPURLResponse else { return false }
+            let segType = segHTTP.value(forHTTPHeaderField: "Content-Type") ?? "-"
+            let ok = (200..<300).contains(segHTTP.statusCode) && !segType.lowercased().contains("text/html")
+            if ok {
+                AppLog.log("YT-Stream", "probe \(stream.clientName) HLS segment OK: HTTP \(segHTTP.statusCode) type=\(segType)")
+            } else {
+                AppLog.log("YT-Stream", "probe \(stream.clientName) HLS segment failed: HTTP \(segHTTP.statusCode) type=\(segType)")
+            }
+            return ok
+        } catch {
+            AppLog.log("YT-Stream", "probe \(stream.clientName) HLS error: \(error.localizedDescription)")
             return false
         }
     }
@@ -442,7 +535,8 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         // 2) On-device client chain (with fresh YouTube visitorData so VISIONOS & native clients pass bot checks)
         let visitorData = await fetchVisitorDataIfNeeded()
         var signatureTimestamp: Int?
-        for client in Self.streamClients {
+        var triedAuthenticatedWebView = false
+        for (index, client) in Self.streamClients.enumerated() {
             if client.requiresAuth && ytCreds == nil {
                 continue
             }
@@ -467,9 +561,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                         }
                         lastReason = "\(client.clientName): URL rejected by googlevideo"
                     }
-                    continue
-                }
-                if let status = Self.extractPlayabilityReason(data: data) {
+                } else if let status = Self.extractPlayabilityReason(data: data) {
                     lastReason = "\(client.clientName): \(status)"
                     AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) unplayable: \(status)")
                 } else {
@@ -479,49 +571,70 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 lastReason = "\(client.clientName): \(error.localizedDescription)"
                 AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) error: \(error.localizedDescription)")
             }
+
+            // If VISIONOS (index 0) failed and we have a verified YouTube session (`LOGIN_INFO`),
+            // try the authenticated hidden WebView right after WEB (index 1) so age-restricted tracks
+            // don't waste seconds grinding through unauthenticated mobile clients first.
+            if index == 1, !triedAuthenticatedWebView, let creds = ytCreds, creds.hasLoginInfo {
+                triedAuthenticatedWebView = true
+                if let resolved = await tryAuthenticatedWebView(videoId: videoId, credentials: creds, lastReason: &lastReason) {
+                    return resolved
+                }
+            }
         }
 
-        // 3) Authenticated hidden-WebView fallback: lets YouTube's own mobile web player
-        // handle age-gate verification, signatureCipher, n-parameter, and PO tokens natively.
-        if let creds = ytCreds, creds.hasLoginInfo {
-            AppLog.log("YT-Stream", "Fast HTTP clients failed for videoId=\(videoId); trying authenticated MWEB_WEBVIEW")
-            do {
-                let webStream = try await YouTubeWebStreamResolver.resolve(videoId: videoId, credentials: creds)
-                let host = webStream.url.host ?? "-"
-                AppLog.log("YT-Stream", "MWEB_WEBVIEW candidate → \(webStream.mimeType) hls=\(webStream.isHLS) host=\(host)")
-                if await probeStream(webStream) {
-                    AppLog.log("YT-Stream", "Selected MWEB_WEBVIEW (hls=\(webStream.isHLS))")
-                    return webStream
-                }
-                var cookieHeaders = webStream.headers
-                cookieHeaders["Cookie"] = creds.cookieHeader
-                let cookieStream = ResolvedAudioStream(
-                    url: webStream.url,
-                    headers: cookieHeaders,
-                    mimeType: webStream.mimeType,
-                    bitrateKbps: webStream.bitrateKbps,
-                    sampleRateHz: webStream.sampleRateHz,
-                    clientName: webStream.clientName,
-                    isHLS: webStream.isHLS,
-                    durationSeconds: webStream.durationSeconds
-                )
-                if await probeStream(cookieStream) {
-                    AppLog.log("YT-Stream", "Selected MWEB_WEBVIEW with session cookies (hls=\(cookieStream.isHLS))")
-                    return cookieStream
-                }
-                lastReason = "MWEB_WEBVIEW: URL rejected by googlevideo"
-            } catch {
-                lastReason = error.localizedDescription
-                AppLog.log("YT-Stream", "MWEB_WEBVIEW failed: \(error.localizedDescription)")
+        // 3) Fallback authenticated hidden-WebView attempt if not yet tried.
+        if !triedAuthenticatedWebView, let creds = ytCreds, creds.hasLoginInfo {
+            if let resolved = await tryAuthenticatedWebView(videoId: videoId, credentials: creds, lastReason: &lastReason) {
+                return resolved
             }
-        } else if lastReason.localizedCaseInsensitiveContains("confirm your age")
-            || lastReason.localizedCaseInsensitiveContains("inappropriate")
-            || lastReason.localizedCaseInsensitiveContains("LOGIN_REQUIRED") {
+        } else if ytCreds == nil,
+            (lastReason.localizedCaseInsensitiveContains("confirm your age")
+                || lastReason.localizedCaseInsensitiveContains("inappropriate")
+                || lastReason.localizedCaseInsensitiveContains("LOGIN_REQUIRED")) {
             lastReason += " — Sign in to YouTube in Settings to play age-restricted tracks."
         }
 
         AppLog.log("YT-Stream", "All clients failed for videoId=\(videoId): \(lastReason)")
         throw YouTubeMusicError.noPlayableStream(lastReason)
+    }
+
+    private func tryAuthenticatedWebView(
+        videoId: String,
+        credentials: YouTubeAuthCredentials,
+        lastReason: inout String
+    ) async -> ResolvedAudioStream? {
+        AppLog.log("YT-Stream", "Trying authenticated MWEB_WEBVIEW for videoId=\(videoId)")
+        do {
+            let webStream = try await YouTubeWebStreamResolver.resolve(videoId: videoId, credentials: credentials)
+            let host = webStream.url.host ?? "-"
+            AppLog.log("YT-Stream", "MWEB_WEBVIEW candidate → \(webStream.mimeType) hls=\(webStream.isHLS) host=\(host)")
+            if await probeStream(webStream) {
+                AppLog.log("YT-Stream", "Selected MWEB_WEBVIEW (hls=\(webStream.isHLS))")
+                return webStream
+            }
+            var cookieHeaders = webStream.headers
+            cookieHeaders["Cookie"] = credentials.cookieHeader
+            let cookieStream = ResolvedAudioStream(
+                url: webStream.url,
+                headers: cookieHeaders,
+                mimeType: webStream.mimeType,
+                bitrateKbps: webStream.bitrateKbps,
+                sampleRateHz: webStream.sampleRateHz,
+                clientName: webStream.clientName,
+                isHLS: webStream.isHLS,
+                durationSeconds: webStream.durationSeconds
+            )
+            if await probeStream(cookieStream) {
+                AppLog.log("YT-Stream", "Selected MWEB_WEBVIEW with session cookies (hls=\(cookieStream.isHLS))")
+                return cookieStream
+            }
+            lastReason = "MWEB_WEBVIEW: URL rejected by googlevideo"
+        } catch {
+            lastReason = error.localizedDescription
+            AppLog.log("YT-Stream", "MWEB_WEBVIEW failed: \(error.localizedDescription)")
+        }
+        return nil
     }
 
     // MARK: - Backend

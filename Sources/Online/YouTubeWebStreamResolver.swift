@@ -109,6 +109,7 @@ public enum YouTubeWebStreamSupport {
       var clickedPlay = false;
       var startedAt = Date.now();
       var lastPlayabilityError = null;
+      var knownDuration = null;
 
       try {
         Object.defineProperty(window, 'MediaSource', { get: function() { return undefined; }, configurable: true });
@@ -138,50 +139,25 @@ public enum YouTubeWebStreamSupport {
         if (!isPlayableURL(url)) { return false; }
         var lower = url.toLowerCase();
         var hls = typeof isHLS === 'boolean' ? isHLS : (lower.indexOf('.m3u8') !== -1 || lower.indexOf('/hls_') !== -1);
+        var finalDur = (typeof duration === 'number' && isFinite(duration) && duration > 0) ? duration : knownDuration;
         post({
           url: url,
           isHLS: hls,
           mimeType: mimeType || (hls ? 'application/vnd.apple.mpegurl' : 'video/mp4'),
-          duration: (typeof duration === 'number' && isFinite(duration) && duration > 0) ? duration : null
+          duration: finalDur
         });
         return true;
       }
 
+      // Only inspect player JSON for metadata (duration + playability errors).
+      // Do NOT emit raw `hlsManifestUrl` or `formats` directly from player JSON, because
+      // YouTube's `base.js` must first solve the `/n/` challenge and `signatureCipher`
+      // before assigning the playable URL to `<video>.src` or requesting the manifest.
       function inspectPlayerResponse(obj) {
         if (!obj || typeof obj !== 'object') { return; }
-        var sd = obj.streamingData;
-        var dur = null;
         if (obj.videoDetails && obj.videoDetails.lengthSeconds) {
           var parsed = parseFloat(obj.videoDetails.lengthSeconds);
-          if (isFinite(parsed) && parsed > 0) { dur = parsed; }
-        }
-        if (sd && typeof sd === 'object') {
-          if (typeof sd.hlsManifestUrl === 'string' && reportURL(sd.hlsManifestUrl, true, 'application/vnd.apple.mpegurl', dur)) {
-            return;
-          }
-          if (Array.isArray(sd.adaptiveFormats)) {
-            var bestAudio = null;
-            for (var i = 0; i < sd.adaptiveFormats.length; i++) {
-              var af = sd.adaptiveFormats[i];
-              if (af && typeof af.url === 'string' && typeof af.mimeType === 'string' && af.mimeType.toLowerCase().indexOf('audio/mp4') === 0 && isPlayableURL(af.url)) {
-                var br = Number(af.bitrate || af.averageBitrate || 0);
-                if (!bestAudio || br > bestAudio.br) {
-                  bestAudio = { url: af.url, mime: af.mimeType, br: br };
-                }
-              }
-            }
-            if (bestAudio && reportURL(bestAudio.url, false, bestAudio.mime, dur)) {
-              return;
-            }
-          }
-          if (Array.isArray(sd.formats)) {
-            for (var j = 0; j < sd.formats.length; j++) {
-              var f = sd.formats[j];
-              if (f && typeof f.url === 'string' && typeof f.mimeType === 'string' && f.mimeType.toLowerCase().indexOf('mp4') !== -1 && isPlayableURL(f.url)) {
-                if (reportURL(f.url, false, f.mimeType, dur)) { return; }
-              }
-            }
-          }
+          if (isFinite(parsed) && parsed > 0) { knownDuration = parsed; }
         }
         var ps = obj.playabilityStatus;
         if (ps && typeof ps === 'object' && ps.status && ps.status !== 'OK') {
