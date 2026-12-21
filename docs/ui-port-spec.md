@@ -303,9 +303,9 @@ Each phase is one focused run, one commit on `develop`, verified by `ReChord Che
    - LRC parser (`[mm:ss.xx]`, multi-timestamp lines, `[offset:]`, enhanced word tags `<mm:ss.xx>`), `Caches` disk cache with size cap & ~24 h negative cache, per-song offset in `0.1 s` steps with reset (no Auto-sync yet), Romanization toggle via `StringTransform.toLatin`.
    - Expanded Lyrics view matching Android's 4 animation styles (**Motion**, **Lift**, **Wave**, **Plain**), auto-scroll to active line, tap-to-seek, plain-text fallback, `"source: <provider>"` footer, respects `Reduce Animation`, word-by-word only when provider supplies word timings.
    - Privacy: send only title, artist, album, duration; log via `AppLog` category `"Lyrics"` with scheme+host only. Unit tests with mock providers and fixtures only (CI never hits live servers).
-5. **Phase 4 — Home, Explore, Radio & Search**
+5. **Phase 4 — Home, Explore, Radio & Search** *(completed)*
    - Upgrade `ExploreSearchView.swift`: Home (`TopPicksShelf` hero carousel with blurred bottom backdrop, 4-row multi-column Recents, Find Your Mood tiles, YouTube shelves), Explore (New Releases + 2-column duotone Moods & Genres sleeves), Radio (Signature Stations blurred tiles + Made for You wash cards), and Search (top-bar squircle field, YouTube/Library scope toggle, filter pills, Recent Searches, Top Result card).
-6. **Phase 5 — Library & Local Music**
+6. **Phase 5 — Library & Local Music** *(next)*
    - Upgrade `LibraryView.swift`: Library hub (Spotify, Local Music, Listening History rows + On Device & Playlists shelves) and Local Music with Hub + Tabs toggle, categories (Songs, Hi-Res, Albums, Artists, Folders, Recently Added, Recently Played, Most Played), **A–Z jump rail**, sort menu, and pinned inline search with **Play / Shuffle** buttons.
 7. **Phase 6 — Queue Screen**
    - Rebuild `QueueView.swift` (and inline Queue sheet inside `NowPlayingView.swift`, reachable from both Mini-Player and Now Playing): `Queue` header with **Familiar | Discovery** segmented pill and `Select` mode, section headers (`Previously played`, `Next in queue`, `Next from…`, `AutoPlay`), drag-to-reorder, 45% swipe-left Remove / swipe-right Queue with **Undo** toast, and compact bottom controls.

@@ -2,7 +2,7 @@
 
 - **Repository:** `https://github.com/IshiokaNagato-AQ/ReChord-iOS`
 - **Active Branch:** `develop`
-- **Last Implemented Code Commit:** `034cfa5` (**Phase 3 — Lyrics Engine + Expanded Lyrics View**)
+- **Current Phase:** **Phase 4 Complete** (Home, Explore, Radio & Search) — **Next Up: Phase 5 (Library & Local Music)**
 - **App Version:** `0.3.4` (build `7`, see `Config/Version.xcconfig`)
 - **Platform & License:** Native SwiftUI for iOS 17+ / iPadOS 17+, generated via [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`project.yml`), zero external dependencies, **GNU GPL-3.0**.
 - **Source of Truth:** `docs/ui-port-spec.md` (Android UI port spec adapted from [dabestakoh/ReChord](https://github.com/dabestakoh/ReChord) @ `0931010`, GPL-3.0, forked from [kushagrasinghx/BitChord](https://github.com/kushagrasinghx/BitChord), GPL-3.0).
@@ -58,6 +58,8 @@ The following playback, streaming, authentication, and diagnostics files are **l
 | **Technical Debt Audit** | `9502718` | Added `Technical debt.md` documenting 35 potential bugs, 8 structural debt items, and a prioritized sprint roadmap. | [IPA](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50728801791) |
 | **Phase 2.5 (Revised) — Spotify Front Screen & Library** | `5064c1f`, `937b54e` | When Spotify is connected, Spotify is the front page & primary Library (`YouTube Music` is playback backend only). Added `Spotify \| YouTube Music \| Mixed` Home source switch (`UserDefaults`), ordered Spotify shelves (`Liked Songs (count)`, `Your Playlists`, `Made for you`, `Your Top Songs`, `Listening History`), `SpotifyMixMatcher`, `SpotifyMatchCache`, `SpotifyTrackMatcher`, `SpotifyQueueCoordinator` (ordered lookahead=2 pre-matching, unavailable row greying, explicit `"Start radio"`), removed green broadcast icon from Home header, `#Preview` mocks, and offline `SpotifyFrontScreenTests`. | [Check](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50730353023) · [IPA](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50730353082) · [Smoke](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50730099580) |
 | **Phase 3 — Lyrics Engine + Expanded Lyrics View** | `034cfa5` | New `Sources/Lyrics/` module (`LyricsModels`, `LRCParser`, `LyricsCache`, `LyricsProviders`, `LyricsService`) supporting BetterLyrics (TTML), LRCLIB (`/get` + `/search`), NetEase (`yrc`/`lrc`), and a new read-only YouTube Music InnerTube lyrics client (`/next` → `MPLYt` → `/browse`). Includes `±3 s` match validation, `8 s` per-provider timeout, `Caches` disk + ~24h negative cache, `0.1 s` per-song offset + reset, `StringTransform.toLatin` romanization, `ExpandedLyricsView` (`Motion`/`Lift`/`Wave`/`Plain`, auto-scroll, tap-to-seek, word-by-word when supplied, `"source: <provider>"` footer) wired into `NowPlayingView`, and offline `LyricsEngineTests`. | [Check](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50734784167) · [IPA](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50734784042) |
+| **Auth & YouTube Age-Gate / HLS Fixes** | `36bfdae`..`0d2cad3` | Coalesced Spotify token harvests + 429 fallback, YouTube `SAPISID1P`/`3P` + `LOGIN_INFO` cookie capture, `YouTubeWebStreamResolver` authenticated WebView fallback, and HLS segment probing to reject `403 /n/` manifests. | [Check](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50762386981) · [IPA #29](https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50762386850) |
+| **Phase 4 — Home, Explore, Radio & Search** | *(this commit)* | Split `ExploreSearchView.swift` into `CatalogModels.swift`, `HomeFeedView.swift` (preserving Phase 2.5 Spotify Front Screen & Source Switch + upgraded `TopPicksShelf`, Recents, Radio shortcut, Find Your Mood), `ExploreCatalogView.swift` (YouTube shelves + 2-column duotone Moods & Genres sleeves + `MoodPlaylistDetailView`), `RadioMixesView.swift` (Signature Stations + Made for You + live shelves), `SearchCatalogView.swift` (`SquirclePillShape` bar, `ReChordSegmentedControl` scope, filter chips, Top Result card, persisted `SearchHistoryStore`), full `rechordPalette` support, and `CatalogAndSearchTests`. | Pending |
 
 ---
 
@@ -65,19 +67,13 @@ The following playback, streaming, authentication, and diagnostics files are **l
 
 Detailed specifications for every phase live in `docs/ui-port-spec.md` (§1–§10).
 
-### Next Up: **Phase 4 — Home, Explore, Radio & Search**
-- **Primary file(s):** `Sources/UI/ExploreSearchView.swift` (consider splitting into `HomeFeedView.swift`, `ExploreCatalogView.swift`, `RadioMixesView.swift`, `SearchCatalogView.swift` to reduce file size).
-- **Deliverables:**
-  - **Home:** Upgrade YouTube/Mixed Home with `TopPicksShelf` hero carousel (blurred bottom backdrop), 4-row multi-column Recents, Find Your Mood tiles, and YouTube shelves — **preserving Phase 2.5's `Spotify | YouTube Music | Mixed` switch, Spotify shelves, and `Connect Spotify` card!**
-  - **Explore:** New Releases shelf + 2-column duotone Moods & Genres sleeves (`1.72` aspect, `18 pt` radius), keeping Explore YouTube-only.
-  - **Radio (`RadioMixesView`):** Signature Stations 3-column blurred tiles + Made for You `240 pt` wash cards + Mood Mix shelves, backed by existing `YouTubeMusicClient` radio/search helpers.
-  - **Search:** Top-bar squircle search field (`SquirclePillShape`), `YouTube` / `Library` scope toggle, filter pills (`All`, `Songs`, `Albums`, `Artists`, `Playlists`), Recent Searches (clear/remove), Top Result card (`72 pt` art + Play button), sectioned results.
-  - Adopt `@Environment(\.rechordPalette)` tokens so Light, Dark, and AMOLED modes all render cleanly.
+### Next Up: **Phase 5 — Library & Local Music**
+- **Primary file(s):** `Sources/UI/LibraryView.swift`
+- **Deliverables:** Hub + Tabs toggle, Songs / Hi-Res / Albums / Artists / Folders / Recently Added / Recently Played / Most Played, **A–Z jump rail**, sort menu, pinned inline local search with **Play / Shuffle** buttons, full `@Environment(\.rechordPalette)` support — **preserving Phase 2.5's Spotify-first section when connected**.
 
-### Upcoming Phases (After Phase 4)
+### Upcoming Phases (After Phase 5)
 | Phase | Scope | Target Files |
 | :--- | :--- | :--- |
-| **Phase 5** | Library & Local Music upgrade (Hub + Tabs toggle, Songs/Hi-Res/Albums/Artists/Folders/Recents/Most Played, **A–Z jump rail**, sort menu, inline local search + Play/Shuffle; preserve Phase 2.5 Spotify-first section when connected) | `Sources/UI/LibraryView.swift` |
 | **Phase 6** | Queue Screen rebuild (`Familiar \| Discovery` pill, `Select` mode, sections, drag-to-reorder, swipe Remove/Queue with Undo toast; unify `QueueView.swift` & `NowPlayingView` inline queue) | `Sources/UI/QueueView.swift`, `Sources/UI/NowPlayingView.swift` |
 | **Phase 7** | Now Playing — Default Skin (Portrait & Landscape 2-column, `ArtworkMeshBackdrop`, `NerdStats`, marquee, single-line lyric strip wired to `LyricsService`, `ThinSlider` + Lossless shimmer, native `AVRoutePickerView` AirPlay) | `Sources/UI/NowPlayingView.swift` |
 | **Phase 8** | Now Playing — Vinyl Skin, Vinyl Studio & Skin Picker (16 finishes with cached `640×640` wax texture, `28°/s` spin, drag-to-seek tonearm, `Default`/`Vinyl`/`Poster` picker) | New `VinylNowPlayingView.swift`, `VinylStudioView.swift`, `PlayerSkinPickerView.swift` |
@@ -120,7 +116,11 @@ Sources/
   UI/         ContentView.swift                AppModel (shared stores) + 4-tab floating glass shell
               ReChordTheme.swift               Theme modes, palettes, SF Pro scale, radii, spacing
               SharedComponents.swift           Reusable cards, shimmer skeletons, pills, chips, ThinSlider
-              ExploreSearchView.swift          HomeFeedView, ExploreCatalogView, SearchCatalogView
+              CatalogModels.swift              [Phase 4] Mood/genre/station catalogs, SearchHistoryStore, grouping
+              HomeFeedView.swift               [Phase 4] Home (Phase 2.5 Spotify switch + TopPicks + Recents + Moods)
+              ExploreCatalogView.swift         [Phase 4] Explore (YouTube shelves + 2-col duotone Moods & Genres)
+              RadioMixesView.swift             [Phase 4] Radio (Signature Stations + Made for You + Mix shelves)
+              SearchCatalogView.swift          [Phase 4] Search (Squircle bar, filters, Top Result, Recent Searches)
               SpotifyFrontScreenComponents.swift [Phase 2.5] Source switch, Spotify shelves, previews
               LibraryView.swift                Library hub (Spotify-first when connected), Local Music, History
               SpotifyLibraryView.swift         Spotify connect flows + collection detail screen
