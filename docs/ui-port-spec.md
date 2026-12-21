@@ -193,7 +193,7 @@ Extracted from `app/src/main/java/com/music/bitchord/ui/theme/Theme.kt`.
   4. **Search** (`magnifyingglass`) — detached circular glass button on the right.
 - **Why:** Overrides Android v1.30.1's `Home / Library / Local Music / Search` order because **Explore** is already built and working cleanly in ReChord-iOS, and matches the classic ReChord `local-music.jpg` pill layout (`Home / Explore / Library` + detached `Search`).
 - **Reachability Requirements (Mandatory):**
-  - **Home top bar** keeps the green broadcast-style Spotify icon until Phase 2.5 is built; the profile icon remains the Accounts/Settings entry (Audio & Settings, Spotify connect/disconnect, YouTube Music Account, Diagnostics Log, Credits). **The Diagnostics Log must never be hidden or removed.**
+  - **Home top bar** removes the green broadcast-style Spotify icon in Phase 2.5 (Spotify shelves & connect banner live directly on Home and Library); the profile icon remains the Accounts/Settings entry (Audio & Settings, Spotify connect/disconnect, YouTube Music Account, Diagnostics Log, Credits). **The Diagnostics Log must never be hidden or removed.**
   - **Queue** **must** open from both the **Mini-Player** and **Now Playing** (matching Android).
 
 ### 7.2 Collapsed (Inline) vs Expanded Bar (`GlassNavBar.kt`, `FloatingTabBar.kt`)
@@ -277,21 +277,21 @@ Each phase is one focused run, one commit on `develop`, verified by `ReChord Che
 2. **Phase 2 — Navigation Shell** *(completed)*
    - Floating Liquid Glass bottom tab bar keeping **Home / Explore / Library / Search** (Local Music inside Library), fixed icon & label vertical baselines across all tabs, bottom scroll clearance (`144 pt` / `216 pt`) + fade/blur backdrop scrim behind the bar (respecting `Reduce Blur`), Mini-Player with swipe left/right skip, pull-up expand, and direct **Queue** button (Queue opens from both Mini-Player and Now Playing), fade tab transitions, VoiceOver hiding for inactive tabs, and Explore error/empty-state logging via `AppLog`.
    - *Deferred from Phase 2:* Scroll-collapsed inline tab bar (§7.2) and reduced-motion `±20%` horizontal slide transition (§7.3; currently snaps immediately when `Reduce Animation` is enabled).
-3. **Phase 2.5 (immediately after Phase 2) — Spotify on the Front Screen** *(spec only — build after Phase 2 is approved)*
-   - **Goal:** Once Spotify is connected, show the user's Spotify data directly on the Home tab without needing to open the top-right icon.
-   - **0. Prerequisite:** `SpotifyAccountStore` must be ONE shared instance owned by `AppModel` and injected into views so the harvested bearer token stays warm *(already satisfied in `ContentView.swift:48`)*. Zero changes to `SpotifyWebAuth`, `SpotifyWebLoginView`, or `SpotifyOAuth`.
-   - **1. Home tab (when connected):** 4 shelves below Recents, in order:
-     - **Liked Songs** (with total count; tap opens full list)
-     - **Your Playlists** (horizontal row of playlist cards; tap opens playlist track list)
-     - **Your Top Songs**
-     - **Listening History** (Spotify recently played)
-     - Each shelf has a **"See all"** action opening the full list screen.
-   - **2. Library tab (when connected):** Spotify section with the same four entries (Liked Songs, Playlists, Top Songs, History) as full lists.
-   - **3. Loading & Caching:** Lazy (only when Home appears and Spotify is connected), shimmer skeletons while loading, in-memory cache for the session, independent shelf loading so one failure never blocks others or Home; a failed shelf shows `"Couldn't load, tap to retry"` and logs via `AppLog`.
-   - **4. Not connected:** Home and Library show a compact `"Connect Spotify"` card opening the existing connect flow (never remove the ability to connect).
-   - **5. Playback:** Uses existing Spotify-to-YouTube matching with normal loading state.
-   - **6. Home header cleanup:** Remove the green broadcast Spotify icon from the Home header once Phase 2.5 is built; keep the profile icon as the Accounts/Settings entry (Spotify connect/disconnect, YouTube account, Diagnostics Log, Credits).
-   - **7. Rules:** UI reads existing services only (no new auth code); log via `AppLog` category `"Spotify-UI"` (no tokens, cookies, or emails); `#Preview` mocks for connected, not-connected, loading, and failed states; unit tests for view-model logic (independent shelf loading, cache, error fallback); `ReChord Check` must pass.
+3. **Phase 2.5 (Revised) — Spotify as Front Screen & Library** *(completed)*
+   - **Goal:** When Spotify is connected, Spotify is the user's LIBRARY and front page; YouTube Music is only the playback backend. When not connected, Home keeps YouTube Music content plus a compact `"Connect Spotify"` card.
+   - **0. Prerequisite:** `SpotifyAccountStore` is ONE shared instance owned by `AppModel`. Zero edits to guarded files (`SpotifyWebAuth`, `SpotifyWebLoginView`, `SpotifyOAuth`, `PlaybackController`, `OnlineStreamResourceLoader`, `YouTubeMusicClient`, `YouTubeAuth`, `GaplessPCMDecoder`).
+   - **1. Home source switch:** Compact `Spotify | YouTube Music | Mixed` switch at the top of Home (default `Spotify` when connected, `YouTube Music` when not; remembered in `UserDefaults`).
+     - **Spotify:** `Liked Songs` (with count), `Your Playlists`, `Made for you`, `Your Top Songs`, `Listening History` — each with `"See all"`.
+     - **YouTube Music:** Existing YouTube Home (`Featured`, `Recents`, shelves).
+     - **Mixed:** Interleaves Spotify shelves and YouTube shelves, Spotify first.
+   - **2. "Made for you":** Audited existing Pathfinder GraphQL (`libraryV3`, `fetchPlaylist`, `fetchLibraryTracks`) and REST queries — no Spotify Home / Made for You feed endpoint exists in the codebase. Derived via case-insensitive name matching on loaded playlists (`Daily Mix 1–6`, `Discover Weekly`, `Release Radar`, `On Repeat`, `Repeat Rewind`); hidden completely if none match.
+   - **3. Library tab (when connected):** Spotify section first (`Liked Songs`, `Playlists`, `Top Songs`, `History` as full lists) with Local Music underneath. **Explore** stays YouTube-only and unchanged.
+   - **4. Playback matching (new files wrapping existing search):**
+     - `SpotifyMatchCache`: Spotify track ID → YouTube `videoId`, in memory + size-capped disk file in `Caches`.
+     - `SpotifyTrackMatcher`: prefers duration within ~3 s + title/artist match; avoids `live`/`remix`/`sped up`/`slowed`/`cover` unless present in the Spotify title.
+     - `SpotifyQueueCoordinator`: queues Spotify list tracks in order, pre-matches the next 2 tracks while current plays, never falls back to YouTube radio unless the user taps `"Start radio"`, skips unmatchable tracks (logged via `AppLog` category `"Spotify-Match"`, no tokens, host only), and marks failed rows unavailable (greyed out visibly).
+   - **5. Loading & Header:** Lazy loading, shimmer skeletons, in-memory session cache, independent shelf loading & error recovery (`"Couldn't load, tap to retry"`, logged via `AppLog` category `"Spotify-UI"`). Green broadcast Spotify icon removed from Home header; profile icon stays as Accounts/Settings.
+   - **6. Previews & Tests:** `#Preview` mocks for connected, not-connected, loading, failed, and each source-switch state; offline unit tests covering shelf loading/independence, mix name matching, match cache, duration/variant result picking, and queue pre-matching order.
 4. **Phase 3 — Lyrics Engine + Expanded Lyrics View**
    - New files under `Sources/Lyrics/` only; zero edits to guarded playback/auth files (`YouTubeMusicClient` remains untouched).
    - `LyricsProvider` protocol with verified Android providers from `dabestakoh/ReChord`:

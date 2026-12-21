@@ -6,17 +6,21 @@ import UIKit
 
 private enum LibraryHubRoute: Hashable {
     case spotify
+    case spotifyCollection(SpotifyCollectionRoute)
+    case spotifyPlaylists([SpotifyPlaylistSummary])
     case localMusic
     case history
 }
 
 /// Library Hub matching upstream `dabestakoh/ReChord`'s `LibraryScreen.kt`:
-/// Display Large title, Apple Music–style link rows (Spotify, Local Music, Listening History),
-/// followed by on-device album shelves.
+/// When Spotify is connected, Spotify appears first (Liked Songs, Playlists, Top Songs, History),
+/// followed by Local Music and on-device album shelves.
 struct LibraryView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
     let spotify: SpotifyAccountStore
+    let spotifyFrontStore: SpotifyFrontScreenStore
+    let spotifyQueue: SpotifyQueueCoordinator
     let historyStore: ListeningHistoryStore
     let onOpenSettings: () -> Void
 
@@ -42,39 +46,149 @@ struct LibraryView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
 
-                    // Upstream LibraryLinkList rows
-                    VStack(spacing: 0) {
-                        libraryLinkRow(
-                            title: "Spotify",
-                            detail: spotify.isConnected ? (spotify.accountName ?? "Connected") : "Connect",
-                            icon: "dot.radiowaves.left.and.right",
-                            iconTint: ReChordTheme.spotifyGreen,
-                            accessibilityId: "library_link_spotify"
-                        ) {
+                    if spotify.isConnected {
+                        // Spotify section FIRST when connected (Liked Songs, Playlists, Top Songs, History)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Spotify")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.white)
+                                if let name = spotify.accountName, !name.isEmpty {
+                                    Text("· \(name)")
+                                        .font(.caption)
+                                        .foregroundStyle(ReChordTheme.secondaryText)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 20)
+
+                            VStack(spacing: 0) {
+                                libraryLinkRow(
+                                    title: "Liked Songs",
+                                    detail: spotifyCountDetail(spotifyFrontStore.likedSongsState, unit: "songs", fallback: "Saved"),
+                                    icon: "heart.fill",
+                                    iconTint: Color(red: 0.45, green: 0.35, blue: 0.96),
+                                    accessibilityId: "library_spotify_liked"
+                                ) {
+                                    pushedRoute = .spotifyCollection(.likedSongs)
+                                }
+                                linkDivider
+                                libraryLinkRow(
+                                    title: "Playlists",
+                                    detail: spotifyCountDetail(spotifyFrontStore.playlistsState, unit: "playlists", fallback: "All"),
+                                    icon: "music.note.list",
+                                    iconTint: ReChordTheme.spotifyGreen,
+                                    accessibilityId: "library_spotify_playlists"
+                                ) {
+                                    if let loaded = spotifyFrontStore.playlistsState.value, !loaded.isEmpty {
+                                        pushedRoute = .spotifyPlaylists(loaded)
+                                    } else {
+                                        pushedRoute = .spotify
+                                    }
+                                }
+                                linkDivider
+                                libraryLinkRow(
+                                    title: "Top Songs",
+                                    detail: spotifyCountDetail(spotifyFrontStore.topSongsState, unit: "songs", fallback: "Most played"),
+                                    icon: "chart.bar.fill",
+                                    iconTint: ReChordTheme.accentRed,
+                                    accessibilityId: "library_spotify_top"
+                                ) {
+                                    pushedRoute = .spotifyCollection(.topSongs)
+                                }
+                                linkDivider
+                                libraryLinkRow(
+                                    title: "History",
+                                    detail: spotifyCountDetail(spotifyFrontStore.listeningHistoryState, unit: "songs", fallback: "Recent"),
+                                    icon: "clock.arrow.circlepath",
+                                    iconTint: ReChordTheme.spotifyGreen,
+                                    accessibilityId: "library_spotify_history"
+                                ) {
+                                    pushedRoute = .spotifyCollection(.songsHistory)
+                                }
+                                linkDivider
+                                libraryLinkRow(
+                                    title: "Spotify Account & Import",
+                                    detail: spotify.accountName ?? "Connected",
+                                    icon: "dot.radiowaves.left.and.right",
+                                    iconTint: ReChordTheme.spotifyGreen,
+                                    accessibilityId: "library_link_spotify"
+                                ) {
+                                    pushedRoute = .spotify
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                        }
+
+                        // Local Music & On-Device section underneath Spotify
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("On This Device")
+                                .font(.title3.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20)
+
+                            VStack(spacing: 0) {
+                                libraryLinkRow(
+                                    title: "Local Music",
+                                    detail: libraryStore.tracks.isEmpty ? "Import files" : "\(libraryStore.tracks.count) tracks",
+                                    icon: "folder.fill",
+                                    iconTint: .white,
+                                    accessibilityId: "library_link_local"
+                                ) {
+                                    pushedRoute = .localMusic
+                                }
+                                linkDivider
+                                libraryLinkRow(
+                                    title: "On-Device History",
+                                    detail: historyStore.entries.isEmpty ? "Empty" : "\(historyStore.entries.count) songs",
+                                    icon: "clock",
+                                    iconTint: .white,
+                                    accessibilityId: "library_link_history"
+                                ) {
+                                    pushedRoute = .history
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                        }
+                    } else {
+                        ConnectSpotifyBannerCard {
                             pushedRoute = .spotify
                         }
-                        linkDivider
-                        libraryLinkRow(
-                            title: "Local Music",
-                            detail: libraryStore.tracks.isEmpty ? "Import files" : "\(libraryStore.tracks.count) tracks",
-                            icon: "folder.fill",
-                            iconTint: .white,
-                            accessibilityId: "library_link_local"
-                        ) {
-                            pushedRoute = .localMusic
+
+                        // Upstream LibraryLinkList rows
+                        VStack(spacing: 0) {
+                            libraryLinkRow(
+                                title: "Spotify",
+                                detail: "Connect",
+                                icon: "dot.radiowaves.left.and.right",
+                                iconTint: ReChordTheme.spotifyGreen,
+                                accessibilityId: "library_link_spotify"
+                            ) {
+                                pushedRoute = .spotify
+                            }
+                            linkDivider
+                            libraryLinkRow(
+                                title: "Local Music",
+                                detail: libraryStore.tracks.isEmpty ? "Import files" : "\(libraryStore.tracks.count) tracks",
+                                icon: "folder.fill",
+                                iconTint: .white,
+                                accessibilityId: "library_link_local"
+                            ) {
+                                pushedRoute = .localMusic
+                            }
+                            linkDivider
+                            libraryLinkRow(
+                                title: "Listening History",
+                                detail: historyStore.entries.isEmpty ? "Empty" : "\(historyStore.entries.count) songs",
+                                icon: "clock.arrow.circlepath",
+                                iconTint: .white,
+                                accessibilityId: "library_link_history"
+                            ) {
+                                pushedRoute = .history
+                            }
                         }
-                        linkDivider
-                        libraryLinkRow(
-                            title: "Listening History",
-                            detail: historyStore.entries.isEmpty ? "Empty" : "\(historyStore.entries.count) songs",
-                            icon: "clock.arrow.circlepath",
-                            iconTint: .white,
-                            accessibilityId: "library_link_history"
-                        ) {
-                            pushedRoute = .history
-                        }
+                        .padding(.horizontal, 20)
                     }
-                    .padding(.horizontal, 20)
 
                     // On-Device Albums preview shelf (if user has imported local music)
                     if !libraryStore.albums.isEmpty {
@@ -172,7 +286,25 @@ struct LibraryView: View {
                     SpotifyLibraryView(
                         spotify: spotify,
                         historyStore: historyStore,
-                        playback: playback
+                        playback: playback,
+                        spotifyQueue: spotifyQueue
+                    )
+                case .spotifyCollection(let collectionRoute):
+                    SpotifyCollectionDetailView(
+                        route: collectionRoute,
+                        spotify: spotify,
+                        historyStore: historyStore,
+                        playback: playback,
+                        spotifyQueue: spotifyQueue
+                    )
+                case .spotifyPlaylists(let playlists):
+                    SpotifyPlaylistsListView(
+                        title: "Playlists",
+                        playlists: playlists,
+                        spotify: spotify,
+                        historyStore: historyStore,
+                        playback: playback,
+                        spotifyQueue: spotifyQueue
                     )
                 case .localMusic:
                     LocalMusicView(libraryStore: libraryStore, playback: playback)
@@ -184,6 +316,26 @@ struct LibraryView: View {
                     )
                 }
             }
+            .task(id: spotify.isConnected) {
+                await spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected)
+            }
+        }
+    }
+
+    private func spotifyCountDetail<Item: Equatable>(
+        _ state: ShelfLoadState<[Item]>,
+        unit: String,
+        fallback: String
+    ) -> String {
+        switch state {
+        case .loaded(let items):
+            return "\(items.count) \(unit)"
+        case .loading:
+            return "Loading…"
+        case .failed:
+            return "Tap to open"
+        case .idle:
+            return fallback
         }
     }
 

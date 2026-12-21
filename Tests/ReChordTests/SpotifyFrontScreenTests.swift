@@ -1,0 +1,385 @@
+// ReChord for iOS/iPadOS — GNU GPL-3.0
+// See LICENSE and NOTICE for full license text and upstream credits.
+
+import Foundation
+import XCTest
+@testable import ReChord
+
+// MARK: - Test Doubles (No Live Network)
+
+@MainActor
+private final class MockSpotifyShelfDataSource: SpotifyShelfDataSource {
+    var likedResult: Result<[SpotifyTrackReference], Error> = .success([])
+    var playlistsResult: Result<[SpotifyPlaylistSummary], Error> = .success([])
+    var topResult: Result<[SpotifyTrackReference], Error> = .success([])
+    var historyResult: Result<[SpotifyTrackReference], Error> = .success([])
+
+    var likedCallCount = 0
+    var playlistsCallCount = 0
+    var topCallCount = 0
+    var historyCallCount = 0
+
+    func fetchLikedTracks() async throws -> [SpotifyTrackReference] {
+        likedCallCount += 1
+        return try likedResult.get()
+    }
+
+    func fetchPlaylists() async throws -> [SpotifyPlaylistSummary] {
+        playlistsCallCount += 1
+        return try playlistsResult.get()
+    }
+
+    func fetchTopTracks() async throws -> [SpotifyTrackReference] {
+        topCallCount += 1
+        return try topResult.get()
+    }
+
+    func fetchRecentlyPlayed() async throws -> [SpotifyTrackReference] {
+        historyCallCount += 1
+        return try historyResult.get()
+    }
+}
+
+private final class MockYouTubeSearchProvider: YouTubeSearchProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responses: [String: [Track]]
+    private var queriedList: [String] = []
+
+    init(responses: [String: [Track]] = [:]) {
+        self.responses = responses
+    }
+
+    var recordedQueries: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return queriedList
+    }
+
+    func searchSongs(query: String) async throws -> [Track] {
+        lock.lock()
+        queriedList.append(query)
+        let result = responses[query] ?? []
+        lock.unlock()
+        return result
+    }
+}
+
+@MainActor
+private final class MockPlaybackSink: SpotifyPlaybackSink {
+    var queue = PlaybackQueue()
+    var playCalls: [[Track]] = []
+    var radioCalls: [Track] = []
+
+    var activeTracks: [Track] { queue.activeTracks }
+    var currentIndex: Int? { queue.currentIndex }
+    var currentTrack: Track? { queue.currentTrack }
+
+    func play(tracks: [Track], startingAt index: Int) {
+        playCalls.append(tracks)
+        queue.setQueue(tracks, startAt: index)
+    }
+
+    func enqueueNext(_ track: Track) {
+        queue.enqueueNext(track)
+    }
+
+    func removeFromQueue(at index: Int) {
+        queue.remove(at: index)
+    }
+
+    func playOnlineTrackWithRadio(_ track: Track) {
+        radioCalls.append(track)
+        queue.setQueue([track], startAt: 0)
+    }
+
+    func advanceToNextTrack() {
+        if let next = queue.nextTrackIndex(forAutoAdvance: true) {
+            queue.select(index: next)
+        }
+    }
+}
+
+private func makeYouTubeTrack(
+    videoId: String,
+    title: String,
+    artist: String = "Artist",
+    duration: Double = 200
+) -> Track {
+    Track(
+        relativePath: "ytm://\(videoId)",
+        fileName: "\(videoId).m4a",
+        format: .m4a,
+        title: title,
+        artist: artist,
+        album: "YouTube Music",
+        durationSeconds: duration,
+        youtubeVideoId: videoId
+    )
+}
+
+// MARK: - Unit Tests
+
+final class SpotifyFrontScreenTests: XCTestCase {
+
+    // MARK: 1. Shelf Loading, Caching & Independence
+
+    @MainActor
+    func testShelvesLoadIndependentlyAndCacheAcrossSession() async {
+        let suiteName = "rechord.test.shelves.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let mock = MockSpotifyShelfDataSource()
+        mock.likedResult = .success([
+            SpotifyTrackReference(id: "lk-1", title: "Midnight City", artist: "M83", durationSeconds: 243),
+            SpotifyTrackReference(id: "lk-2", title: "Nights", artist: "Frank Ocean", durationSeconds: 307),
+        ])
+        mock.playlistsResult = .success([
+            SpotifyPlaylistSummary(id: "pl-1", name: "Daily Mix 2", trackCount: 50, owner: "Spotify"),
+            SpotifyPlaylistSummary(id: "pl-2", name: "Gym", trackCount: 20, owner: "Me"),
+        ])
+        mock.topResult = .failure(SpotifyAccountError.http(status: 403, message: "Forbidden"))
+        mock.historyResult = .success([
+            SpotifyTrackReference(id: "hi-1", title: "Dreams", artist: "Fleetwood Mac", durationSeconds: 257),
+        ])
+
+        let store = SpotifyFrontScreenStore(dataSource: mock, defaults: defaults)
+        await store.loadAllIfNeeded(isConnected: true)
+
+        // Independent loading: topSongs failed while liked, playlists, and history succeeded.
+        XCTAssertEqual(store.likedSongsState.value?.count, 2)
+        XCTAssertEqual(store.playlistsState.value?.count, 2)
+        XCTAssertEqual(store.listeningHistoryState.value?.count, 1)
+        XCTAssertEqual(store.topSongsState.errorMessage, "Couldn't load, tap to retry")
+
+        // In-memory session cache: second call does not re-fetch already-loaded shelves.
+        await store.loadAllIfNeeded(isConnected: true)
+        XCTAssertEqual(mock.likedCallCount, 1)
+        XCTAssertEqual(mock.playlistsCallCount, 1)
+        XCTAssertEqual(mock.historyCallCount, 1)
+        // Failed shelf is allowed to retry on reload.
+        XCTAssertEqual(mock.topCallCount, 2)
+
+        // Retry after recovery succeeds cleanly.
+        mock.topResult = .success([
+            SpotifyTrackReference(id: "tp-1", title: "Digital Love", artist: "Daft Punk", durationSeconds: 301),
+        ])
+        await store.loadTopSongs(force: true)
+        XCTAssertEqual(store.topSongsState.value?.count, 1)
+
+        // Disconnect clears session cache.
+        await store.loadAllIfNeeded(isConnected: false)
+        XCTAssertEqual(store.likedSongsState, .idle)
+        XCTAssertEqual(store.playlistsState, .idle)
+    }
+
+    // MARK: 2. Home Source Switch & Mixed Interleaving
+
+    @MainActor
+    func testHomeSourceDefaultsAndPersistence() {
+        let suiteName = "rechord.test.source.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SpotifyFrontScreenStore(dataSource: MockSpotifyShelfDataSource(), defaults: defaults)
+
+        // Default = Spotify when connected, YouTube Music when not connected.
+        XCTAssertEqual(store.effectiveHomeSource(isConnected: false), .youtubeMusic)
+        XCTAssertEqual(store.effectiveHomeSource(isConnected: true), .spotify)
+
+        // Remember last choice in UserDefaults.
+        store.setHomeSource(.mixed)
+        XCTAssertEqual(store.effectiveHomeSource(isConnected: true), .mixed)
+        XCTAssertEqual(store.effectiveHomeSource(isConnected: false), .youtubeMusic)
+
+        // Reloading a new store reads persisted choice.
+        let reloaded = SpotifyFrontScreenStore(dataSource: MockSpotifyShelfDataSource(), defaults: defaults)
+        XCTAssertEqual(reloaded.effectiveHomeSource(isConnected: true), .mixed)
+    }
+
+    func testMixedInterleavingStartsWithSpotify() {
+        let spotifyShelves: [SpotifyShelfKind] = [.likedSongs, .yourPlaylists, .yourTopSongs]
+        let youtubeIds = ["yt-1", "yt-2"]
+
+        let slots = SpotifyFrontScreenStore.interleave(
+            spotifyShelves: spotifyShelves,
+            youtubeShelfIds: youtubeIds
+        )
+        XCTAssertEqual(slots, [
+            .spotify(.likedSongs),
+            .youtube("yt-1"),
+            .spotify(.yourPlaylists),
+            .youtube("yt-2"),
+            .spotify(.yourTopSongs),
+        ])
+    }
+
+    // MARK: 3. "Made for you" Name Matching
+
+    @MainActor
+    func testMadeForYouMixNameMatchingAndVisibility() async {
+        let suiteName = "rechord.test.mixes.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertTrue(SpotifyMixMatcher.isMadeForYouMixName("Daily Mix 1"))
+        XCTAssertTrue(SpotifyMixMatcher.isMadeForYouMixName("daily mix 6"))
+        XCTAssertTrue(SpotifyMixMatcher.isMadeForYouMixName("  DISCOVER WEEKLY "))
+        XCTAssertTrue(SpotifyMixMatcher.isMadeForYouMixName("Release Radar"))
+        XCTAssertTrue(SpotifyMixMatcher.isMadeForYouMixName("on repeat"))
+        XCTAssertTrue(SpotifyMixMatcher.isMadeForYouMixName("Repeat Rewind"))
+        XCTAssertFalse(SpotifyMixMatcher.isMadeForYouMixName("Daily Mix 7"))
+        XCTAssertFalse(SpotifyMixMatcher.isMadeForYouMixName("My Daily Mixtape"))
+        XCTAssertFalse(SpotifyMixMatcher.isMadeForYouMixName("Discover Weekly Archive"))
+
+        // Shelf hidden when no playlists match
+        let mock = MockSpotifyShelfDataSource()
+        mock.playlistsResult = .success([
+            SpotifyPlaylistSummary(id: "p1", name: "Road Trip", trackCount: 25),
+        ])
+        let store = SpotifyFrontScreenStore(dataSource: mock, defaults: defaults)
+        await store.loadPlaylists(force: true)
+        XCTAssertTrue(store.madeForYouPlaylists.isEmpty)
+        XCTAssertEqual(
+            store.visibleSpotifyShelves,
+            [.likedSongs, .yourPlaylists, .yourTopSongs, .listeningHistory]
+        )
+
+        // Shelf appears right after Your Playlists when a mix matches
+        mock.playlistsResult = .success([
+            SpotifyPlaylistSummary(id: "p1", name: "Road Trip", trackCount: 25),
+            SpotifyPlaylistSummary(id: "p2", name: "discover weekly", trackCount: 30),
+            SpotifyPlaylistSummary(id: "p3", name: "On Repeat", trackCount: 30),
+        ])
+        await store.loadPlaylists(force: true)
+        XCTAssertEqual(store.madeForYouPlaylists.map(\.id), ["p2", "p3"])
+        XCTAssertEqual(
+            store.visibleSpotifyShelves,
+            [.likedSongs, .yourPlaylists, .madeForYou, .yourTopSongs, .listeningHistory]
+        )
+    }
+
+    // MARK: 4. SpotifyMatchCache (Memory + Disk + Size Cap)
+
+    func testMatchCachePersistsAndEnforcesCaps() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord-cache-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("cache.json")
+
+        let cache = SpotifyMatchCache(cacheFileURL: fileURL, maxEntries: 2, maxBytes: 4_096)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let t1 = Date(timeIntervalSince1970: 2_000)
+        let t2 = Date(timeIntervalSince1970: 3_000)
+
+        cache.store(SpotifyMatchedTrackEntry(spotifyTrackId: "sp-1", videoId: "vid1", title: "One", artist: "A", cachedAt: t0))
+        cache.store(SpotifyMatchedTrackEntry(spotifyTrackId: "sp-2", videoId: "vid2", title: "Two", artist: "B", cachedAt: t1))
+        cache.store(SpotifyMatchedTrackEntry(spotifyTrackId: "sp-3", videoId: "vid3", title: "Three", artist: "C", cachedAt: t2))
+
+        // Oldest entry ("sp-1") evicted by maxEntries == 2
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertNil(cache.videoId(for: "sp-1"))
+        XCTAssertEqual(cache.videoId(for: "sp-2"), "vid2")
+        XCTAssertEqual(cache.videoId(for: "sp-3"), "vid3")
+
+        // Reloading from disk recovers the cached entries
+        let reloaded = SpotifyMatchCache(cacheFileURL: fileURL, maxEntries: 10, maxBytes: 4_096)
+        XCTAssertEqual(reloaded.videoId(for: "sp-2"), "vid2")
+        XCTAssertEqual(reloaded.videoId(for: "sp-3"), "vid3")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    // MARK: 5. Duration-Based & Variant-Avoiding Result Picking
+
+    func testMatcherPrefersDurationWithinThreeSecondsAndAvoidsVariants() async {
+        let ref = SpotifyTrackReference(
+            id: "sp-track-1",
+            title: "Blinding Lights",
+            artist: "The Weeknd",
+            durationSeconds: 200
+        )
+
+        let candidates = [
+            makeYouTubeTrack(videoId: "vid-live", title: "Blinding Lights (Live)", artist: "The Weeknd", duration: 201),
+            makeYouTubeTrack(videoId: "vid-sped", title: "Blinding Lights (Sped Up)", artist: "The Weeknd", duration: 170),
+            makeYouTubeTrack(videoId: "vid-remix", title: "Blinding Lights Remix", artist: "The Weeknd", duration: 200),
+            makeYouTubeTrack(videoId: "vid-long", title: "Blinding Lights", artist: "The Weeknd", duration: 260),
+            makeYouTubeTrack(videoId: "vid-exact", title: "Blinding Lights", artist: "The Weeknd", duration: 202),
+        ]
+
+        let picked = SpotifyTrackMatcher.pickBestCandidate(for: ref, from: candidates)
+        XCTAssertEqual(picked?.youtubeVideoId, "vid-exact")
+
+        // Allows "Live" when the Spotify title itself asks for Live
+        let liveRef = SpotifyTrackReference(
+            id: "sp-live-1",
+            title: "Hotel California (Live)",
+            artist: "Eagles",
+            durationSeconds: 432
+        )
+        let liveCandidates = [
+            makeYouTubeTrack(videoId: "vid-studio", title: "Hotel California", artist: "Eagles", duration: 391),
+            makeYouTubeTrack(videoId: "vid-live-ok", title: "Hotel California (Live)", artist: "Eagles", duration: 431),
+        ]
+        let pickedLive = SpotifyTrackMatcher.pickBestCandidate(for: liveRef, from: liveCandidates)
+        XCTAssertEqual(pickedLive?.youtubeVideoId, "vid-live-ok")
+
+        // Word-boundary check: "live" does not falsely match "Alive"
+        XCTAssertFalse(SpotifyTrackMatcher.containsVariantKeyword("live", in: "Stayin' Alive"))
+        XCTAssertTrue(SpotifyTrackMatcher.containsVariantKeyword("live", in: "Stayin' Alive (Live)"))
+
+        // Cache hit avoids redundant YouTube search
+        let cache = SpotifyMatchCache(cacheFileURL: nil)
+        let provider = MockYouTubeSearchProvider(responses: [ref.searchQuery: candidates])
+        let matcher = SpotifyTrackMatcher(cache: cache, searchProvider: provider)
+
+        let first = await matcher.match(ref)
+        let second = await matcher.match(ref)
+        XCTAssertEqual(first?.youtubeVideoId, "vid-exact")
+        XCTAssertEqual(second?.youtubeVideoId, "vid-exact")
+        XCTAssertEqual(provider.recordedQueries.count, 1)
+    }
+
+    // MARK: 6. Queue Pre-Matching Order, Skipping Unavailable & Explicit Radio
+
+    @MainActor
+    func testQueueCoordinatorOrdersPrematchingAndSkipsUnavailable() async {
+        let tA = SpotifyTrackReference(id: "id-A", title: "Track A", artist: "Band", durationSeconds: 180)
+        let tB = SpotifyTrackReference(id: "id-B", title: "Track B", artist: "Band", durationSeconds: 190)
+        let tC = SpotifyTrackReference(id: "id-C", title: "Track C", artist: "Band", durationSeconds: 200)
+        let tD = SpotifyTrackReference(id: "id-D", title: "Track D", artist: "Band", durationSeconds: 210)
+        let tE = SpotifyTrackReference(id: "id-E", title: "Track E", artist: "Band", durationSeconds: 220)
+
+        // Track B has NO YouTube match (unavailable).
+        let provider = MockYouTubeSearchProvider(responses: [
+            tA.searchQuery: [makeYouTubeTrack(videoId: "vidA", title: "Track A", artist: "Band", duration: 180)],
+            tB.searchQuery: [],
+            tC.searchQuery: [makeYouTubeTrack(videoId: "vidC", title: "Track C", artist: "Band", duration: 200)],
+            tD.searchQuery: [makeYouTubeTrack(videoId: "vidD", title: "Track D", artist: "Band", duration: 210)],
+            tE.searchQuery: [makeYouTubeTrack(videoId: "vidE", title: "Track E", artist: "Band", duration: 220)],
+        ])
+        let matcher = SpotifyTrackMatcher(cache: SpotifyMatchCache(cacheFileURL: nil), searchProvider: provider)
+        let coordinator = SpotifyQueueCoordinator(matcher: matcher, prematchLookahead: 2)
+        let sink = MockPlaybackSink()
+
+        await coordinator.playList([tA, tB, tC, tD, tE], startingAt: 0, shuffle: false, sink: sink)
+
+        // 1. Never falls back to YouTube radio automatically
+        XCTAssertTrue(sink.radioCalls.isEmpty)
+        // 2. Track B is marked unavailable and skipped; queue has [A, C, D] in exact order (lookahead = 2)
+        XCTAssertTrue(coordinator.isUnavailable("id-B"))
+        XCTAssertEqual(sink.activeTracks.compactMap(\.youtubeVideoId), ["vidA", "vidC", "vidD"])
+        // 3. Track E was NOT matched yet (only next 2 pre-matched)
+        XCTAssertFalse(provider.recordedQueries.contains(tE.searchQuery))
+
+        // 4. Advancing playback to Track C triggers pre-matching Track E in exact order -> [A, C, D, E]
+        sink.advanceToNextTrack()
+        XCTAssertEqual(sink.currentTrack?.youtubeVideoId, "vidC")
+        await coordinator.prematchAheadIfNeeded(sink: sink)
+        XCTAssertEqual(sink.activeTracks.compactMap(\.youtubeVideoId), ["vidA", "vidC", "vidD", "vidE"])
+
+        // 5. Explicit "Start radio" uses playOnlineTrackWithRadio
+        await coordinator.startRadio(for: tA, sink: sink)
+        XCTAssertEqual(sink.radioCalls.map(\.youtubeVideoId), ["vidA"])
+    }
+}

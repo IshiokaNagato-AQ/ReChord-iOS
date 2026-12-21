@@ -20,7 +20,9 @@ struct SpotifyLibraryView: View {
     let spotify: SpotifyAccountStore
     let historyStore: ListeningHistoryStore
     let playback: PlaybackController
+    var spotifyQueue: SpotifyQueueCoordinator? = nil
 
+    @State private var fallbackQueue = SpotifyQueueCoordinator()
     @State private var playlists: [SpotifyPlaylistSummary] = []
     @State private var recentPlaylists: [SpotifyPlaylistSummary] = []
     @State private var isLoadingPlaylists = false
@@ -54,7 +56,8 @@ struct SpotifyLibraryView: View {
                 route: route,
                 spotify: spotify,
                 historyStore: historyStore,
-                playback: playback
+                playback: playback,
+                spotifyQueue: spotifyQueue ?? fallbackQueue
             )
         }
         .toolbar {
@@ -529,14 +532,18 @@ struct SpotifyCollectionDetailView: View {
     let spotify: SpotifyAccountStore
     let historyStore: ListeningHistoryStore
     let playback: PlaybackController
+    var spotifyQueue: SpotifyQueueCoordinator? = nil
 
+    @State private var fallbackQueue = SpotifyQueueCoordinator()
     @State private var tracks: [SpotifyTrackReference] = []
     @State private var fallbackLocalTracks: [Track] = []
     @State private var isLoading = false
     @State private var sourceCaption: String?
     @State private var errorMessage: String?
-    @State private var isStartingPlayback = false
-    @State private var backgroundMatchTask: Task<Void, Never>?
+
+    private var activeQueue: SpotifyQueueCoordinator {
+        spotifyQueue ?? fallbackQueue
+    }
 
     private var titleText: String {
         switch route {
@@ -612,18 +619,27 @@ struct SpotifyCollectionDetailView: View {
                 } else if !tracks.isEmpty {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, ref in
+                            let unavailable = activeQueue.isUnavailable(ref.id)
+                            let isMatching = activeQueue.matchingTrackId == ref.id
                             Button {
                                 startPlayback(from: tracks, startingAt: index, shuffle: false)
                             } label: {
                                 HStack(spacing: 12) {
-                                    ArtworkView(image: nil, remoteURL: ref.imageURL, cornerRadius: 8)
-                                        .frame(width: 48, height: 48)
+                                    ZStack {
+                                        ArtworkView(image: nil, remoteURL: ref.imageURL, cornerRadius: 8)
+                                            .frame(width: 48, height: 48)
+                                        if isMatching {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(.black.opacity(0.45))
+                                            ProgressView().controlSize(.small).tint(.white)
+                                        }
+                                    }
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(ref.title)
                                             .font(.body)
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(unavailable ? ReChordTheme.secondaryText : .white)
                                             .lineLimit(1)
-                                        Text(ref.artist.isEmpty ? "Spotify" : ref.artist)
+                                        Text(unavailable ? "Unavailable on YouTube Music" : (ref.artist.isEmpty ? "Spotify" : ref.artist))
                                             .font(.caption)
                                             .foregroundStyle(ReChordTheme.secondaryText)
                                             .lineLimit(1)
@@ -637,9 +653,20 @@ struct SpotifyCollectionDetailView: View {
                                 }
                                 .padding(.horizontal, 20)
                                 .padding(.vertical, 8)
+                                .opacity(unavailable ? 0.45 : 1.0)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button {
+                                    Task {
+                                        let sink = PlaybackControllerSink(playback: playback)
+                                        await activeQueue.startRadio(for: ref, sink: sink)
+                                    }
+                                } label: {
+                                    Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
+                                }
+                            }
                         }
                     }
                 } else {
@@ -667,9 +694,6 @@ struct SpotifyCollectionDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await loadTracks()
-        }
-        .onDisappear {
-            backgroundMatchTask?.cancel()
         }
     }
 
@@ -701,7 +725,7 @@ struct SpotifyCollectionDetailView: View {
                     playCollection(shuffle: false)
                 } label: {
                     HStack(spacing: 6) {
-                        if isStartingPlayback {
+                        if activeQueue.isStartingPlayback {
                             ProgressView().controlSize(.small).tint(.black)
                         } else {
                             Image(systemName: "play.fill")
@@ -715,7 +739,7 @@ struct SpotifyCollectionDetailView: View {
                     .background(Color.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(totalCount == 0 || isStartingPlayback)
+                .disabled(totalCount == 0 || activeQueue.isStartingPlayback)
 
                 Button {
                     playCollection(shuffle: true)
@@ -732,13 +756,13 @@ struct SpotifyCollectionDetailView: View {
                     .overlay(Capsule().stroke(ReChordTheme.outline, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .disabled(totalCount == 0 || isStartingPlayback)
+                .disabled(totalCount == 0 || activeQueue.isStartingPlayback)
             }
             .padding(.horizontal, 20)
             .padding(.top, 4)
 
-            if let errorMessage, totalCount > 0 {
-                Text(errorMessage)
+            if let displayError = activeQueue.lastErrorMessage ?? errorMessage, totalCount > 0 {
+                Text(displayError)
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 20)
@@ -799,88 +823,21 @@ struct SpotifyCollectionDetailView: View {
 
     private func playCollection(shuffle: Bool) {
         if !tracks.isEmpty {
-            let ordered = shuffle ? tracks.shuffled() : tracks
-            startPlayback(from: ordered, startingAt: 0, shuffle: false)
+            startPlayback(from: tracks, startingAt: 0, shuffle: shuffle)
         } else if !fallbackLocalTracks.isEmpty {
             let ordered = shuffle ? fallbackLocalTracks.shuffled() : fallbackLocalTracks
             playback.play(tracks: ordered, startingAt: 0)
         }
     }
 
-    /// Starts the tapped track immediately, then matches up to 40 following tracks in parallel
-    /// (up to 6 concurrent lookups, matching upstream ReChord's `MATCH_PARALLELISM = 6`).
+    /// Plays the tapped Spotify list in exact order via `SpotifyQueueCoordinator` (pre-matching the
+    /// next 2 tracks while current plays; never falls back to YouTube radio unless user taps "Start radio").
     private func startPlayback(from list: [SpotifyTrackReference], startingAt index: Int, shuffle: Bool) {
         guard list.indices.contains(index) else { return }
-        backgroundMatchTask?.cancel()
-        isStartingPlayback = true
         errorMessage = nil
-
-        let chosen = list[index]
-        let remaining = Array(list.dropFirst(index + 1).prefix(24))
-        let tail = shuffle ? remaining.shuffled() : remaining
-
-        backgroundMatchTask = Task {
-            do {
-                let firstMatches = try await YouTubeMusicClient.shared.searchSongs(query: chosen.searchQuery)
-                guard !Task.isCancelled else { return }
-                guard let firstTrack = firstMatches.first else {
-                    await MainActor.run {
-                        isStartingPlayback = false
-                        errorMessage = "No YouTube Music match found for \"\(chosen.title)\"."
-                    }
-                    return
-                }
-
-                await MainActor.run {
-                    isStartingPlayback = false
-                    if tail.isEmpty {
-                        playback.playOnlineTrackWithRadio(firstTrack)
-                    } else {
-                        playback.play(tracks: [firstTrack], startingAt: 0)
-                    }
-                }
-
-                // Resolve remaining tracks in bounded parallel batches of 6, then enqueue in exact order.
-                let batchSize = 6
-                var cursor = 0
-                var allMatched: [Track] = []
-                while cursor < tail.count, !Task.isCancelled {
-                    let end = min(cursor + batchSize, tail.count)
-                    let slice = Array(tail[cursor..<end])
-                    cursor = end
-
-                    let matchedBatch = await withTaskGroup(of: (Int, Track?).self) { group in
-                        for (offset, ref) in slice.enumerated() {
-                            group.addTask {
-                                let found = (try? await YouTubeMusicClient.shared.searchSongs(query: ref.searchQuery))?.first
-                                return (offset, found)
-                            }
-                        }
-                        var ordered: [(Int, Track)] = []
-                        for await (offset, maybeTrack) in group {
-                            if let track = maybeTrack {
-                                ordered.append((offset, track))
-                            }
-                        }
-                        return ordered.sorted { $0.0 < $1.0 }.map(\.1)
-                    }
-
-                    allMatched.append(contentsOf: matchedBatch)
-                }
-
-                guard !Task.isCancelled, !allMatched.isEmpty else { return }
-                await MainActor.run {
-                    for track in allMatched.reversed() {
-                        playback.enqueueNext(track)
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    isStartingPlayback = false
-                    errorMessage = error.localizedDescription
-                }
-            }
+        Task {
+            let sink = PlaybackControllerSink(playback: playback)
+            await activeQueue.playList(list, startingAt: index, shuffle: shuffle, sink: sink)
         }
     }
 }

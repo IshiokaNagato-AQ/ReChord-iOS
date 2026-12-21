@@ -9,13 +9,15 @@ struct HomeFeedView: View {
     let playback: PlaybackController
     let libraryStore: LibraryStore
     let spotify: SpotifyAccountStore
+    let spotifyFrontStore: SpotifyFrontScreenStore
+    let spotifyQueue: SpotifyQueueCoordinator
     let historyStore: ListeningHistoryStore
     let onOpenSettings: () -> Void
 
     @State private var shelves: [MusicShelf] = []
     @State private var isLoading = false
     @State private var loadError: String?
-    @State private var showingSpotifyDestination = false
+    @State private var spotifyDestination: SpotifyFrontDestination?
 
     private var featuredTracks: [Track] {
         var picks: [Track] = []
@@ -41,80 +43,214 @@ struct HomeFeedView: View {
     }
 
     var body: some View {
+        let activeSource = spotifyFrontStore.effectiveHomeSource(isConnected: spotify.isConnected)
+
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
                     topBar
 
-                    if isLoading && shelves.isEmpty {
-                        HStack {
-                            Spacer()
-                            VStack(spacing: 10) {
-                                ProgressView().tint(.white)
-                                Text("Loading YouTube Music…")
-                                    .font(.caption)
-                                    .foregroundStyle(ReChordTheme.secondaryText)
-                            }
-                            .padding(.vertical, 60)
-                            Spacer()
+                    if spotify.isConnected {
+                        HomeSourceSwitchBar(selection: activeSource) { chosen in
+                            spotifyFrontStore.setHomeSource(chosen)
                         }
-                    } else if let loadError, shelves.isEmpty {
-                        VStack(spacing: 12) {
-                            Image(systemName: "wifi.exclamationmark")
-                                .font(.largeTitle)
-                                .foregroundStyle(ReChordTheme.secondaryText)
-                            Text("Could Not Load Feed")
-                                .font(.headline)
-                                .foregroundStyle(.white)
-                            Text(loadError)
-                                .font(.caption)
-                                .foregroundStyle(ReChordTheme.secondaryText)
-                                .multilineTextAlignment(.center)
-                            Button("Try Again") {
-                                Task { await loadHome() }
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .background(Color.white, in: Capsule())
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 48)
-                        .padding(.horizontal, 24)
                     } else {
-                        if !featuredTracks.isEmpty {
-                            featuredSection
+                        ConnectSpotifyBannerCard {
+                            spotifyDestination = .connect
                         }
+                    }
 
-                        if !recentColumnTracks.isEmpty {
-                            recentsSection
+                    switch activeSource {
+                    case .spotify:
+                        ForEach(spotifyFrontStore.visibleSpotifyShelves) { kind in
+                            SpotifyHomeShelfSection(
+                                kind: kind,
+                                frontStore: spotifyFrontStore,
+                                spotifyQueue: spotifyQueue,
+                                playback: playback,
+                                onSeeAll: { spotifyDestination = $0 }
+                            )
                         }
-
-                        ForEach(shelves) { shelf in
-                            shelfCarousel(shelf)
-                        }
+                    case .youtubeMusic:
+                        youtubeHomeContent
+                    case .mixed:
+                        mixedHomeContent
                     }
                 }
                 .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
             }
             .background(ReChordTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(isPresented: $showingSpotifyDestination) {
-                SpotifyLibraryView(
-                    spotify: spotify,
-                    historyStore: historyStore,
-                    playback: playback
-                )
-            }
-            .refreshable {
-                await loadHome()
-            }
-            .task {
-                if shelves.isEmpty {
-                    await loadHome()
+            .navigationDestination(item: $spotifyDestination) { destination in
+                switch destination {
+                case .connect:
+                    SpotifyLibraryView(
+                        spotify: spotify,
+                        historyStore: historyStore,
+                        playback: playback,
+                        spotifyQueue: spotifyQueue
+                    )
+                case .collection(let route):
+                    SpotifyCollectionDetailView(
+                        route: route,
+                        spotify: spotify,
+                        historyStore: historyStore,
+                        playback: playback,
+                        spotifyQueue: spotifyQueue
+                    )
+                case .allPlaylists(let title, let playlists):
+                    SpotifyPlaylistsListView(
+                        title: title,
+                        playlists: playlists,
+                        spotify: spotify,
+                        historyStore: historyStore,
+                        playback: playback,
+                        spotifyQueue: spotifyQueue
+                    )
                 }
             }
+            .refreshable {
+                await refreshActiveContent(for: activeSource)
+            }
+            .task(id: "\(spotify.isConnected)-\(activeSource.rawValue)") {
+                await loadActiveContentIfNeeded(for: activeSource)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var youtubeHomeContent: some View {
+        if isLoading && shelves.isEmpty {
+            HStack {
+                Spacer()
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text("Loading YouTube Music…")
+                        .font(.caption)
+                        .foregroundStyle(ReChordTheme.secondaryText)
+                }
+                .padding(.vertical, 60)
+                Spacer()
+            }
+        } else if let loadError, shelves.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.largeTitle)
+                    .foregroundStyle(ReChordTheme.secondaryText)
+                Text("Could Not Load Feed")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Text(loadError)
+                    .font(.caption)
+                    .foregroundStyle(ReChordTheme.secondaryText)
+                    .multilineTextAlignment(.center)
+                Button("Try Again") {
+                    Task { await loadHome() }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .background(Color.white, in: Capsule())
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 48)
+            .padding(.horizontal, 24)
+        } else {
+            if !featuredTracks.isEmpty {
+                featuredSection
+            }
+
+            if !recentColumnTracks.isEmpty {
+                recentsSection
+            }
+
+            ForEach(shelves) { shelf in
+                shelfCarousel(shelf)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mixedHomeContent: some View {
+        let slots = SpotifyFrontScreenStore.interleave(
+            spotifyShelves: spotifyFrontStore.visibleSpotifyShelves,
+            youtubeShelfIds: shelves.map(\.id)
+        )
+        let ytById = Dictionary(uniqueKeysWithValues: shelves.map { ($0.id, $0) })
+
+        ForEach(slots) { slot in
+            switch slot {
+            case .spotify(let kind):
+                SpotifyHomeShelfSection(
+                    kind: kind,
+                    frontStore: spotifyFrontStore,
+                    spotifyQueue: spotifyQueue,
+                    playback: playback,
+                    onSeeAll: { spotifyDestination = $0 }
+                )
+            case .youtube(let id):
+                if let shelf = ytById[id] {
+                    shelfCarousel(shelf)
+                }
+            }
+        }
+
+        if isLoading && shelves.isEmpty {
+            ReChordShelfSkeleton(count: 4)
+        } else if let loadError, shelves.isEmpty {
+            VStack(spacing: 10) {
+                Text("Couldn't load YouTube Music shelves")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text(loadError)
+                    .font(.caption)
+                    .foregroundStyle(ReChordTheme.secondaryText)
+                    .multilineTextAlignment(.center)
+                Button("Retry") {
+                    Task { await loadHome() }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Color.white, in: Capsule())
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+    }
+
+    private func loadActiveContentIfNeeded(for source: HomeContentSource) async {
+        switch source {
+        case .spotify:
+            await spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected)
+        case .youtubeMusic:
+            await loadHomeIfEmpty()
+        case .mixed:
+            async let spLoad: Void = spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected)
+            async let ytLoad: Void = loadHomeIfEmpty()
+            _ = await (spLoad, ytLoad)
+        }
+    }
+
+    private func loadHomeIfEmpty() async {
+        if shelves.isEmpty {
+            await loadHome()
+        }
+    }
+
+    private func refreshActiveContent(for source: HomeContentSource) async {
+        switch source {
+        case .spotify:
+            await spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected, force: true)
+        case .youtubeMusic:
+            await loadHome()
+        case .mixed:
+            async let spRefresh: Void = spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected, force: true)
+            async let ytRefresh: Void = loadHome()
+            _ = await (spRefresh, ytRefresh)
         }
     }
 
@@ -122,29 +258,14 @@ struct HomeFeedView: View {
         HStack {
             ReChordLogoMark(size: 30)
             Spacer()
-            HStack(spacing: 10) {
-                Button {
-                    showingSpotifyDestination = true
-                } label: {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(spotify.isConnected ? ReChordTheme.spotifyGreen : .white)
-                        .frame(width: 40, height: 40)
-                        .background(ReChordTheme.surfaceElevated, in: Circle())
-                        .overlay(Circle().stroke(ReChordTheme.glassEdge, lineWidth: 0.8))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Spotify")
-
-                ReChordGlassCircleButton(
-                    systemImage: "person.crop.circle.fill",
-                    label: "Settings",
-                    size: 40,
-                    iconSize: 19,
-                    action: onOpenSettings
-                )
-                .accessibilityIdentifier("button_settings")
-            }
+            ReChordGlassCircleButton(
+                systemImage: "person.crop.circle.fill",
+                label: "Settings",
+                size: 40,
+                iconSize: 19,
+                action: onOpenSettings
+            )
+            .accessibilityIdentifier("button_settings")
         }
         .padding(.horizontal, 20)
         .padding(.top, 8)

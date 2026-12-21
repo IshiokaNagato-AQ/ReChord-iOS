@@ -44,13 +44,20 @@ final class AppModel {
     let libraryStore: LibraryStore
     let playback: PlaybackController
     let spotify: SpotifyAccountStore
+    let spotifyFrontStore: SpotifyFrontScreenStore
+    let spotifyQueue: SpotifyQueueCoordinator
     let historyStore: ListeningHistoryStore
 
     init() {
         let store = LibraryStore()
+        let spotifyAccount = SpotifyAccountStore()
         self.libraryStore = store
         self.playback = PlaybackController(libraryStore: store)
-        self.spotify = SpotifyAccountStore()
+        self.spotify = spotifyAccount
+        self.spotifyFrontStore = SpotifyFrontScreenStore(
+            dataSource: LiveSpotifyShelfDataSource(accountStore: spotifyAccount)
+        )
+        self.spotifyQueue = SpotifyQueueCoordinator()
         self.historyStore = ListeningHistoryStore()
     }
 }
@@ -79,6 +86,8 @@ struct ContentView: View {
                     playback: model.playback,
                     libraryStore: model.libraryStore,
                     spotify: model.spotify,
+                    spotifyFrontStore: model.spotifyFrontStore,
+                    spotifyQueue: model.spotifyQueue,
                     historyStore: model.historyStore,
                     onOpenSettings: { showingSettings = true }
                 )
@@ -100,6 +109,8 @@ struct ContentView: View {
                     libraryStore: model.libraryStore,
                     playback: model.playback,
                     spotify: model.spotify,
+                    spotifyFrontStore: model.spotifyFrontStore,
+                    spotifyQueue: model.spotifyQueue,
                     historyStore: model.historyStore,
                     onOpenSettings: { showingSettings = true }
                 )
@@ -149,6 +160,19 @@ struct ContentView: View {
         .onChange(of: model.playback.currentTrack?.id) { _, _ in
             if let track = model.playback.currentTrack {
                 model.historyStore.recordPlay(track)
+            }
+            model.spotifyQueue.handleCurrentTrackChanged(
+                model.playback.currentTrack,
+                sink: PlaybackControllerSink(playback: model.playback)
+            )
+        }
+        .onChange(of: model.spotify.isConnected) { _, isConnected in
+            if !isConnected {
+                model.spotifyFrontStore.resetSessionCache()
+            } else {
+                Task {
+                    await model.spotifyFrontStore.loadAllIfNeeded(isConnected: true)
+                }
             }
         }
         .environment(\.rechordPalette, palette)
