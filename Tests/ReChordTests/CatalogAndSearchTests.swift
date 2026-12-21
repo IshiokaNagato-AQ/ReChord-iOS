@@ -47,29 +47,35 @@ final class CatalogAndSearchTests: XCTestCase {
     }
 
     func testSearchResultGroupingProducesTopResultArtistsAndAlbums() {
-        let t1 = Track.online(
-            videoId: "v1",
+        let t1 = Track(
+            relativePath: "yt/v1",
+            fileName: "v1.m4a",
+            format: .m4a,
             title: "Psycho",
             artist: "Red Velvet",
             album: "The ReVe Festival Finale",
             durationSeconds: 210,
-            artworkURLString: nil
+            youtubeVideoId: "v1"
         )
-        let t2 = Track.online(
-            videoId: "v2",
+        let t2 = Track(
+            relativePath: "yt/v2",
+            fileName: "v2.m4a",
+            format: .m4a,
             title: "Bad Boy",
             artist: "red velvet",
             album: "The Perfect Red Velvet",
             durationSeconds: 211,
-            artworkURLString: nil
+            youtubeVideoId: "v2"
         )
-        let t3 = Track.online(
-            videoId: "v3",
+        let t3 = Track(
+            relativePath: "yt/v3",
+            fileName: "v3.m4a",
+            format: .m4a,
             title: "Love Dive",
             artist: "IVE",
             album: "YouTube Music",
             durationSeconds: 177,
-            artworkURLString: nil
+            youtubeVideoId: "v3"
         )
 
         let tracks = [t1, t2, t3]
