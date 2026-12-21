@@ -202,7 +202,7 @@ public final class SpotifyFrontScreenStore {
     }
 
     /// Interleaves Spotify shelves and YouTube shelf IDs, always starting with Spotify.
-    public static func interleave(
+    nonisolated public static func interleave(
         spotifyShelves: [SpotifyShelfKind],
         youtubeShelfIds: [String]
     ) -> [HomeFeedSlot] {
