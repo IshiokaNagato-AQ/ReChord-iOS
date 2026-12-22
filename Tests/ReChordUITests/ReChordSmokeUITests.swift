@@ -116,14 +116,16 @@ final class ReChordSmokeUITests: XCTestCase {
 
         // 5. Queue opened from Mini-Player
         let miniQueue = app.buttons["mini_player_queue"].firstMatch
-        if miniQueue.waitForExistence(timeout: 5) && miniQueue.isHittable {
+        XCTAssertTrue(miniQueue.waitForExistence(timeout: 6), "Mini-player Queue button should exist")
+        if miniQueue.isHittable {
             miniQueue.tap()
             sleep(2)
             capture("06_queue_from_mini_player")
 
             // 6. Queue Select Mode
             let selectToggle = app.buttons["queue_select_toggle"].firstMatch
-            if selectToggle.waitForExistence(timeout: 3) && selectToggle.isHittable {
+            XCTAssertTrue(selectToggle.waitForExistence(timeout: 4), "Queue Select toggle should exist")
+            if selectToggle.isHittable {
                 selectToggle.tap()
                 sleep(1)
                 capture("07_queue_select_mode")
@@ -133,20 +135,10 @@ final class ReChordSmokeUITests: XCTestCase {
             }
 
             // 7. Queue Swipe-Left Remove + Undo Toast
-            let firstQueueRow = app.otherElements["queue_row_0"].firstMatch
-            let rowToSwipe = firstQueueRow.exists ? firstQueueRow : app.buttons["queue_row_0"].firstMatch
-            if rowToSwipe.exists {
-                let startCoord = rowToSwipe.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5))
-                let endCoord = rowToSwipe.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5))
-                startCoord.press(forDuration: 0.05, thenDragTo: endCoord)
-                sleep(1)
-            } else {
-                // Fallback horizontal swipe across the upper queue list area
-                let startCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.36))
-                let endCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.36))
-                startCoord.press(forDuration: 0.05, thenDragTo: endCoord)
-                sleep(1)
-            }
+            let startCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.34))
+            let endCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.10, dy: 0.34))
+            startCoord.press(forDuration: 0.05, thenDragTo: endCoord)
+            sleep(1)
             capture("08_queue_swipe_undo_toast")
 
             // Tap Undo if visible to restore queue cleanly
@@ -170,11 +162,13 @@ final class ReChordSmokeUITests: XCTestCase {
         let originHeader = app.buttons["now_playing_origin_header"].firstMatch
         if !originHeader.exists {
             let miniPlayer = app.buttons["mini_player_open"].firstMatch
-            if miniPlayer.waitForExistence(timeout: 5) && miniPlayer.isHittable {
+            XCTAssertTrue(miniPlayer.waitForExistence(timeout: 5), "Mini-player open button should exist")
+            if miniPlayer.isHittable {
                 miniPlayer.tap()
                 sleep(2)
             }
         }
+        XCTAssertTrue(originHeader.waitForExistence(timeout: 5), "Now Playing origin header should appear")
         capture("09_now_playing_portrait_playing")
 
         let playPauseButton = app.buttons["now_playing_play_pause"].firstMatch

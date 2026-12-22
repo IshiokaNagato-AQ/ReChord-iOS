@@ -106,7 +106,6 @@ struct QueueView: View {
         .onDisappear {
             undoDismissTask?.cancel()
         }
-        .accessibilityIdentifier("queue_screen")
     }
 
     // MARK: - Header (`Queue` | `Familiar / Discovery` | `Select`)
@@ -190,7 +189,6 @@ struct QueueView: View {
         .padding(3)
         .background(glassFill, in: Capsule())
         .overlay(Capsule().strokeBorder(foregroundPrimary.opacity(0.12), lineWidth: 0.5))
-        .accessibilityIdentifier("queue_autoplay_mode_picker")
     }
 
     // MARK: - Scrollable Sectioned Queue List
@@ -558,7 +556,6 @@ struct QueueView: View {
         .padding(.vertical, 10)
         .rechordGlassCapsule()
         .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-        .accessibilityIdentifier("queue_undo_toast")
     }
 
     // MARK: - Bulk Selection Bar
@@ -646,7 +643,6 @@ struct QueueView: View {
         .padding(.top, 12)
         .padding(.bottom, 18)
         .background(usesEmbeddedBackdrop ? .black.opacity(0.28) : palette.surfaceContainer)
-        .accessibilityIdentifier("queue_bulk_action_bar")
     }
 
     // MARK: - Compact Bottom Transport Dock (`queue-autoplay.jpg`)
@@ -759,7 +755,6 @@ struct QueueView: View {
                 .padding(4)
                 .background(glassFill, in: Capsule())
                 .overlay(Capsule().strokeBorder(foregroundPrimary.opacity(0.12), lineWidth: 0.5))
-                .accessibilityIdentifier("queue_mode_capsule")
 
                 Button(action: onDismissQueue) {
                     Image(systemName: "list.bullet")

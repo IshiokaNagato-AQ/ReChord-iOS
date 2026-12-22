@@ -164,7 +164,6 @@ struct MiniPlayerBar: View {
                         }
                     }
             )
-            .accessibilityIdentifier("mini_player_bar")
         }
     }
 }
@@ -277,7 +276,6 @@ struct NowPlayingView: View {
                 .presentationDetents([.medium])
             }
         }
-        .accessibilityIdentifier("now_playing_screen")
     }
 
     // MARK: - Portrait Host
@@ -642,7 +640,6 @@ struct NowPlayingView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .accessibilityIdentifier("now_playing_landscape")
     }
 
     // MARK: - Shared Subsections
