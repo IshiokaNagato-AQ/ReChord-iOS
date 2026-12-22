@@ -45,6 +45,55 @@ public struct PlaybackQueue: Equatable, Sendable {
         return Array(activeTracks[(currentIndex + 1)...])
     }
 
+    public var previousTracks: [Track] {
+        guard let currentIndex, currentIndex > 0 else { return [] }
+        return Array(activeTracks[0..<currentIndex])
+    }
+
+    public mutating func moveUpNext(from sourceOffset: Int, to destinationOffset: Int) {
+        guard let currentIndex else { return }
+        let start = currentIndex + 1
+        let upNextCount = activeTracks.count - start
+        guard upNextCount > 1,
+              sourceOffset >= 0, sourceOffset < upNextCount,
+              destinationOffset >= 0, destinationOffset < upNextCount,
+              sourceOffset != destinationOffset
+        else { return }
+
+        let moved = activeTracks.remove(at: start + sourceOffset)
+        activeTracks.insert(moved, at: start + destinationOffset)
+        if !isShuffled {
+            originalTracks = activeTracks
+        }
+    }
+
+    public mutating func insert(_ track: Track, at index: Int) {
+        let clamped = max(0, min(index, activeTracks.count))
+        activeTracks.insert(track, at: clamped)
+        if !isShuffled {
+            originalTracks = activeTracks
+        } else {
+            originalTracks.append(track)
+        }
+        if let current = currentIndex, clamped <= current {
+            currentIndex = current + 1
+        } else if currentIndex == nil {
+            currentIndex = 0
+        }
+    }
+
+    public mutating func replaceUpNext(with tracks: [Track]) {
+        guard let currentIndex else {
+            setQueue(tracks, startAt: 0)
+            return
+        }
+        let prefix = Array(activeTracks[0...currentIndex])
+        activeTracks = prefix + tracks
+        if !isShuffled {
+            originalTracks = activeTracks
+        }
+    }
+
     public mutating func setQueue(_ tracks: [Track], startAt index: Int = 0) {
         originalTracks = tracks
         guard !tracks.isEmpty else {

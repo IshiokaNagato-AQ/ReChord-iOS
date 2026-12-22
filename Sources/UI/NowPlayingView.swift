@@ -239,8 +239,23 @@ struct NowPlayingView: View {
                     )
                     .transition(.opacity)
                 } else if showingQueue {
-                    inlineQueueContent(track: track)
-                        .transition(.opacity)
+                    QueueView(
+                        libraryStore: libraryStore,
+                        playback: playback,
+                        accentColor: palette.accent,
+                        usesEmbeddedBackdrop: true,
+                        onOpenLyrics: {
+                            showingQueue = false
+                            showingLyrics = true
+                        },
+                        onOpenAudioPipeline: {
+                            showingAudioSheet = true
+                        },
+                        onDismissQueue: {
+                            showingQueue = false
+                        }
+                    )
+                    .transition(.opacity)
                 } else {
                     fullBleedPlayerContent(track: track)
                         .transition(.opacity)
@@ -524,6 +539,7 @@ struct NowPlayingView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .accessibilityLabel("Show Queue")
+                    .accessibilityIdentifier("now_playing_queue_button")
                 }
 
                 Text(playback.audioSnapshot.routeSummary)
@@ -534,145 +550,6 @@ struct NowPlayingView: View {
             .padding(.horizontal, 24)
             .padding(.top, 4)
         }
-    }
-
-    // MARK: - Inline Queue Overlay (matching upstream queue-autoplay.jpg)
-
-    private func inlineQueueContent(track: Track) -> some View {
-        VStack(spacing: 0) {
-            Capsule()
-                .fill(.white.opacity(0.45))
-                .frame(width: 38, height: 5)
-                .padding(.top, 12)
-
-            HStack {
-                Text("Queue")
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
-                Spacer()
-                if !playback.queue.activeTracks.isEmpty {
-                    Button("Clear") {
-                        playback.stop()
-                        showingQueue = false
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.8))
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
-
-            HStack(spacing: 8) {
-                Image(systemName: "infinity")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Up Next")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                    Text("\(playback.queue.upNextTracks.count) tracks queued")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.62))
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 10)
-
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    let startOffset = (playback.queue.currentIndex ?? 0) + 1
-                    ForEach(Array(playback.queue.upNextTracks.enumerated()), id: \.element.id) { offset, upNext in
-                        let queueIdx = startOffset + offset
-                        Button {
-                            playback.playTrackAtQueueIndex(queueIdx)
-                        } label: {
-                            HStack(spacing: 12) {
-                                ArtworkView(
-                                    image: libraryStore.artworkImage(for: upNext.artworkFileName),
-                                    remoteURL: upNext.remoteArtworkURL,
-                                    cornerRadius: 8
-                                )
-                                .frame(width: 46, height: 46)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(upNext.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    Text(upNext.artist)
-                                        .font(.caption)
-                                        .foregroundStyle(.white.opacity(0.68))
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Button {
-                                    playback.removeFromQueue(at: queueIdx)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white.opacity(0.5))
-                                        .padding(8)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            // Compact bottom playback dock matching `queue-autoplay.jpg`
-            VStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title)
-                        .font(.title3.bold())
-                        .foregroundStyle(palette.accent)
-                        .lineLimit(1)
-                    Text(track.artist)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 16) {
-                    queueCircleControl("backward.fill") { playback.previousTrack() }
-                    queueCircleControl(playback.isPlaying ? "pause.fill" : "play.fill") { playback.togglePlayPause() }
-                    queueCircleControl("forward.fill") { playback.nextTrack() }
-                    Spacer()
-                    Button {
-                        showingQueue = false
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.black)
-                            .frame(width: 44, height: 44)
-                            .background(palette.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Hide Queue")
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .padding(.bottom, 18)
-            .background(.black.opacity(0.24))
-        }
-    }
-
-    private func queueCircleControl(_ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(palette.accent)
-                .frame(width: 48, height: 48)
-                .background(.white.opacity(0.14), in: Circle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func pipelineSummary(for track: Track) -> String {
