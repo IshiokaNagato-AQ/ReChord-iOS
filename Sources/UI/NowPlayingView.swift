@@ -1,12 +1,13 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
-
-import SwiftUI
-import UIKit
-
 // Adapted from dabestakoh/ReChord (GPL-3.0):
 //   - app/src/main/java/com/music/bitchord/ui/components/MiniPlayer.kt
 //   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/NowPlayingScreen.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/LandscapePlayer.kt
+//   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player/ThinSlider.kt
+
+import SwiftUI
+import UIKit
 
 /// Pure gesture classification for `MiniPlayerBar` horizontal track swipes and vertical pull-up.
 public enum MiniPlayerGestureAction: Equatable, Sendable {
@@ -179,13 +180,19 @@ private struct MiniPlayerPressObserverStyle: ButtonStyle {
     }
 }
 
-/// Full-bleed artwork Now Playing screen with color-extracted mesh gradient and inline Queue view,
-/// matching upstream `dabestakoh/ReChord` (`now-playing-default.jpg` & `queue-autoplay.jpg`).
+/// Full-bleed / framed Now Playing Default Skin (Portrait + 2-column Landscape) with animated
+/// artwork mesh backdrop, live synced lyric strip, ReChordThinSlider, system volume, AirPlay,
+/// and unified Queue & Expanded Lyrics overlays.
 struct NowPlayingView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
     private let injectedLyricsService: LyricsService?
+    var preferences: QueuePreferencesStore = .shared
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.rechordPalette) private var themePalette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     @State private var fallbackLyricsService = LyricsService()
     @State private var isScrubbing = false
@@ -193,17 +200,21 @@ struct NowPlayingView: View {
     @State private var showingAudioSheet = false
     @State private var showingQueue: Bool
     @State private var showingLyrics = false
-    @State private var palette: ArtworkMeshPalette = .fallback
+    @State private var isFramedArtwork = false
+    @State private var meshPalette: ArtworkMeshPalette = .fallback
+    @State private var artworkDragOffset: CGFloat = 0
 
     init(
         libraryStore: LibraryStore,
         playback: PlaybackController,
         lyricsService: LyricsService? = nil,
+        preferences: QueuePreferencesStore = .shared,
         initialShowQueue: Bool = false
     ) {
         self.libraryStore = libraryStore
         self.playback = playback
         self.injectedLyricsService = lyricsService
+        self.preferences = preferences
         self._showingQueue = State(initialValue: initialShowQueue)
     }
 
@@ -211,20 +222,340 @@ struct NowPlayingView: View {
         injectedLyricsService ?? fallbackLyricsService
     }
 
+    private var disableMotion: Bool {
+        reduceAnimation || systemReduceMotion
+    }
+
     private var displayedTime: Double {
         isScrubbing ? scrubValue : playback.currentTimeSeconds
     }
 
-    var body: some View {
-        ZStack {
-            meshBackground
+    private var style: NowPlayingThemeStyle {
+        NowPlayingThemeStyle.resolve(palette: themePalette, mesh: meshPalette)
+    }
 
+    private var lyricStripModel: NowPlayingLyricStripModel? {
+        NowPlayingLyricStripModel.resolve(
+            state: activeLyricsService.state,
+            currentTimeSeconds: playback.currentTimeSeconds,
+            offsetSeconds: activeLyricsService.currentOffsetSeconds,
+            romanizationEnabled: activeLyricsService.romanizationEnabled
+        )
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height && geo.size.width >= 540
+
+            ZStack {
+                ArtworkMeshBackdropView(mesh: meshPalette, palette: themePalette)
+
+                if let track = playback.currentTrack {
+                    if isLandscape {
+                        landscapePlayerLayout(track: track, size: geo.size)
+                    } else {
+                        portraitOverlayHost(track: track, size: geo.size)
+                    }
+                } else {
+                    emptyNothingPlaying
+                }
+            }
+        }
+        .animation(disableMotion ? nil : .easeInOut(duration: 0.22), value: showingQueue)
+        .animation(disableMotion ? nil : .easeInOut(duration: 0.22), value: showingLyrics)
+        .task(id: playback.currentTrack?.id) {
+            await updatePalette(for: playback.currentTrack)
+            await activeLyricsService.load(for: playback.currentTrack)
+        }
+        .sheet(isPresented: $showingAudioSheet) {
             if let track = playback.currentTrack {
+                AudioPipelineSheet(
+                    track: track,
+                    streamInfo: playback.activeStreamInfo,
+                    snapshot: playback.audioSnapshot
+                )
+                .presentationDetents([.medium])
+            }
+        }
+        .accessibilityIdentifier("now_playing_screen")
+    }
+
+    // MARK: - Portrait Host
+
+    @ViewBuilder
+    private func portraitOverlayHost(track: Track, size: CGSize) -> some View {
+        if showingLyrics {
+            ExpandedLyricsView(
+                track: track,
+                currentTimeSeconds: playback.currentTimeSeconds,
+                accentColor: style.accentForeground,
+                lyricsService: activeLyricsService,
+                onSeek: { playback.seek(to: $0) },
+                onClose: { showingLyrics = false },
+                onOpenQueue: {
+                    showingLyrics = false
+                    showingQueue = true
+                },
+                isPlaying: playback.isPlaying,
+                onPrevious: { playback.previousTrack() },
+                onTogglePlayPause: { playback.togglePlayPause() },
+                onNext: { playback.nextTrack() }
+            )
+            .transition(.opacity)
+        } else if showingQueue {
+            QueueView(
+                libraryStore: libraryStore,
+                playback: playback,
+                preferences: preferences,
+                accentColor: style.accentForeground,
+                usesEmbeddedBackdrop: !style.isLightMode,
+                onOpenLyrics: {
+                    showingQueue = false
+                    showingLyrics = true
+                },
+                onOpenAudioPipeline: {
+                    showingAudioSheet = true
+                },
+                onDismissQueue: {
+                    showingQueue = false
+                }
+            )
+            .transition(.opacity)
+        } else {
+            portraitDefaultPlayer(track: track, size: size)
+                .transition(.opacity)
+        }
+    }
+
+    // MARK: - Portrait Default Skin (`now-playing-default.jpg`)
+
+    private func portraitDefaultPlayer(track: Track, size: CGSize) -> some View {
+        let heroHeight = min(max(260, size.height * 0.43), 390)
+
+        return VStack(spacing: 0) {
+            // Top artwork region + centered grabber & "Playing from …" caption (no chevron.down circle)
+            ZStack(alignment: .top) {
+                portraitArtwork(track: track, height: heroHeight)
+
+                // Top luminance scrim for grabber & origin caption readability
+                LinearGradient(
+                    colors: [
+                        (style.isLightMode ? Color.white : Color.black).opacity(0.42),
+                        .clear
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 92)
+                .allowsHitTesting(false)
+
+                topOriginHeader(track: track)
+                    .padding(.top, 10)
+            }
+
+            VStack(spacing: 14) {
+                // Centered audio spec line (`NerdStats`)
+                audioSpecButton(for: track)
+
+                // Track title & artist marquee + GlassDiscPair (Like / More)
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ReChordMarqueeText(
+                            text: track.title,
+                            font: .title2.bold(),
+                            color: style.accentForeground
+                        )
+                        ReChordMarqueeText(
+                            text: track.artist,
+                            font: .subheadline.weight(.medium),
+                            color: style.secondaryForeground
+                        )
+                    }
+
+                    GlassDiscPair(
+                        isLiked: preferences.isLiked(track),
+                        style: style,
+                        onToggleLike: { preferences.toggleLike(track) },
+                        isFramedArtwork: isFramedArtwork,
+                        onToggleArtworkStyle: {
+                            if disableMotion {
+                                isFramedArtwork.toggle()
+                            } else {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                                    isFramedArtwork.toggle()
+                                }
+                            }
+                        },
+                        onOpenAudioPipeline: {
+                            playback.refreshAudioSnapshot()
+                            showingAudioSheet = true
+                        },
+                        onOpenLyrics: { showingLyrics = true },
+                        onOpenQueue: { showingQueue = true }
+                    )
+                }
+
+                // Single-line synced lyric strip (wired to real LyricsService)
+                SyncedLyricStripView(
+                    model: lyricStripModel,
+                    isLoading: activeLyricsService.state == .loading,
+                    style: style
+                ) {
+                    showingQueue = false
+                    showingLyrics = true
+                }
+
+                // ReChordThinSlider + Elapsed / Lossless shimmer / Remaining
+                scrubberSection(track: track)
+
+                // Transport Controls (Skip Conveyor + Play/Pause Spring Morph)
+                transportRow
+
+                if let err = playback.playbackError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                }
+
+                // System Volume row (`MPVolumeView`)
+                ReChordVolumeRow(tint: style.primaryForeground)
+
+                Spacer(minLength: 2)
+
+                // Clean 3-button bottom row (`Lyrics | AirPlay | Queue`) + route caption
+                NowPlayingBottomActionRow(
+                    showingLyrics: showingLyrics,
+                    showingQueue: showingQueue,
+                    routeSummary: playback.audioSnapshot.routeSummary,
+                    style: style,
+                    onTapLyrics: {
+                        showingQueue = false
+                        showingLyrics = true
+                    },
+                    onTapQueue: {
+                        showingLyrics = false
+                        showingQueue = true
+                    }
+                )
+                .padding(.bottom, 8)
+            }
+            .padding(.horizontal, ReChordSpacing.playerGutter - 6)
+            .padding(.top, 2)
+        }
+    }
+
+    private func portraitArtwork(track: Track, height: CGFloat) -> some View {
+        let pausedScale: CGFloat = (!playback.isPlaying && !disableMotion) ? (isFramedArtwork ? 0.88 : 0.96) : 1.0
+
+        return Group {
+            if isFramedArtwork {
+                ArtworkView(
+                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    remoteURL: track.remoteArtworkURL,
+                    cornerRadius: 8
+                )
+                .aspectRatio(1, contentMode: .fit)
+                .frame(maxHeight: max(180, height - 72))
+                .shadow(color: .black.opacity(style.isLightMode ? 0.16 : 0.42), radius: 22, y: 12)
+                .padding(.top, 64)
+                .padding(.horizontal, 28)
+                .frame(maxWidth: .infinity, minHeight: height, alignment: .center)
+            } else {
+                ArtworkView(
+                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    remoteURL: track.remoteArtworkURL,
+                    cornerRadius: 0
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: height)
+                .clipped()
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0.0),
+                            .init(color: .white, location: 0.66),
+                            .init(color: .clear, location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+        }
+        .scaleEffect(pausedScale)
+        .offset(x: disableMotion ? 0 : artworkDragOffset)
+        .animation(disableMotion ? nil : .spring(response: 0.38, dampingFraction: 0.75), value: playback.isPlaying)
+        .contentShape(Rectangle())
+        .gesture(artworkSwipeGesture)
+        .accessibilityIdentifier("now_playing_artwork")
+    }
+
+    // MARK: - Landscape 2-Column Layout (`landscape-default.jpg`)
+
+    private func landscapePlayerLayout(track: Track, size: CGSize) -> some View {
+        let leftWidth = size.width * 0.46
+
+        return HStack(spacing: 0) {
+            // Left column: artwork dissolving into right mesh + bottom 3-button strip
+            ZStack(alignment: .bottom) {
+                ArtworkView(
+                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    remoteURL: track.remoteArtworkURL,
+                    cornerRadius: isFramedArtwork ? 8 : 0
+                )
+                .frame(width: leftWidth, height: size.height)
+                .clipped()
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0.0),
+                            .init(color: .white, location: 0.72),
+                            .init(color: .clear, location: 1.0),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .offset(x: disableMotion ? 0 : artworkDragOffset)
+                .gesture(artworkSwipeGesture)
+                .accessibilityIdentifier("now_playing_artwork")
+
+                // Bottom readability scrim + 3-button action row
+                NowPlayingBottomActionRow(
+                    showingLyrics: showingLyrics,
+                    showingQueue: showingQueue,
+                    routeSummary: playback.audioSnapshot.routeSummary,
+                    style: style,
+                    onTapLyrics: {
+                        showingQueue = false
+                        showingLyrics.toggle()
+                    },
+                    onTapQueue: {
+                        showingLyrics = false
+                        showingQueue.toggle()
+                    }
+                )
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(
+                    LinearGradient(
+                        colors: [.clear, (style.isLightMode ? Color.white : Color.black).opacity(0.55)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+            .frame(width: leftWidth)
+
+            // Right column: controls OR inline Lyrics / Queue keeping artwork visible on the left
+            Group {
                 if showingLyrics {
                     ExpandedLyricsView(
                         track: track,
                         currentTimeSeconds: playback.currentTimeSeconds,
-                        accentColor: palette.accent,
+                        accentColor: style.accentForeground,
                         lyricsService: activeLyricsService,
                         onSeek: { playback.seek(to: $0) },
                         onClose: { showingLyrics = false },
@@ -237,13 +568,13 @@ struct NowPlayingView: View {
                         onTogglePlayPause: { playback.togglePlayPause() },
                         onNext: { playback.nextTrack() }
                     )
-                    .transition(.opacity)
                 } else if showingQueue {
                     QueueView(
                         libraryStore: libraryStore,
                         playback: playback,
-                        accentColor: palette.accent,
-                        usesEmbeddedBackdrop: true,
+                        preferences: preferences,
+                        accentColor: style.accentForeground,
+                        usesEmbeddedBackdrop: !style.isLightMode,
                         onOpenLyrics: {
                             showingQueue = false
                             showingLyrics = true
@@ -255,300 +586,201 @@ struct NowPlayingView: View {
                             showingQueue = false
                         }
                     )
-                    .transition(.opacity)
                 } else {
-                    fullBleedPlayerContent(track: track)
-                        .transition(.opacity)
-                }
-            } else {
-                VStack(spacing: 12) {
-                    Text("Nothing Playing")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                    Button("Close") { dismiss() }
-                        .foregroundStyle(.white)
-                }
-            }
-        }
-        .animation(.easeInOut(duration: 0.25), value: showingQueue)
-        .animation(.easeInOut(duration: 0.25), value: showingLyrics)
-        .task(id: playback.currentTrack?.id) {
-            await updatePalette(for: playback.currentTrack)
-        }
-        .task(id: "\(playback.currentTrack?.id.uuidString ?? "none")-\(showingLyrics)") {
-            guard showingLyrics else { return }
-            await activeLyricsService.load(for: playback.currentTrack)
-        }
-        .sheet(isPresented: $showingAudioSheet) {
-            if let track = playback.currentTrack {
-                AudioPipelineSheet(
-                    track: track,
-                    streamInfo: playback.activeStreamInfo,
-                    snapshot: playback.audioSnapshot
-                )
-                .presentationDetents([.medium])
-                .preferredColorScheme(.dark)
-            }
-        }
-    }
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 14) {
+                            topOriginHeader(track: track)
+                                .padding(.top, 8)
 
-    // MARK: - Ambient Mesh Backdrop
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    ReChordMarqueeText(
+                                        text: track.title,
+                                        font: .title2.bold(),
+                                        color: style.accentForeground
+                                    )
+                                    ReChordMarqueeText(
+                                        text: track.artist,
+                                        font: .subheadline.weight(.medium),
+                                        color: style.secondaryForeground
+                                    )
+                                }
 
-    private var meshBackground: some View {
-        ZStack {
-            LinearGradient(
-                colors: [palette.top, palette.middle, palette.bottom],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            RadialGradient(
-                colors: [palette.accent.opacity(0.22), .clear],
-                center: .topTrailing,
-                startRadius: 20,
-                endRadius: 360
-            )
-            RadialGradient(
-                colors: [palette.top.opacity(0.55), .clear],
-                center: .bottomLeading,
-                startRadius: 20,
-                endRadius: 380
-            )
-        }
-        .ignoresSafeArea()
-        .animation(.easeInOut(duration: 0.6), value: palette)
-    }
-
-    // MARK: - Main Full-Bleed Player
-
-    private func fullBleedPlayerContent(track: Track) -> some View {
-        VStack(spacing: 0) {
-            // Full-bleed edge-to-edge artwork fading smoothly into the mesh gradient below
-            ZStack(alignment: .top) {
-                ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName),
-                    remoteURL: track.remoteArtworkURL,
-                    cornerRadius: 0
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 390)
-                .clipped()
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .white, location: 0.0),
-                            .init(color: .white, location: 0.68),
-                            .init(color: .clear, location: 1.0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-
-                // Top drag handle & dismiss button
-                HStack {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.black.opacity(0.32), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Close Now Playing")
-
-                    Spacer()
-
-                    Capsule()
-                        .fill(.white.opacity(0.55))
-                        .frame(width: 38, height: 5)
-
-                    Spacer()
-
-                    Color.clear.frame(width: 36, height: 36)
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-            }
-
-            VStack(spacing: 18) {
-                // Centered audio pipeline spec line (matching `FLAC · 16-bit · 44.1 kHz · Stereo`)
-                Button {
-                    playback.refreshAudioSnapshot()
-                    showingAudioSheet = true
-                } label: {
-                    Text(pipelineSummary(for: track))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.plain)
-
-                // Track title & artist
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(track.title)
-                            .font(.title2.bold())
-                            .foregroundStyle(palette.accent)
-                            .lineLimit(1)
-                        Text(track.artist)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.72))
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        playback.refreshAudioSnapshot()
-                        showingAudioSheet = true
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(.white.opacity(0.14), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                // Scrubber + elapsed / badge / remaining
-                VStack(spacing: 6) {
-                    Slider(
-                        value: Binding(
-                            get: { displayedTime },
-                            set: { scrubValue = $0 }
-                        ),
-                        in: 0...max(1, playback.durationSeconds),
-                        onEditingChanged: { editing in
-                            isScrubbing = editing
-                            if !editing {
-                                playback.seek(to: scrubValue)
+                                GlassDiscPair(
+                                    isLiked: preferences.isLiked(track),
+                                    style: style,
+                                    onToggleLike: { preferences.toggleLike(track) },
+                                    isFramedArtwork: isFramedArtwork,
+                                    onToggleArtworkStyle: { isFramedArtwork.toggle() },
+                                    onOpenAudioPipeline: {
+                                        playback.refreshAudioSnapshot()
+                                        showingAudioSheet = true
+                                    },
+                                    onOpenLyrics: { showingLyrics = true },
+                                    onOpenQueue: { showingQueue = true }
+                                )
                             }
+
+                            SyncedLyricStripView(
+                                model: lyricStripModel,
+                                isLoading: activeLyricsService.state == .loading,
+                                style: style
+                            ) {
+                                showingQueue = false
+                                showingLyrics = true
+                            }
+
+                            scrubberSection(track: track)
+                            transportRow
+                            ReChordVolumeRow(tint: style.primaryForeground)
+                            audioSpecButton(for: track)
                         }
-                    )
-                    .tint(palette.accent)
-
-                    HStack {
-                        Text(TimeFormatting.mmss(displayedTime))
-                        Spacer()
-                        ReChordLosslessBadge(
-                            label: track.format.isLossless ? "Lossless" : (playback.activeStreamInfo?.isHLS == true ? "HLS" : track.format.displayBadge),
-                            systemImage: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform",
-                            isLossless: track.format.isLossless,
-                            tint: .white.opacity(0.74)
-                        )
-                        Spacer()
-                        Text("-\(TimeFormatting.mmss(max(0, playback.durationSeconds - displayedTime)))")
-                    }
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.68))
-                }
-
-                // Bold transport controls
-                HStack(spacing: 42) {
-                    Button {
-                        playback.previousTrack()
-                    } label: {
-                        Image(systemName: "backward.fill")
-                            .font(.system(size: 32, weight: .bold))
-                    }
-
-                    if playback.isLoadingStream {
-                        ProgressView()
-                            .tint(palette.accent)
-                            .scaleEffect(1.4)
-                            .frame(width: 64, height: 64)
-                    } else {
-                        Button {
-                            playback.togglePlayPause()
-                        } label: {
-                            Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 46, weight: .bold))
-                                .frame(width: 64, height: 64)
-                        }
-                    }
-
-                    Button {
-                        playback.nextTrack()
-                    } label: {
-                        Image(systemName: "forward.fill")
-                            .font(.system(size: 32, weight: .bold))
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 10)
                     }
                 }
-                .foregroundStyle(palette.accent)
-                .padding(.vertical, 6)
-
-                if let err = playback.playbackError {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                }
-
-                Spacer(minLength: 4)
-
-                // Bottom action strip (Lyrics / Shuffle / Output / Repeat / Queue)
-                HStack(spacing: 0) {
-                    Button {
-                        showingQueue = false
-                        showingLyrics = true
-                    } label: {
-                        Image(systemName: showingLyrics ? "quote.bubble.fill" : "quote.bubble")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(showingLyrics ? palette.accent : .white.opacity(0.75))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .accessibilityLabel("Show Lyrics")
-                    .accessibilityIdentifier("now_playing_lyrics_button")
-
-                    Button {
-                        playback.toggleShuffle()
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(playback.queue.isShuffled ? palette.accent : .white.opacity(0.65))
-                            .frame(maxWidth: .infinity)
-                    }
-
-                    Button {
-                        playback.refreshAudioSnapshot()
-                        showingAudioSheet = true
-                    } label: {
-                        Image(systemName: "hifispeaker.fill")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
-                            .frame(maxWidth: .infinity)
-                    }
-
-                    Button {
-                        playback.cycleRepeatMode()
-                    } label: {
-                        Image(systemName: playback.queue.repeatMode.systemImage)
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(playback.queue.repeatMode == .off ? .white.opacity(0.65) : palette.accent)
-                            .frame(maxWidth: .infinity)
-                    }
-
-                    Button {
-                        showingQueue = true
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .accessibilityLabel("Show Queue")
-                    .accessibilityIdentifier("now_playing_queue_button")
-                }
-
-                Text(playback.audioSnapshot.routeSummary)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.6))
-                    .padding(.bottom, 12)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .accessibilityIdentifier("now_playing_landscape")
+    }
+
+    // MARK: - Shared Subsections
+
+    private func topOriginHeader(track: Track) -> some View {
+        Button {
+            dismiss()
+        } label: {
+            VStack(spacing: 6) {
+                Capsule()
+                    .fill(style.primaryForeground.opacity(0.55))
+                    .frame(width: 38, height: 5)
+
+                Text(NowPlayingOriginCaption.resolve(activeSourceName: preferences.activeSourceName, track: track))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(style.primaryForeground.opacity(0.84))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close Now Playing")
+        .accessibilityIdentifier("now_playing_origin_header")
+    }
+
+    private func audioSpecButton(for track: Track) -> some View {
+        Button {
+            playback.refreshAudioSnapshot()
+            showingAudioSheet = true
+        } label: {
+            Text(pipelineSummary(for: track))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(style.secondaryForeground)
+                .lineLimit(1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("now_playing_audio_spec")
+    }
+
+    private func scrubberSection(track: Track) -> some View {
+        VStack(spacing: 4) {
+            ReChordThinSlider(
+                value: Binding(
+                    get: { displayedTime },
+                    set: { scrubValue = $0 }
+                ),
+                in: 0...max(1, playback.durationSeconds),
+                tint: style.accentForeground,
+                accessibilityLabel: "Playback Position",
+                onEditingChanged: { editing in
+                    isScrubbing = editing
+                    if !editing {
+                        playback.seek(to: scrubValue)
+                    }
+                }
+            )
+            .accessibilityIdentifier("now_playing_thin_slider")
+
+            HStack {
+                Text(TimeFormatting.mmss(displayedTime))
+                Spacer()
+                ReChordLosslessBadge(
+                    label: track.format.isLossless ? "Lossless" : (playback.activeStreamInfo?.isHLS == true ? "HLS" : track.format.displayBadge),
+                    systemImage: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform",
+                    isLossless: track.format.isLossless,
+                    tint: style.secondaryForeground
+                )
+                Spacer()
+                Text("-\(TimeFormatting.mmss(max(0, playback.durationSeconds - displayedTime)))")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(style.secondaryForeground)
+        }
+    }
+
+    private var transportRow: some View {
+        HStack(spacing: 40) {
+            SkipConveyorButton(isForward: false, tint: style.accentForeground) {
+                playback.previousTrack()
+            }
+            PlayPauseMorphButton(
+                isPlaying: playback.isPlaying,
+                isLoading: playback.isLoadingStream,
+                tint: style.accentForeground
+            ) {
+                playback.togglePlayPause()
+            }
+            SkipConveyorButton(isForward: true, tint: style.accentForeground) {
+                playback.nextTrack()
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var artworkSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 16)
+            .onChanged { value in
+                if abs(value.translation.width) > abs(value.translation.height) {
+                    artworkDragOffset = max(-54, min(54, value.translation.width * 0.35))
+                }
+            }
+            .onEnded { value in
+                let action = NowPlayingArtworkSwipeAction.resolve(translation: value.translation)
+                if disableMotion {
+                    artworkDragOffset = 0
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+                        artworkDragOffset = 0
+                    }
+                }
+                switch action {
+                case .next:
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    playback.nextTrack()
+                case .previous:
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    playback.previousTrack()
+                case .openQueue:
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showingLyrics = false
+                    showingQueue = true
+                case .dismiss:
+                    dismiss()
+                case nil:
+                    break
+                }
+            }
+    }
+
+    private var emptyNothingPlaying: some View {
+        VStack(spacing: 12) {
+            Text("Nothing Playing")
+                .font(.headline)
+                .foregroundStyle(style.primaryForeground)
+            Button("Close") { dismiss() }
+                .foregroundStyle(style.accentForeground)
         }
     }
 
@@ -565,20 +797,20 @@ struct NowPlayingView: View {
 
     private func updatePalette(for track: Track?) async {
         guard let track else {
-            palette = .fallback
+            meshPalette = .fallback
             return
         }
         if let localImage = libraryStore.artworkImage(for: track.artworkFileName) {
-            palette = ArtworkMeshPalette.extract(from: localImage)
+            meshPalette = ArtworkMeshPalette.extract(from: localImage)
             return
         }
         if let remoteURL = track.remoteArtworkURL,
            let (data, _) = try? await URLSession.shared.data(from: remoteURL),
            let image = UIImage(data: data) {
-            palette = ArtworkMeshPalette.extract(from: image)
+            meshPalette = ArtworkMeshPalette.extract(from: image)
             return
         }
-        palette = .fallback
+        meshPalette = .fallback
     }
 }
 
@@ -629,4 +861,78 @@ private struct AudioPipelineSheet: View {
             .navigationBarTitleDisplayMode(.inline)
         }
     }
+}
+
+// MARK: - SwiftUI Previews (Portrait & Landscape, Dark / AMOLED / Light)
+
+private enum NowPlayingPreviewFixtures {
+    @MainActor
+    static func makeFixture() -> (LibraryStore, PlaybackController, LyricsService, QueuePreferencesStore) {
+        let store = LibraryStore()
+        let playback = PlaybackController(libraryStore: store)
+        let prefs = QueuePreferencesStore(defaults: UserDefaults(suiteName: "rechord.preview.nowplaying") ?? .standard)
+        prefs.activeSourceName = "Looks Can Kill"
+
+        let track = Track(
+            relativePath: "local/psycho.flac",
+            fileName: "psycho.flac",
+            format: .flac,
+            title: "Psycho",
+            artist: "Red Velvet",
+            album: "The ReVe Festival: Finale",
+            durationSeconds: 210,
+            sampleRateHz: 44_100,
+            bitDepth: 16
+        )
+        playback.play(tracks: [track], startingAt: 0)
+        playback.pause()
+
+        let lyrics = LyricsService(providers: [], cache: LyricsCache(cacheFileURL: nil))
+        let doc = LyricsDocument(
+            provider: "BetterLyrics",
+            syncMode: .wordSynced,
+            lines: [
+                LyricsLine(
+                    id: 0,
+                    startTime: 0,
+                    endTime: 10,
+                    text: "Hey now we'll be okay",
+                    words: [
+                        LyricsWord(id: 0, startTime: 0, endTime: 2, text: "Hey now "),
+                        LyricsWord(id: 1, startTime: 2, endTime: 10, text: "we'll be okay"),
+                    ]
+                )
+            ]
+        )
+        lyrics.applyPreviewState(.loaded(doc), query: LyricsQuery(track: track))
+        return (store, playback, lyrics, prefs)
+    }
+}
+
+#Preview("Now Playing Portrait · Dark") {
+    let (store, playback, lyrics, prefs) = NowPlayingPreviewFixtures.makeFixture()
+    return NowPlayingView(libraryStore: store, playback: playback, lyricsService: lyrics, preferences: prefs)
+        .environment(\.rechordPalette, .dark)
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Now Playing Portrait · True Black") {
+    let (store, playback, lyrics, prefs) = NowPlayingPreviewFixtures.makeFixture()
+    return NowPlayingView(libraryStore: store, playback: playback, lyricsService: lyrics, preferences: prefs)
+        .environment(\.rechordPalette, .amoled)
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Now Playing Portrait · Light") {
+    let (store, playback, lyrics, prefs) = NowPlayingPreviewFixtures.makeFixture()
+    return NowPlayingView(libraryStore: store, playback: playback, lyricsService: lyrics, preferences: prefs)
+        .environment(\.rechordPalette, .light)
+        .preferredColorScheme(.light)
+}
+
+#Preview("Now Playing Landscape · Dark", traits: .landscapeLeft) {
+    let (store, playback, lyrics, prefs) = NowPlayingPreviewFixtures.makeFixture()
+    return NowPlayingView(libraryStore: store, playback: playback, lyricsService: lyrics, preferences: prefs)
+        .environment(\.rechordPalette, .dark)
+        .preferredColorScheme(.dark)
 }
