@@ -16,6 +16,7 @@ struct SearchCatalogView: View {
     let playback: PlaybackController
     let libraryStore: LibraryStore
     let onOpenSettings: () -> Void
+    var scrollToTopToken: Int = 0
 
     @Environment(\.rechordPalette) private var palette
     @Environment(\.rechordReduceAnimation) private var reduceAnimation
@@ -117,9 +118,11 @@ struct SearchCatalogView: View {
                 .foregroundStyle(palette.onSurfaceVariant)
             Spacer()
         } else {
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(Array(localMatches.enumerated()), id: \.element.id) { idx, track in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        Color.clear.frame(height: 0).id("rechord_scroll_top")
+                        ForEach(Array(localMatches.enumerated()), id: \.element.id) { idx, track in
                         Button {
                             playback.play(tracks: localMatches, startingAt: idx)
                         } label: {
@@ -135,6 +138,16 @@ struct SearchCatalogView: View {
                     }
                 }
                 .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                }
+                .onChange(of: scrollToTopToken) { _, _ in
+                    if reduceAnimation {
+                        proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.45)) {
+                            proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                        }
+                    }
+                }
             }
         }
     }
@@ -182,9 +195,11 @@ struct SearchCatalogView: View {
                 .padding(.horizontal, ReChordSpacing.pageGutter)
             }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    switch activeFilter {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Color.clear.frame(height: 0).id("rechord_scroll_top")
+                        switch activeFilter {
                     case .all:
                         if let top = SearchResultGrouping.topResult(from: onlineResults) {
                             topResultCard(top)
@@ -200,6 +215,16 @@ struct SearchCatalogView: View {
                 }
                 .padding(.top, 4)
                 .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                }
+                .onChange(of: scrollToTopToken) { _, _ in
+                    if reduceAnimation {
+                        proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.45)) {
+                            proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                        }
+                    }
+                }
             }
         } else {
             emptySearchBody

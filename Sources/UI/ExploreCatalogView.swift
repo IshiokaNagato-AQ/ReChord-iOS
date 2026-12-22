@@ -10,8 +10,10 @@ struct ExploreCatalogView: View {
     let spotify: SpotifyAccountStore
     let historyStore: ListeningHistoryStore
     let onOpenSettings: () -> Void
+    var scrollToTopToken: Int = 0
 
     @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
 
     @State private var shelves: [MusicShelf] = []
     @State private var isLoadingShelves = false
@@ -26,9 +28,11 @@ struct ExploreCatalogView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: ReChordSpacing.shelfBottomPadding) {
-                    // Header
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: ReChordSpacing.shelfBottomPadding) {
+                        Color.clear.frame(height: 0).id("rechord_scroll_top")
+                        // Header
                     HStack {
                         Text("Explore")
                             .rechordTypography(ReChordTypography.displayLarge)
@@ -145,6 +149,16 @@ struct ExploreCatalogView: View {
                     }
                 }
                 .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                }
+                .onChange(of: scrollToTopToken) { _, _ in
+                    if reduceAnimation {
+                        proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.45)) {
+                            proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                        }
+                    }
+                }
             }
             .background(palette.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)

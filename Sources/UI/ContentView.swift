@@ -68,6 +68,7 @@ struct ContentView: View {
     @State private var model = AppModel()
     @State private var appearance = AppearanceSettings.shared
     @State private var selectedTab: ReChordTab = .home
+    @State private var scrollToTopTokens: [ReChordTab: Int] = [:]
     @State private var showingNowPlaying = false
     @State private var openNowPlayingInQueue = false
     @State private var showingSettings = false
@@ -91,7 +92,8 @@ struct ContentView: View {
                     spotifyFrontStore: model.spotifyFrontStore,
                     spotifyQueue: model.spotifyQueue,
                     historyStore: model.historyStore,
-                    onOpenSettings: { showingSettings = true }
+                    onOpenSettings: { showingSettings = true },
+                    scrollToTopToken: scrollToTopTokens[.home, default: 0]
                 )
                 .opacity(selectedTab == .home ? 1 : 0)
                 .allowsHitTesting(selectedTab == .home)
@@ -101,7 +103,8 @@ struct ContentView: View {
                     playback: model.playback,
                     spotify: model.spotify,
                     historyStore: model.historyStore,
-                    onOpenSettings: { showingSettings = true }
+                    onOpenSettings: { showingSettings = true },
+                    scrollToTopToken: scrollToTopTokens[.explore, default: 0]
                 )
                 .opacity(selectedTab == .explore ? 1 : 0)
                 .allowsHitTesting(selectedTab == .explore)
@@ -114,7 +117,8 @@ struct ContentView: View {
                     spotifyFrontStore: model.spotifyFrontStore,
                     spotifyQueue: model.spotifyQueue,
                     historyStore: model.historyStore,
-                    onOpenSettings: { showingSettings = true }
+                    onOpenSettings: { showingSettings = true },
+                    scrollToTopToken: scrollToTopTokens[.library, default: 0]
                 )
                 .opacity(selectedTab == .library ? 1 : 0)
                 .allowsHitTesting(selectedTab == .library)
@@ -123,7 +127,8 @@ struct ContentView: View {
                 SearchCatalogView(
                     playback: model.playback,
                     libraryStore: model.libraryStore,
-                    onOpenSettings: { showingSettings = true }
+                    onOpenSettings: { showingSettings = true },
+                    scrollToTopToken: scrollToTopTokens[.search, default: 0]
                 )
                 .opacity(selectedTab == .search ? 1 : 0)
                 .allowsHitTesting(selectedTab == .search)
@@ -152,7 +157,9 @@ struct ContentView: View {
                         .transition(reduceAnimation ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    FloatingGlassNavBar(selectedTab: $selectedTab)
+                    FloatingGlassNavBar(selectedTab: $selectedTab) { reselectedTab in
+                        scrollToTopTokens[reselectedTab, default: 0] += 1
+                    }
                 }
                 .padding(.bottom, 6)
                 .animation(reduceAnimation ? nil : .spring(response: 0.34, dampingFraction: 0.82), value: hasActiveTrack)
@@ -258,6 +265,7 @@ private struct BottomChromeBackdrop: View {
 /// detached circular glass `Search` button — matching upstream `FloatingBottomBar.kt`.
 private struct FloatingGlassNavBar: View {
     @Binding var selectedTab: ReChordTab
+    var onReselectTab: (ReChordTab) -> Void = { _ in }
     @Namespace private var pillNamespace
 
     @Environment(\.rechordPalette) private var palette
@@ -269,7 +277,11 @@ private struct FloatingGlassNavBar: View {
                 ForEach(ReChordTab.pillTabs) { tab in
                     let isSelected = selectedTab == tab
                     Button {
-                        guard selectedTab != tab else { return }
+                        if selectedTab == tab {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onReselectTab(tab)
+                            return
+                        }
                         UISelectionFeedbackGenerator().selectionChanged()
                         if reduceAnimation {
                             selectedTab = tab
@@ -319,7 +331,11 @@ private struct FloatingGlassNavBar: View {
                 iconSize: 20,
                 isActive: selectedTab == .search
             ) {
-                guard selectedTab != .search else { return }
+                if selectedTab == .search {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onReselectTab(.search)
+                    return
+                }
                 UISelectionFeedbackGenerator().selectionChanged()
                 if reduceAnimation {
                     selectedTab = .search

@@ -193,9 +193,36 @@ public struct ReChordShelfCard<Artwork: View>: View {
     }
 }
 
-// MARK: - Shimmer Skeletons
+// MARK: - Shimmer Skeletons & Lossless Badge
 
-/// Shimmer placeholder block (`1400ms` linear sweep; static flat block when `Reduce Animation` is enabled).
+/// Synchronized wall-clock shimmer timing matching Android `ProvideShimmerClock` (`Skeletons.kt`)
+/// and `LosslessBadge` (`1400 ms` sweep + `4600 ms` rest).
+public enum ReChordShimmerClock {
+    /// Returns a synchronized phase in `-1.0 ... 1.0` for skeleton sweeps (`1.4 s` period).
+    public static func phase(for timestamp: TimeInterval, period: TimeInterval = 1.4) -> CGFloat {
+        guard period > 0, timestamp.isFinite else { return -1.0 }
+        let wrapped = timestamp.truncatingRemainder(dividingBy: period)
+        let normalized = (wrapped < 0 ? wrapped + period : wrapped) / period
+        return CGFloat(normalized * 2.0 - 1.0)
+    }
+
+    /// Returns a normalized sweep progress in `0.0 ... 1.0` during the `1.4 s` shimmer sweep,
+    /// or `nil` during the `4.6 s` rest interval.
+    public static func losslessShimmerProgress(
+        for timestamp: TimeInterval,
+        sweepDuration: TimeInterval = 1.4,
+        restDuration: TimeInterval = 4.6
+    ) -> CGFloat? {
+        let cycle = sweepDuration + restDuration
+        guard cycle > 0, sweepDuration > 0, timestamp.isFinite else { return nil }
+        let wrapped = timestamp.truncatingRemainder(dividingBy: cycle)
+        let elapsed = wrapped < 0 ? wrapped + cycle : wrapped
+        guard elapsed <= sweepDuration else { return nil }
+        return CGFloat(elapsed / sweepDuration)
+    }
+}
+
+/// Shimmer placeholder block (`1400ms` synchronized linear sweep; static flat block when `Reduce Animation` is enabled).
 public struct ReChordShimmerBlock: View {
     let width: CGFloat?
     let height: CGFloat
@@ -204,7 +231,6 @@ public struct ReChordShimmerBlock: View {
     @Environment(\.rechordPalette) private var palette
     @Environment(\.rechordReduceAnimation) private var reduceAnimation
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
-    @State private var phase: CGFloat = -1.0
 
     public init(
         width: CGFloat? = nil,
@@ -228,36 +254,97 @@ public struct ReChordShimmerBlock: View {
             if isStatic {
                 shape.fill(baseColor)
             } else {
-                shape
-                    .fill(baseColor)
-                    .overlay {
-                        GeometryReader { geo in
-                            let bandWidth = max(40, geo.size.width * 0.5)
-                            LinearGradient(
-                                colors: [
-                                    .clear,
-                                    palette.onSurfaceVariant.opacity(0.16),
-                                    .clear
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .frame(width: bandWidth)
-                            .offset(x: phase * (geo.size.width + bandWidth))
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    let phase = ReChordShimmerClock.phase(for: context.date.timeIntervalSinceReferenceDate)
+                    shape
+                        .fill(baseColor)
+                        .overlay {
+                            GeometryReader { geo in
+                                let bandWidth = max(40, geo.size.width * 0.5)
+                                LinearGradient(
+                                    colors: [
+                                        .clear,
+                                        palette.onSurfaceVariant.opacity(0.16),
+                                        .clear
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: bandWidth)
+                                .offset(x: phase * (geo.size.width + bandWidth))
+                            }
+                            .clipped()
                         }
-                        .clipped()
-                    }
-                    .clipShape(shape)
-                    .onAppear {
-                        phase = -1.0
-                        withAnimation(.linear(duration: 1.4).repeatForever(autoreverses: false)) {
-                            phase = 1.0
-                        }
-                    }
+                        .clipShape(shape)
+                }
             }
         }
         .frame(width: width, height: height)
         .accessibilityHidden(true)
+    }
+}
+
+/// Shimmering audio quality badge (`1400 ms` sweep + `4600 ms` rest) matching Android `LosslessBadge`.
+public struct ReChordLosslessBadge: View {
+    let label: String
+    let systemImage: String
+    let isLossless: Bool
+    var tint: Color = .white.opacity(0.75)
+
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    public init(
+        label: String = "Lossless",
+        systemImage: String = "waveform",
+        isLossless: Bool = true,
+        tint: Color = .white.opacity(0.75)
+    ) {
+        self.label = label
+        self.systemImage = systemImage
+        self.isLossless = isLossless
+        self.tint = tint
+    }
+
+    private var shouldShimmer: Bool {
+        isLossless && !reduceAnimation && !systemReduceMotion
+    }
+
+    public var body: some View {
+        let badgeContent = HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.caption2.weight(.semibold))
+            Text(label)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(tint)
+
+        if shouldShimmer {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let progress = ReChordShimmerClock.losslessShimmerProgress(
+                    for: context.date.timeIntervalSinceReferenceDate
+                )
+                badgeContent
+                    .overlay {
+                        if let progress {
+                            GeometryReader { geo in
+                                let band = max(24, geo.size.width * 0.45)
+                                LinearGradient(
+                                    colors: [.clear, .white.opacity(0.85), .clear],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: band)
+                                .offset(x: (progress * (geo.size.width + band)) - band)
+                            }
+                            .mask(badgeContent)
+                            .allowsHitTesting(false)
+                        }
+                    }
+            }
+        } else {
+            badgeContent
+        }
     }
 }
 

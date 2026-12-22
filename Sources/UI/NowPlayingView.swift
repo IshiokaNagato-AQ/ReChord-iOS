@@ -46,6 +46,7 @@ struct MiniPlayerBar: View {
     @Environment(\.rechordPalette) private var palette
     @Environment(\.rechordReduceAnimation) private var reduceAnimation
     @State private var dragOffset: CGSize = .zero
+    @State private var isPressed: Bool = false
 
     var body: some View {
         if let track = playback.currentTrack {
@@ -74,7 +75,7 @@ struct MiniPlayerBar: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MiniPlayerPressObserverStyle(isPressed: $isPressed))
                 .accessibilityLabel("Now Playing: \(track.title) by \(track.artist)")
                 .accessibilityIdentifier("mini_player_open")
 
@@ -126,6 +127,8 @@ struct MiniPlayerBar: View {
             .rechordGlassCapsule()
             .shadow(color: .black.opacity(palette.isDark ? 0.48 : 0.14), radius: 14, y: 6)
             .frame(maxWidth: 440)
+            .scaleEffect(isPressed && !reduceAnimation ? 1.04 : 1.0)
+            .animation(reduceAnimation ? nil : .spring(response: 0.28, dampingFraction: 0.72), value: isPressed)
             .padding(.horizontal, ReChordSpacing.pageGutter)
             .offset(
                 x: reduceAnimation ? 0 : max(-28, min(28, dragOffset.width * 0.25)),
@@ -162,6 +165,17 @@ struct MiniPlayerBar: View {
             )
             .accessibilityIdentifier("mini_player_bar")
         }
+    }
+}
+
+private struct MiniPlayerPressObserverStyle: ButtonStyle {
+    @Binding var isPressed: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed) { _, pressed in
+                isPressed = pressed
+            }
     }
 }
 
@@ -402,12 +416,12 @@ struct NowPlayingView: View {
                     HStack {
                         Text(TimeFormatting.mmss(displayedTime))
                         Spacer()
-                        HStack(spacing: 4) {
-                            Image(systemName: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform")
-                                .font(.caption2)
-                            Text(track.format.isLossless ? "Lossless" : (playback.activeStreamInfo?.isHLS == true ? "HLS" : track.format.displayBadge))
-                        }
-                        .foregroundStyle(.white.opacity(0.7))
+                        ReChordLosslessBadge(
+                            label: track.format.isLossless ? "Lossless" : (playback.activeStreamInfo?.isHLS == true ? "HLS" : track.format.displayBadge),
+                            systemImage: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform",
+                            isLossless: track.format.isLossless,
+                            tint: .white.opacity(0.74)
+                        )
                         Spacer()
                         Text("-\(TimeFormatting.mmss(max(0, playback.durationSeconds - displayedTime)))")
                     }

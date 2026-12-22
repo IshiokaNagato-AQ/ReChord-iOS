@@ -23,14 +23,18 @@ struct LibraryView: View {
     let spotifyQueue: SpotifyQueueCoordinator
     let historyStore: ListeningHistoryStore
     let onOpenSettings: () -> Void
+    var scrollToTopToken: Int = 0
 
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
     @State private var pushedRoute: LibraryHubRoute?
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    HStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        Color.clear.frame(height: 0).id("rechord_scroll_top")
+                        HStack {
                         Text("Library")
                             .font(.system(size: 34, weight: .bold))
                             .foregroundStyle(.white)
@@ -277,6 +281,16 @@ struct LibraryView: View {
                     }
                 }
                 .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                }
+                .onChange(of: scrollToTopToken) { _, _ in
+                    if reduceAnimation {
+                        proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.45)) {
+                            proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                        }
+                    }
+                }
             }
             .background(ReChordTheme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)

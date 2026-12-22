@@ -14,8 +14,10 @@ struct HomeFeedView: View {
     let spotifyQueue: SpotifyQueueCoordinator
     let historyStore: ListeningHistoryStore
     let onOpenSettings: () -> Void
+    var scrollToTopToken: Int = 0
 
     @Environment(\.rechordPalette) private var palette
+    @Environment(\.rechordReduceAnimation) private var reduceAnimation
     @Environment(\.rechordReduceBlur) private var reduceBlur
 
     @State private var shelves: [MusicShelf] = []
@@ -54,9 +56,11 @@ struct HomeFeedView: View {
         let activeSource = spotifyFrontStore.effectiveHomeSource(isConnected: spotify.isConnected)
 
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: ReChordSpacing.shelfBottomPadding) {
-                    topBar
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: ReChordSpacing.shelfBottomPadding) {
+                        Color.clear.frame(height: 0).id("rechord_scroll_top")
+                        topBar
 
                     if spotify.isConnected {
                         HomeSourceSwitchBar(selection: activeSource) { chosen in
@@ -88,6 +92,16 @@ struct HomeFeedView: View {
                     }
                 }
                 .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                }
+                .onChange(of: scrollToTopToken) { _, _ in
+                    if reduceAnimation {
+                        proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.45)) {
+                            proxy.scrollTo("rechord_scroll_top", anchor: .top)
+                        }
+                    }
+                }
             }
             .background(palette.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)

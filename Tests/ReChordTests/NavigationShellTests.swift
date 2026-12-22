@@ -46,4 +46,17 @@ final class NavigationShellTests: XCTestCase {
             MiniPlayerGestureAction.resolveDrag(translation: CGSize(width: 30, height: -20))
         )
     }
+
+    func testSharedShimmerClockAndLosslessCycle() {
+        // Shared shimmer clock wraps cleanly in -1 ... 1 over 1.4 s
+        XCTAssertEqual(ReChordShimmerClock.phase(for: 0.0, period: 1.4), -1.0, accuracy: 0.001)
+        XCTAssertEqual(ReChordShimmerClock.phase(for: 0.7, period: 1.4), 0.0, accuracy: 0.001)
+        XCTAssertEqual(ReChordShimmerClock.phase(for: 2.1, period: 1.4), 0.0, accuracy: 0.001)
+
+        // Lossless shimmer sweeps for 1.4 s and rests for 4.6 s (6.0 s cycle)
+        XCTAssertEqual(ReChordShimmerClock.losslessShimmerProgress(for: 0.7) ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertNil(ReChordShimmerClock.losslessShimmerProgress(for: 2.0))
+        XCTAssertNil(ReChordShimmerClock.losslessShimmerProgress(for: 5.9))
+        XCTAssertEqual(ReChordShimmerClock.losslessShimmerProgress(for: 6.7) ?? -1, 0.5, accuracy: 0.001)
+    }
 }
