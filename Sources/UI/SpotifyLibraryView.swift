@@ -1285,7 +1285,7 @@ private struct SpotifyTrackActionMenuPreviewHost: View {
     )
 
     var body: some View {
-        let palette = ReChordColorTokens.palette(for: mode, systemScheme: mode == .light ? .light : .dark)
+        let palette = ReChordColorTokens.resolved(for: mode, systemColorScheme: mode == .light ? .light : .dark)
         let playback = PlaybackController(libraryStore: library)
         let queue = SpotifyQueueCoordinator()
 

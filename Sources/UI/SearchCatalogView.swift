@@ -845,7 +845,7 @@ private struct SearchCatalogPreviewHost: View {
     let mode: ReChordThemeMode
 
     var body: some View {
-        let palette = ReChordColorTokens.palette(for: mode, systemScheme: mode == .light ? .light : .dark)
+        let palette = ReChordColorTokens.resolved(for: mode, systemColorScheme: mode == .light ? .light : .dark)
         let model = AppModel()
         SearchCatalogView(
             playback: model.playback,
