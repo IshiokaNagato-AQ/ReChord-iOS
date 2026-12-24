@@ -56,7 +56,7 @@ public final class LyricsCache: @unchecked Sendable {
     public static func defaultCacheURL() -> URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
             .first?
-            .appendingPathComponent("rechord-lyrics-cache.json")
+            .appendingPathComponent("rechord-lyrics-cache-v2.json")
     }
 
     public var count: Int {

@@ -388,13 +388,56 @@ final class LyricsEngineTests: XCTestCase {
         XCTAssertNotNil(doc)
         XCTAssertEqual(doc?.lines.count, 4)
         XCTAssertEqual(doc?.lines[0].agent, "v1")
-        XCTAssertEqual(doc?.lines[0].alignTrailing, false)
+        XCTAssertEqual(doc?.lines[0].isOppositeAligned, false)
         XCTAssertEqual(doc?.lines[1].agent, "v2")
-        XCTAssertEqual(doc?.lines[1].alignTrailing, true)
+        XCTAssertEqual(doc?.lines[1].isOppositeAligned, true)
         XCTAssertEqual(doc?.lines[2].agent, "v1000")
-        XCTAssertEqual(doc?.lines[2].alignTrailing, false)
+        XCTAssertEqual(doc?.lines[2].isOppositeAligned, false)
         XCTAssertEqual(doc?.lines[3].agent, "v1")
-        XCTAssertEqual(doc?.lines[3].alignTrailing, false)
+        XCTAssertEqual(doc?.lines[3].isOppositeAligned, false)
+
+        // Nested x-bg span splits into a separate isBackground line without wrapping parentheses
+        let duetWithBG = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="1.0s" end="4.0s" ttm:agent="v1">
+                <span begin="1.0s" end="2.5s">It's always you</span>
+                <span ttm:role="x-bg">
+                  <span begin="2.6s" end="3.2s">(always </span>
+                  <span begin="3.2s" end="4.0s">you)</span>
+                </span>
+              </p>
+              <p begin="4.5s" end="8.0s" ttm:agent="v2">
+                <span begin="4.5s" end="6.5s">I lost my way all the time</span>
+                <span ttm:role="x-bg">
+                  <span begin="6.6s" end="7.2s">(all the </span>
+                  <span begin="7.2s" end="8.0s">time)</span>
+                </span>
+              </p>
+            </div>
+          </body>
+        </tt>
+        """
+        let bgDoc = LRCParser.parseTTML(duetWithBG)
+        XCTAssertEqual(bgDoc?.lines.count, 4)
+        XCTAssertEqual(bgDoc?.lines[0].text, "It's always you")
+        XCTAssertEqual(bgDoc?.lines[0].isBackground, false)
+        XCTAssertEqual(bgDoc?.lines[0].isOppositeAligned, false)
+
+        XCTAssertEqual(bgDoc?.lines[1].text, "always you")
+        XCTAssertEqual(bgDoc?.lines[1].isBackground, true)
+        XCTAssertEqual(bgDoc?.lines[1].isOppositeAligned, false)
+        XCTAssertEqual(bgDoc?.lines[1].words.map(\.text), ["always ", "you"])
+
+        XCTAssertEqual(bgDoc?.lines[2].text, "I lost my way all the time")
+        XCTAssertEqual(bgDoc?.lines[2].isBackground, false)
+        XCTAssertEqual(bgDoc?.lines[2].isOppositeAligned, true)
+
+        XCTAssertEqual(bgDoc?.lines[3].text, "all the time")
+        XCTAssertEqual(bgDoc?.lines[3].isBackground, true)
+        XCTAssertEqual(bgDoc?.lines[3].isOppositeAligned, true)
+        XCTAssertEqual(bgDoc?.lines[3].words.map(\.text), ["all the ", "time"])
 
         // Solo track with only v1 should never right-align
         let soloTTML = """
@@ -403,7 +446,7 @@ final class LyricsEngineTests: XCTestCase {
         </tt>
         """
         let soloDoc = LRCParser.parseTTML(soloTTML)
-        XCTAssertEqual(soloDoc?.lines.first?.alignTrailing, false)
+        XCTAssertEqual(soloDoc?.lines.first?.isOppositeAligned, false)
     }
 
     func testLRCParserDetectsV1V2DuetPrefixes() {
@@ -414,7 +457,7 @@ final class LyricsEngineTests: XCTestCase {
         """
         let doc = LRCParser.parseLRC(raw, provider: "LRCLIB")
         XCTAssertEqual(doc?.lines.map(\.text), ["Always you", "Standing in front of me", "Take me away"])
-        XCTAssertEqual(doc?.lines.map(\.alignTrailing), [false, true, false])
+        XCTAssertEqual(doc?.lines.map(\.isOppositeAligned), [false, true, false])
     }
 
     func testLyricsLineDecodesLegacyJSONWithoutDuetFields() throws {
@@ -422,7 +465,8 @@ final class LyricsEngineTests: XCTestCase {
         let decoded = try JSONDecoder().decode(LyricsLine.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(decoded.text, "Hello")
         XCTAssertNil(decoded.agent)
-        XCTAssertFalse(decoded.alignTrailing)
+        XCTAssertFalse(decoded.isOppositeAligned)
+        XCTAssertFalse(decoded.isBackground)
     }
 
     func testArtworkURLResolverUpgradesGoogleSpotifyAndYouTubeURLs() {

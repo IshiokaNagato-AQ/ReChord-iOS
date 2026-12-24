@@ -272,7 +272,7 @@ public enum LRCParser {
                 endTime: line.endTime,
                 text: line.text,
                 words: line.words,
-                isBackingVocal: line.isBackingVocal,
+                isBackground: line.isBackground,
                 agent: line.agent
             )
         }
@@ -281,9 +281,9 @@ public enum LRCParser {
 
     // MARK: - Duet / Multi-Voice Alignment
 
-    /// Resolves left vs right (trailing) duet alignment from TTML `ttm:agent` or LRC `v1:`/`v2:` tags.
+    /// Resolves left vs right (opposite) duet alignment from TTML `ttm:agent` or LRC `v1:`/`v2:` tags.
     /// Solo songs (0 or 1 distinct non-group vocalist) stay left-aligned; duet songs align the secondary
-    /// vocalist (`v2` or odd-indexed distinct agents) to the trailing edge while keeping group/chorus (`v1000`) leading.
+    /// vocalist (`v2` or non-primary solo agents) to the trailing edge while keeping group/chorus (`v1000`) leading.
     public static func applyDuetAlignment(to lines: [LyricsLine]) -> [LyricsLine] {
         let groupMarkers: Set<String> = ["v1000", "all", "both", "chorus", "group"]
 
@@ -302,27 +302,27 @@ public enum LRCParser {
 
         // Prefer "v1" as primary (leading) vocalist when present; otherwise first seen agent.
         let primaryAgent = orderedSoloAgents.contains("v1") ? "v1" : orderedSoloAgents[0]
-        var trailingAgents: Set<String> = []
+        var oppositeAgents: Set<String> = []
         var nonPrimaryIndex = 0
         for agent in orderedSoloAgents where agent != primaryAgent {
             if agent == "v2" || nonPrimaryIndex % 2 == 0 {
-                trailingAgents.insert(agent)
+                oppositeAgents.insert(agent)
             }
             nonPrimaryIndex += 1
         }
 
         return lines.map { line in
             let normalized = line.agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            let isTrailing = !normalized.isEmpty && trailingAgents.contains(normalized)
+            let isOpposite = !normalized.isEmpty && oppositeAgents.contains(normalized)
             return LyricsLine(
                 id: line.id,
                 startTime: line.startTime,
                 endTime: line.endTime,
                 text: line.text,
                 words: line.words,
-                isBackingVocal: line.isBackingVocal,
+                isBackground: line.isBackground,
                 agent: line.agent,
-                alignTrailing: isTrailing
+                isOppositeAligned: isOpposite
             )
         }
     }
@@ -447,6 +447,13 @@ public enum LRCParser {
 private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
     var lines: [LyricsLine] = []
 
+    private struct BackgroundSegment {
+        var start: Double?
+        var end: Double?
+        var text: String
+        var words: [LyricsWord]
+    }
+
     private var inParagraph = false
     private var paragraphStart: Double?
     private var paragraphEnd: Double?
@@ -455,11 +462,17 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
     private var paragraphText = ""
     private var paragraphWords: [LyricsWord] = []
 
-    private var spanDepth = 0
-    private var currentSpanStart: Double?
-    private var currentSpanEnd: Double?
-    private var currentSpanIsBG = false
-    private var currentSpanText = ""
+    private var bgDepth = 0
+    private var activeBGStart: Double?
+    private var activeBGEnd: Double?
+    private var activeBGText = ""
+    private var activeBGWords: [LyricsWord] = []
+    private var completedBGSegments: [BackgroundSegment] = []
+
+    private var currentWordStart: Double?
+    private var currentWordEnd: Double?
+    private var currentWordText = ""
+    private var currentWordIsInBG = false
 
     func parser(
         _ parser: XMLParser,
@@ -480,24 +493,49 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
             paragraphAgent = (trimmedAgent?.isEmpty == false) ? trimmedAgent : nil
             paragraphText = ""
             paragraphWords = []
+            bgDepth = 0
+            activeBGStart = nil
+            activeBGEnd = nil
+            activeBGText = ""
+            activeBGWords = []
+            completedBGSegments = []
+            currentWordStart = nil
+            currentWordEnd = nil
+            currentWordText = ""
+            currentWordIsInBG = false
         } else if local == "span", inParagraph {
-            spanDepth += 1
-            let role = attributeDict["ttm:role"] ?? attributeDict["role"] ?? ""
-            if role.lowercased() == "x-bg" {
-                currentSpanIsBG = true
+            let role = (attributeDict["ttm:role"] ?? attributeDict["role"] ?? "").lowercased()
+            let begin = LRCParser.parseTTMLTimestamp(attributeDict["begin"])
+            let end = LRCParser.parseTTMLTimestamp(attributeDict["end"])
+
+            if role == "x-bg" && bgDepth == 0 {
+                bgDepth = 1
+                activeBGStart = begin
+                activeBGEnd = end
+                activeBGText = ""
+                activeBGWords = []
+                return
             }
-            if let begin = LRCParser.parseTTMLTimestamp(attributeDict["begin"]) {
-                currentSpanStart = begin
-                currentSpanEnd = LRCParser.parseTTMLTimestamp(attributeDict["end"]) ?? begin
-                currentSpanText = ""
+
+            if bgDepth > 0 {
+                bgDepth += 1
+            }
+
+            if let begin {
+                currentWordStart = begin
+                currentWordEnd = end ?? begin
+                currentWordText = ""
+                currentWordIsInBG = (bgDepth > 0)
             }
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard inParagraph else { return }
-        if currentSpanStart != nil {
-            currentSpanText += string
+        if currentWordStart != nil {
+            currentWordText += string
+        } else if bgDepth > 0 {
+            activeBGText += string
         } else {
             paragraphText += string
         }
@@ -511,38 +549,135 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
     ) {
         let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
         if local == "span", inParagraph {
-            if let start = currentSpanStart {
-                let piece = currentSpanText
-                let end = max(start, currentSpanEnd ?? start)
+            if let start = currentWordStart {
+                let piece = currentWordText
+                let end = max(start, currentWordEnd ?? start)
                 if !piece.isEmpty {
-                    paragraphWords.append(LyricsWord(id: paragraphWords.count, startTime: start, endTime: end, text: piece))
-                    paragraphText += piece
+                    if currentWordIsInBG {
+                        activeBGWords.append(LyricsWord(id: activeBGWords.count, startTime: start, endTime: end, text: piece))
+                        activeBGText += piece
+                    } else {
+                        paragraphWords.append(LyricsWord(id: paragraphWords.count, startTime: start, endTime: end, text: piece))
+                        paragraphText += piece
+                    }
                 }
-                currentSpanStart = nil
-                currentSpanEnd = nil
-                currentSpanText = ""
+                currentWordStart = nil
+                currentWordEnd = nil
+                currentWordText = ""
+                currentWordIsInBG = false
             }
-            spanDepth = max(0, spanDepth - 1)
-            if spanDepth == 0 {
-                currentSpanIsBG = false
+
+            if bgDepth > 0 {
+                bgDepth -= 1
+                if bgDepth == 0 {
+                    let (cleanBG, cleanWords) = Self.stripOuterParentheses(text: activeBGText, words: activeBGWords)
+                    if !cleanBG.isEmpty {
+                        completedBGSegments.append(BackgroundSegment(
+                            start: activeBGStart ?? cleanWords.first?.startTime,
+                            end: activeBGEnd ?? cleanWords.last?.endTime,
+                            text: cleanBG,
+                            words: cleanWords
+                        ))
+                    }
+                    activeBGStart = nil
+                    activeBGEnd = nil
+                    activeBGText = ""
+                    activeBGWords = []
+                }
             }
         } else if local == "p", inParagraph {
             inParagraph = false
-            let cleaned = paragraphText
-                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { return }
-            let start = paragraphStart ?? paragraphWords.first?.startTime
-            let end = paragraphEnd ?? paragraphWords.last?.endTime
-            lines.append(LyricsLine(
-                id: lines.count,
-                startTime: start,
-                endTime: end,
-                text: cleaned,
-                words: paragraphWords,
-                isBackingVocal: paragraphIsBG || (currentSpanIsBG && paragraphWords.isEmpty),
-                agent: paragraphAgent
-            ))
+
+            let rawMainText = paragraphText
+            let rawMainWords = paragraphWords
+            let (cleanedMain, cleanedWords): (String, [LyricsWord]) = paragraphIsBG
+                ? Self.stripOuterParentheses(text: rawMainText, words: rawMainWords)
+                : (Self.normalizeSpaces(rawMainText), rawMainWords)
+
+            if !cleanedMain.isEmpty {
+                let start = paragraphStart ?? cleanedWords.first?.startTime
+                let end = paragraphEnd ?? cleanedWords.last?.endTime
+                lines.append(LyricsLine(
+                    id: lines.count,
+                    startTime: start,
+                    endTime: end,
+                    text: cleanedMain,
+                    words: cleanedWords,
+                    isBackground: paragraphIsBG,
+                    agent: paragraphAgent
+                ))
+            }
+
+            for seg in completedBGSegments {
+                let start = seg.start ?? paragraphStart
+                let end = seg.end ?? paragraphEnd
+                lines.append(LyricsLine(
+                    id: lines.count,
+                    startTime: start,
+                    endTime: end,
+                    text: seg.text,
+                    words: seg.words,
+                    isBackground: true,
+                    agent: paragraphAgent
+                ))
+            }
         }
+    }
+
+    private static func normalizeSpaces(_ raw: String) -> String {
+        raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Removes wrapping `(...)` or `（...）` commonly included by Apple Music TTML around `x-bg` spans.
+    private static func stripOuterParentheses(text: String, words: [LyricsWord]) -> (String, [LyricsWord]) {
+        var cleaned = normalizeSpaces(text)
+        let hadASCIIParens = cleaned.hasPrefix("(") && cleaned.hasSuffix(")") && cleaned.count >= 2
+        let hadFullwidthParens = cleaned.hasPrefix("（") && cleaned.hasSuffix("）") && cleaned.count >= 2
+        if hadASCIIParens || hadFullwidthParens {
+            cleaned = normalizeSpaces(String(cleaned.dropFirst().dropLast()))
+        }
+
+        guard !words.isEmpty, (hadASCIIParens || hadFullwidthParens) else {
+            return (cleaned, words)
+        }
+
+        let openChar: Character = hadASCIIParens ? "(" : "（"
+        let closeChar: Character = hadASCIIParens ? ")" : "）"
+        var updatedWords = words
+
+        if let firstIdx = updatedWords.firstIndex(where: { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            var firstText = updatedWords[firstIdx].text
+            if let openPos = firstText.firstIndex(of: openChar) {
+                firstText.remove(at: openPos)
+                updatedWords[firstIdx] = LyricsWord(
+                    id: updatedWords[firstIdx].id,
+                    startTime: updatedWords[firstIdx].startTime,
+                    endTime: updatedWords[firstIdx].endTime,
+                    text: firstText
+                )
+            }
+        }
+
+        if let lastIdx = updatedWords.lastIndex(where: { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            var lastText = updatedWords[lastIdx].text
+            if let closePos = lastText.lastIndex(of: closeChar) {
+                lastText.remove(at: closePos)
+                updatedWords[lastIdx] = LyricsWord(
+                    id: updatedWords[lastIdx].id,
+                    startTime: updatedWords[lastIdx].startTime,
+                    endTime: updatedWords[lastIdx].endTime,
+                    text: lastText
+                )
+            }
+        }
+
+        let nonEmptyWords = updatedWords.enumerated().compactMap { _, w -> LyricsWord? in
+            w.text.isEmpty ? nil : w
+        }.enumerated().map { idx, w in
+            LyricsWord(id: idx, startTime: w.startTime, endTime: w.endTime, text: w.text)
+        }
+
+        return (cleaned, nonEmptyWords)
     }
 }

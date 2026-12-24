@@ -83,11 +83,16 @@ public struct LyricsLine: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let endTime: Double?
     public let text: String
     public let words: [LyricsWord]
-    public let isBackingVocal: Bool
+    /// `true` for TTML `ttm:role="x-bg"` background/backing vocal lines (split from lead lines, without wrapping in parentheses).
+    public let isBackground: Bool
     /// Optional vocalist identifier from TTML `ttm:agent` (e.g. `"v1"`, `"v2"`, `"v1000"`) or LRC voice tag.
     public let agent: String?
-    /// When `true` on duet tracks, this line aligns to the trailing (right) edge like Apple Music / Android ReChord.
-    public let alignTrailing: Bool
+    /// `true` for secondary duet vocalists (`v2` / non-primary solo agents) so they align to the trailing (right) edge.
+    public let isOppositeAligned: Bool
+
+    /// Backwards-compatible aliases.
+    public var isBackingVocal: Bool { isBackground }
+    public var alignTrailing: Bool { isOppositeAligned }
 
     public init(
         id: Int,
@@ -95,22 +100,24 @@ public struct LyricsLine: Identifiable, Codable, Equatable, Hashable, Sendable {
         endTime: Double? = nil,
         text: String,
         words: [LyricsWord] = [],
-        isBackingVocal: Bool = false,
+        isBackground: Bool = false,
+        isBackingVocal: Bool? = nil,
         agent: String? = nil,
-        alignTrailing: Bool = false
+        isOppositeAligned: Bool = false,
+        alignTrailing: Bool? = nil
     ) {
         self.id = id
         self.startTime = startTime
         self.endTime = endTime
         self.text = text
         self.words = words
-        self.isBackingVocal = isBackingVocal
+        self.isBackground = isBackingVocal ?? isBackground
         self.agent = agent
-        self.alignTrailing = alignTrailing
+        self.isOppositeAligned = alignTrailing ?? isOppositeAligned
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, startTime, endTime, text, words, isBackingVocal, agent, alignTrailing
+        case id, startTime, endTime, text, words, isBackground, isBackingVocal, agent, isOppositeAligned, alignTrailing
     }
 
     public init(from decoder: Decoder) throws {
@@ -120,9 +127,27 @@ public struct LyricsLine: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.endTime = try container.decodeIfPresent(Double.self, forKey: .endTime)
         self.text = try container.decode(String.self, forKey: .text)
         self.words = try container.decodeIfPresent([LyricsWord].self, forKey: .words) ?? []
-        self.isBackingVocal = try container.decodeIfPresent(Bool.self, forKey: .isBackingVocal) ?? false
+        let bg = try container.decodeIfPresent(Bool.self, forKey: .isBackground)
+            ?? container.decodeIfPresent(Bool.self, forKey: .isBackingVocal)
+            ?? false
+        self.isBackground = bg
         self.agent = try container.decodeIfPresent(String.self, forKey: .agent)
-        self.alignTrailing = try container.decodeIfPresent(Bool.self, forKey: .alignTrailing) ?? false
+        let opp = try container.decodeIfPresent(Bool.self, forKey: .isOppositeAligned)
+            ?? container.decodeIfPresent(Bool.self, forKey: .alignTrailing)
+            ?? false
+        self.isOppositeAligned = opp
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(startTime, forKey: .startTime)
+        try container.encodeIfPresent(endTime, forKey: .endTime)
+        try container.encode(text, forKey: .text)
+        try container.encode(words, forKey: .words)
+        try container.encode(isBackground, forKey: .isBackground)
+        try container.encodeIfPresent(agent, forKey: .agent)
+        try container.encode(isOppositeAligned, forKey: .isOppositeAligned)
     }
 
     public var isSynced: Bool { startTime != nil }

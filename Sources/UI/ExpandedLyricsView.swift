@@ -265,7 +265,7 @@ struct ExpandedLyricsView: View {
             at: currentTimeSeconds,
             userOffsetSeconds: lyricsService.currentOffsetSeconds
         )
-        let hasDuet = document.lines.contains(where: \.alignTrailing)
+        let hasDuet = document.lines.contains(where: \.isOppositeAligned)
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
@@ -349,23 +349,23 @@ struct ExpandedLyricsView: View {
         let distance = activeIndex.map { abs(index - $0) } ?? 0
         let style: LyricsAnimationStyle = effectiveReduceAnimation ? .plain : lyricsService.animationStyle
 
-        let baseFontSize: CGFloat = line.isBackingVocal ? 23 : (isSynced ? 34 : 30)
+        let baseFontSize: CGFloat = line.isBackground ? 23 : (isSynced ? 34 : 30)
         let lineOpacity: Double = {
             if !isSynced {
-                return line.isBackingVocal ? 0.72 : 0.92
+                return line.isBackground ? 0.72 : 0.92
             }
             if isActive {
-                return line.isBackingVocal ? 0.78 : 1.0
+                return line.isBackground ? 0.78 : 1.0
             }
             switch style {
             case .motion:
-                return line.isBackingVocal ? 0.28 : max(0.24, 0.46 - Double(min(distance, 4)) * 0.05)
+                return line.isBackground ? 0.28 : max(0.24, 0.46 - Double(min(distance, 4)) * 0.05)
             case .lift:
-                return line.isBackingVocal ? 0.30 : 0.40
+                return line.isBackground ? 0.30 : 0.40
             case .wave:
-                return line.isBackingVocal ? 0.30 : max(0.26, 0.55 - Double(min(distance, 5)) * 0.06)
+                return line.isBackground ? 0.30 : max(0.26, 0.55 - Double(min(distance, 5)) * 0.06)
             case .plain:
-                return line.isBackingVocal ? 0.36 : 0.45
+                return line.isBackground ? 0.36 : 0.45
             }
         }()
 
@@ -395,7 +395,7 @@ struct ExpandedLyricsView: View {
             }
         }()
 
-        let isTrailing = line.alignTrailing
+        let isTrailing = line.isOppositeAligned
         let xOffset: CGFloat = {
             guard isSynced, !effectiveReduceAnimation, style == .wave else { return 0 }
             return isActive ? (isTrailing ? -4 : 4) : 0
@@ -412,7 +412,7 @@ struct ExpandedLyricsView: View {
         let stackAlignment: HorizontalAlignment = isTrailing ? .trailing : .leading
         let frameAlignment: Alignment = isTrailing ? .trailing : .leading
         let scaleAnchor: UnitPoint = isTrailing ? .trailing : .leading
-        let duetInset: CGFloat = hasDuet ? 36 : 0
+        let duetInset: CGFloat = hasDuet ? 48 : 0
 
         let content = VStack(alignment: stackAlignment, spacing: 5) {
             if document.syncMode == .wordSynced && line.hasWordTimings {
@@ -424,7 +424,7 @@ struct ExpandedLyricsView: View {
                 )
             } else {
                 Text(line.text)
-                    .font(.system(size: baseFontSize, weight: line.isBackingVocal ? .bold : .heavy))
+                    .font(.system(size: baseFontSize, weight: line.isBackground ? .bold : .heavy))
                     .foregroundStyle(.white)
                     .lineSpacing(isSynced ? 6 : 5)
             }
