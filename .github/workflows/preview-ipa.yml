@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - develop
+      - backend-fixes
   workflow_dispatch:
 
 concurrency:
