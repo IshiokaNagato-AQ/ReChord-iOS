@@ -60,6 +60,9 @@
 | **Phase 3 — Lyrics Engine & View** | `034cfa5` | Done ✓ | `Sources/Lyrics/` (BetterLyrics TTML, LRCLIB, NetEase `yrc`/`lrc`, read-only YouTube Music InnerTube lyrics), `±3 s` validation, `8 s` timeout, `Caches` disk + ~24h negative cache, `0.1 s` offset + reset, `StringTransform.toLatin` romanization, `ExpandedLyricsView` (`Motion`/`Lift`/`Wave`/`Plain`, tap-to-seek, `"source: <provider>"`), `LyricsEngineTests`. |
 | **Auth & YouTube Age-Gate / HLS** | `36bfdae`..`0d2cad3` | Done ✓ | Coalesced Spotify token harvests + 429 fallback, YouTube `SAPISID1P`/`3P` & `LOGIN_INFO` cookies, `YouTubeWebStreamResolver`, HLS segment probing. |
 | **Phase 4 — Home, Explore, Radio & Search** | `c19543a`, `f9d5840` | Done ✓ | Split `ExploreSearchView.swift` into `CatalogModels.swift`, `HomeFeedView.swift` (preserves Phase 2.5 + `TopPicksShelf`, Recents, Radio shortcut, Find Your Mood), `ExploreCatalogView.swift` (2-col duotone Moods & Genres sleeves + `MoodPlaylistDetailView`), `RadioMixesView.swift` (Signature Stations + Made for You), `SearchCatalogView.swift` (`SquirclePillShape`, filter chips, Top Result, persisted `SearchHistoryStore`), full `rechordPalette` support, `CatalogAndSearchTests`. |
+| **Step 0 — Parity Quick Wins** *(on `ui-parity`)* | `c381acd` | Done ✓ | Tap-active-tab scroll-to-top across all 4 tabs, `1.04×` mini-player press scale, `ReChordLosslessBadge` shimmer (`1.4 s` sweep / `4.6 s` rest), synchronized `ReChordShimmerClock`. |
+| **Phase 6 — Unified Queue** *(on `ui-parity`)* | `c9881a5`, `48688ee` | Done ✓ | Unified `QueueView` opened from Mini-Player and Now Playing: `Familiar \| Discovery` header pill, `"Select"` multi-select + bulk action bar, `Previously played` / `Next in queue` / `Next from…` / `AutoPlay` sections, `=` drag-to-reorder handles, 45% swipe-left Remove / swipe-right Add to queue + Undo toast, 5-button + `MPVolumeView` + `Shuffle \| Repeat \| AutoPlay` dock, `QueueLogicTests`. |
+| **Phase 7 — Now Playing Default Skin** *(on `ui-parity`)* | `923f212`, `48688ee` | Done ✓ | Portrait + 2-column Landscape Default skin: `ArtworkMeshBackdropView` (Dark / True-Black / Light), `"Playing from…"` top caption, full-bleed / framed artwork with swipe-to-skip, `ReChordMarqueeText` + `GlassDiscPair` (Like/More), live `SyncedLyricStripView` wired to `LyricsService`, `ReChordThinSlider` + Lossless shimmer, Play/Pause spring morph & Skip conveyor motion, `MPVolumeView`, `Lyrics \| AirPlay (AVRoutePickerView) \| Queue` row, `NowPlayingDefaultTests`. |
 
 ---
 
@@ -149,10 +152,10 @@ Proceed with Phase 5 (Library & Local Music) ONLY, following all guardrails (do 
 ## Addendum: ui-parity work stream
 
 ### BRANCHES
-- `ui-parity` = active UI-parity branch (HEAD before this handover commit: `8c08050`).
+- `ui-parity` = active **UI-only** parity branch. Do **not** touch backend code, playback code, or `Technical debt.md` on `ui-parity` (another tool handles backend/tech-debt work separately).
 - `develop` = protected backup with the backend work (HEAD: `f9d5840`). Never commit to or merge into `develop`; never force-push. Occasionally merge `develop` INTO `ui-parity` for backend fixes.
 - Push remote: `ishioka` (`https://github.com/IshiokaNagato-AQ/ReChord-iOS`), not `origin`.
-- CI triggers for `ui-parity`: Added `ui-parity` to `on.push.branches` in `.github/workflows/check.yml`, `.github/workflows/preview-ipa.yml`, and `.github/workflows/simulator-smoke.yml` (commit `39fb574`). Latest verified green **ReChord Check** on `ui-parity`: https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50908181184.
+- CI triggers for `ui-parity`: Added `ui-parity` to `on.push.branches` in `.github/workflows/check.yml`, `.github/workflows/preview-ipa.yml`, and `.github/workflows/simulator-smoke.yml` (commit `39fb574`). Latest verified green **ReChord Check** on `ui-parity`: https://github.com/IshiokaNagato-AQ/ReChord-iOS/actions/runs/50959603156.
 - Git identity is already configured by the user.
 - Note: the repo's default branch is `m0-bootstrap` (unrelated history); there is no `main` branch yet. Merging into `main` is a decision for the user and their friend, not for the agent.
 
@@ -184,10 +187,10 @@ Proceed with Phase 5 (Library & Local Music) ONLY, following all guardrails (do 
 - Tests run offline with mocks. One phase per run, one commit per phase on `ui-parity`, wait for **ReChord Check** to pass, then stop for the user's `"next"`.
 
 ### IMPLEMENTATION ORDER (supersedes older docs)
-0. Quick-wins commit `"feat(ui): parity quick wins"`: tap-active-tab scrolls to top, mini-player press scale (`1.04×`), Lossless badge shimmer, shared shimmer clock.
-1. **Phase 7:** Now Playing Default skin (portrait + landscape)
-2. **Phase 6:** Queue
-3. **Gap #10:** Song/browse context menus + search typeahead
+0. ~~Quick-wins commit `"feat(ui): parity quick wins"`~~ **Done ✓ (`c381acd`)**: tap-active-tab scrolls to top, mini-player press scale (`1.04×`), Lossless badge shimmer, shared shimmer clock.
+1. ~~**Phase 7:** Now Playing Default skin (portrait + landscape)~~ **Done ✓ (`923f212`, `48688ee`)**
+2. ~~**Phase 6:** Queue~~ **Done ✓ (`c9881a5`, `48688ee`)**
+3. **Gap #10 (NEXT):** Song/browse context menus + search typeahead
 4. **Phase 5:** Library & Local Music
 5. **Phase 8** (Vinyl), **Phase 9** (Poster)
 6. **Phase 10:** Settings + display-only Audio Pipeline

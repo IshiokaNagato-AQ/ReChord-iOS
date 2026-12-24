@@ -51,8 +51,8 @@ final class ReChordSmokeUITests: XCTestCase {
         settingsButton.tap()
         sleep(1)
 
-        // Scroll to Appearance -> Theme picker
-        let themePicker = app.buttons["Theme"].firstMatch
+        // Scroll to Appearance -> Theme picker (SwiftUI List Picker exposes "Theme, <Current>")
+        let themePicker = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Theme")).firstMatch
         for _ in 0..<4 where !themePicker.isHittable {
             app.swipeUp()
             sleep(1)

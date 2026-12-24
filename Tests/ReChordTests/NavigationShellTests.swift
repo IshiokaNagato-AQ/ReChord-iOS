@@ -59,4 +59,10 @@ final class NavigationShellTests: XCTestCase {
         XCTAssertNil(ReChordShimmerClock.losslessShimmerProgress(for: 5.9))
         XCTAssertEqual(ReChordShimmerClock.losslessShimmerProgress(for: 6.7) ?? -1, 0.5, accuracy: 0.001)
     }
+
+    func testNowPlayingPresentationMapsMiniPlayerAndQueueRoutes() {
+        XCTAssertFalse(NowPlayingPresentation.player.startsInQueue)
+        XCTAssertTrue(NowPlayingPresentation.queue.startsInQueue)
+        XCTAssertNotEqual(NowPlayingPresentation.player.id, NowPlayingPresentation.queue.id)
+    }
 }

@@ -64,13 +64,23 @@ final class AppModel {
     }
 }
 
+enum NowPlayingPresentation: String, Identifiable, Equatable {
+    case player
+    case queue
+
+    var id: String { rawValue }
+
+    var startsInQueue: Bool {
+        self == .queue
+    }
+}
+
 struct ContentView: View {
     @State private var model = AppModel()
     @State private var appearance = AppearanceSettings.shared
     @State private var selectedTab: ReChordTab = .home
     @State private var scrollToTopTokens: [ReChordTab: Int] = [:]
-    @State private var showingNowPlaying = false
-    @State private var openNowPlayingInQueue = false
+    @State private var nowPlayingPresentation: NowPlayingPresentation?
     @State private var showingSettings = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -146,12 +156,10 @@ struct ContentView: View {
                             libraryStore: model.libraryStore,
                             playback: model.playback,
                             onTap: {
-                                openNowPlayingInQueue = false
-                                showingNowPlaying = true
+                                nowPlayingPresentation = .player
                             },
                             onOpenQueue: {
-                                openNowPlayingInQueue = true
-                                showingNowPlaying = true
+                                nowPlayingPresentation = .queue
                             }
                         )
                         .transition(reduceAnimation ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -187,12 +195,12 @@ struct ContentView: View {
         .environment(\.rechordPalette, palette)
         .environment(\.rechordReduceAnimation, reduceAnimation)
         .environment(\.rechordReduceBlur, appearance.reduceBlur)
-        .fullScreenCover(isPresented: $showingNowPlaying) {
+        .fullScreenCover(item: $nowPlayingPresentation) { presentation in
             NowPlayingView(
                 libraryStore: model.libraryStore,
                 playback: model.playback,
                 lyricsService: model.lyricsService,
-                initialShowQueue: openNowPlayingInQueue
+                initialShowQueue: presentation.startsInQueue
             )
             .environment(\.rechordPalette, palette)
             .environment(\.rechordReduceAnimation, reduceAnimation)
