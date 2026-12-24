@@ -2,6 +2,8 @@
 // See LICENSE and NOTICE for full license text and upstream credits.
 // Radio / Mixes screen adapted from dabestakoh/ReChord (GPL-3.0):
 //   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/MixesScreen.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/SongActionsMenu.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/BrowseActionsMenu.kt
 
 import SwiftUI
 
@@ -45,6 +47,14 @@ struct RadioMixesView: View {
                                 stationTile(station)
                             }
                             .buttonStyle(.plain)
+                            .collectionContextMenu(
+                                title: station.title,
+                                shareText: "\(station.title) — \(station.subtitle)",
+                                onPlay: { performStationAction(station, mode: .play) },
+                                onShuffle: { performStationAction(station, mode: .shuffle) },
+                                onPlayNext: { performStationAction(station, mode: .playNext) },
+                                onAddToQueue: { performStationAction(station, mode: .addToQueue) }
+                            )
                         }
                     }
                     .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -66,6 +76,14 @@ struct RadioMixesView: View {
                                     featureMixCard(mix)
                                 }
                                 .buttonStyle(.plain)
+                                .collectionContextMenu(
+                                    title: mix.title,
+                                    shareText: "\(mix.title) — \(mix.subtitle)",
+                                    onPlay: { performStationAction(mix, mode: .play) },
+                                    onShuffle: { performStationAction(mix, mode: .shuffle) },
+                                    onPlayNext: { performStationAction(mix, mode: .playNext) },
+                                    onAddToQueue: { performStationAction(mix, mode: .addToQueue) }
+                                )
                             }
                         }
                         .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -82,11 +100,30 @@ struct RadioMixesView: View {
                                 .rechordTypography(ReChordTypography.headlineMedium)
                                 .foregroundStyle(palette.onBackground)
                                 .padding(.horizontal, ReChordSpacing.pageGutter)
+                                .collectionContextMenu(
+                                    title: shelf.title,
+                                    shareText: shelf.title,
+                                    onPlay: shelf.tracks.isEmpty ? nil : {
+                                        QueuePreferencesStore.shared.activeSourceName = shelf.title
+                                        playback.play(tracks: shelf.tracks, startingAt: 0)
+                                    },
+                                    onShuffle: shelf.tracks.isEmpty ? nil : {
+                                        QueuePreferencesStore.shared.activeSourceName = shelf.title
+                                        playback.play(tracks: shelf.tracks.shuffled(), startingAt: 0)
+                                    },
+                                    onPlayNext: shelf.tracks.isEmpty ? nil : {
+                                        TrackQueueActionHelper.playNext(shelf.tracks, playback: playback)
+                                    },
+                                    onAddToQueue: shelf.tracks.isEmpty ? nil : {
+                                        TrackQueueActionHelper.addToQueue(shelf.tracks, playback: playback)
+                                    }
+                                )
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: ReChordSpacing.shelfGap) {
                                     ForEach(Array(shelf.tracks.enumerated()), id: \.element.id) { index, track in
                                         Button {
+                                            QueuePreferencesStore.shared.activeSourceName = shelf.title
                                             playback.play(tracks: shelf.tracks, startingAt: index)
                                         } label: {
                                             ReChordShelfCard(title: track.title, subtitle: track.artist) {
@@ -98,6 +135,7 @@ struct RadioMixesView: View {
                                             }
                                         }
                                         .buttonStyle(.plain)
+                                        .trackContextMenu(track: track, playback: playback)
                                     }
                                 }
                                 .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -206,6 +244,36 @@ struct RadioMixesView: View {
             secondaryHex: station.secondaryHex,
             systemImage: "dot.radiowaves.left.and.right"
         )
+    }
+
+    private enum StationCollectionAction {
+        case play
+        case shuffle
+        case playNext
+        case addToQueue
+    }
+
+    private func performStationAction(_ station: RadioStationItem, mode: StationCollectionAction) {
+        Task { @MainActor in
+            do {
+                let tracks = try await YouTubeMusicClient.shared.searchSongs(query: station.searchQuery)
+                guard !tracks.isEmpty else { return }
+                switch mode {
+                case .play:
+                    QueuePreferencesStore.shared.activeSourceName = station.title
+                    playback.play(tracks: tracks, startingAt: 0)
+                case .shuffle:
+                    QueuePreferencesStore.shared.activeSourceName = station.title
+                    playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                case .playNext:
+                    TrackQueueActionHelper.playNext(tracks, playback: playback)
+                case .addToQueue:
+                    TrackQueueActionHelper.addToQueue(tracks, playback: playback)
+                }
+            } catch {
+                AppLog.log("Radio", "Failed station collection action for \(station.title): \(error.localizedDescription)", level: .error)
+            }
+        }
     }
 
     private func loadMixes() async {

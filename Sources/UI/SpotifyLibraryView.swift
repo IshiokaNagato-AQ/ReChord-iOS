@@ -274,6 +274,12 @@ struct SpotifyLibraryView: View {
                 ) {
                     pushedRoute = .likedSongs
                 }
+                .collectionContextMenu(
+                    title: "Liked Songs",
+                    shareText: "Liked Songs — Spotify",
+                    onPlay: { playSpotifyRoute(.likedSongs, shuffle: false) },
+                    onShuffle: { playSpotifyRoute(.likedSongs, shuffle: true) }
+                )
                 rowDivider
                 collectionRow(
                     title: "Top Songs",
@@ -284,6 +290,12 @@ struct SpotifyLibraryView: View {
                 ) {
                     pushedRoute = .topSongs
                 }
+                .collectionContextMenu(
+                    title: "Top Songs",
+                    shareText: "Top Songs — Spotify",
+                    onPlay: { playSpotifyRoute(.topSongs, shuffle: false) },
+                    onShuffle: { playSpotifyRoute(.topSongs, shuffle: true) }
+                )
                 rowDivider
                 collectionRow(
                     title: "Songs History",
@@ -294,6 +306,12 @@ struct SpotifyLibraryView: View {
                 ) {
                     pushedRoute = .songsHistory
                 }
+                .collectionContextMenu(
+                    title: "Songs History",
+                    shareText: "Songs History — Spotify",
+                    onPlay: { playSpotifyRoute(.songsHistory, shuffle: false) },
+                    onShuffle: { playSpotifyRoute(.songsHistory, shuffle: true) }
+                )
             }
             .background(ReChordTheme.surfaceContainer, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
@@ -333,6 +351,13 @@ struct SpotifyLibraryView: View {
                                     .frame(width: 136, alignment: .leading)
                                 }
                                 .buttonStyle(.plain)
+                                .collectionContextMenu(
+                                    title: playlist.name,
+                                    shareText: SpotifyActionMenuHelper.shareText(for: playlist),
+                                    shareURL: SpotifyActionMenuHelper.shareURL(for: playlist),
+                                    onPlay: { playSpotifyRoute(.playlist(playlist), shuffle: false) },
+                                    onShuffle: { playSpotifyRoute(.playlist(playlist), shuffle: true) }
+                                )
                             }
                         }
                         .padding(.horizontal, 20)
@@ -404,6 +429,13 @@ struct SpotifyLibraryView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .collectionContextMenu(
+                                title: playlist.name,
+                                shareText: SpotifyActionMenuHelper.shareText(for: playlist),
+                                shareURL: SpotifyActionMenuHelper.shareURL(for: playlist),
+                                onPlay: { playSpotifyRoute(.playlist(playlist), shuffle: false) },
+                                onShuffle: { playSpotifyRoute(.playlist(playlist), shuffle: true) }
+                            )
                         }
                     }
                 }
@@ -523,6 +555,28 @@ struct SpotifyLibraryView: View {
         }
         isLoadingPlaylists = false
     }
+
+    private func playSpotifyRoute(_ route: SpotifyCollectionRoute, shuffle: Bool) {
+        let queue = spotifyQueue ?? fallbackQueue
+        Task {
+            let loaded: [SpotifyTrackReference]
+            switch route {
+            case .likedSongs:
+                loaded = (try? await spotify.likedTracks()) ?? []
+            case .topSongs:
+                loaded = (try? await spotify.topTracks()) ?? []
+            case .songsHistory:
+                loaded = (try? await spotify.recentlyPlayed()) ?? []
+            case .playlist(let playlist):
+                loaded = (try? await spotify.playlistTracks(id: playlist.id)) ?? []
+            case .publicImport(_, let tracks):
+                loaded = tracks
+            }
+            guard !loaded.isEmpty else { return }
+            let sink = PlaybackControllerSink(playback: playback)
+            await queue.playList(loaded, startingAt: 0, shuffle: shuffle, sink: sink)
+        }
+    }
 }
 
 // MARK: - Spotify Collection Detail View (Non-Blocking Parallel Matching)
@@ -621,69 +675,93 @@ struct SpotifyCollectionDetailView: View {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, ref in
                             let unavailable = activeQueue.isUnavailable(ref.id)
                             let isMatching = activeQueue.matchingTrackId == ref.id
-                            Button {
-                                startPlayback(from: tracks, startingAt: index, shuffle: false)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ZStack {
-                                        ArtworkView(image: nil, remoteURL: ref.imageURL, cornerRadius: 8)
-                                            .frame(width: 48, height: 48)
-                                        if isMatching {
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .fill(.black.opacity(0.45))
-                                            ProgressView().controlSize(.small).tint(.white)
+                            HStack(spacing: 4) {
+                                Button {
+                                    startPlayback(from: tracks, startingAt: index, shuffle: false)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ZStack {
+                                            ArtworkView(image: nil, remoteURL: ref.imageURL, cornerRadius: 8)
+                                                .frame(width: 48, height: 48)
+                                            if isMatching {
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .fill(.black.opacity(0.45))
+                                                ProgressView().controlSize(.small).tint(.white)
+                                            }
+                                        }
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(ref.title)
+                                                .font(.body)
+                                                .foregroundStyle(unavailable ? ReChordTheme.secondaryText : .white)
+                                                .lineLimit(1)
+                                            Text(unavailable ? "Unavailable on YouTube Music" : (ref.artist.isEmpty ? "Spotify" : ref.artist))
+                                                .font(.caption)
+                                                .foregroundStyle(ReChordTheme.secondaryText)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 8)
+                                        if ref.durationSeconds > 0 {
+                                            Text(TimeFormatting.mmss(ref.durationSeconds))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(ReChordTheme.secondaryText)
                                         }
                                     }
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(ref.title)
-                                            .font(.body)
-                                            .foregroundStyle(unavailable ? ReChordTheme.secondaryText : .white)
-                                            .lineLimit(1)
-                                        Text(unavailable ? "Unavailable on YouTube Music" : (ref.artist.isEmpty ? "Spotify" : ref.artist))
-                                            .font(.caption)
-                                            .foregroundStyle(ReChordTheme.secondaryText)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 8)
-                                    if ref.durationSeconds > 0 {
-                                        Text(TimeFormatting.mmss(ref.durationSeconds))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(ReChordTheme.secondaryText)
-                                    }
+                                    .padding(.vertical, 8)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 8)
-                                .opacity(unavailable ? 0.45 : 1.0)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+
+                                SpotifyTrackMoreButton(
+                                    reference: ref,
+                                    playback: playback,
+                                    spotifyQueue: activeQueue,
+                                    onPlay: {
+                                        startPlayback(from: tracks, startingAt: index, shuffle: false)
+                                    }
+                                )
                             }
-                            .buttonStyle(.plain)
+                            .padding(.leading, 20)
+                            .padding(.trailing, 12)
+                            .opacity(unavailable ? 0.45 : 1.0)
                             .contextMenu {
-                                Button {
-                                    Task {
-                                        let sink = PlaybackControllerSink(playback: playback)
-                                        await activeQueue.startRadio(for: ref, sink: sink)
+                                SpotifyTrackMenuContent(
+                                    reference: ref,
+                                    playback: playback,
+                                    spotifyQueue: activeQueue,
+                                    onPlay: {
+                                        startPlayback(from: tracks, startingAt: index, shuffle: false)
                                     }
-                                } label: {
-                                    Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
-                                }
+                                )
                             }
                         }
                     }
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(fallbackLocalTracks.enumerated()), id: \.element.id) { index, track in
-                            Button {
-                                playback.play(tracks: fallbackLocalTracks, startingAt: index)
-                            } label: {
-                                TrackRowView(
+                            HStack(spacing: 4) {
+                                Button {
+                                    playback.play(tracks: fallbackLocalTracks, startingAt: index)
+                                } label: {
+                                    TrackRowView(
+                                        track: track,
+                                        artwork: nil,
+                                        isCurrent: playback.currentTrack?.id == track.id
+                                    )
+                                    .padding(.vertical, 6)
+                                }
+                                .buttonStyle(.plain)
+
+                                TrackMoreButton(
                                     track: track,
-                                    artwork: nil,
-                                    isCurrent: playback.currentTrack?.id == track.id
+                                    playback: playback
                                 )
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 6)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.leading, 20)
+                            .padding(.trailing, 12)
+                            .trackContextMenu(
+                                track: track,
+                                playback: playback
+                            )
                         }
                     }
                 }
@@ -692,9 +770,40 @@ struct SpotifyCollectionDetailView: View {
         }
         .background(ReChordTheme.background.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                CollectionMoreButton(
+                    title: titleText,
+                    shareText: collectionShareText,
+                    shareURL: collectionShareURL,
+                    onPlay: totalCount > 0 ? { playCollection(shuffle: false) } : nil,
+                    onShuffle: totalCount > 0 ? { playCollection(shuffle: true) } : nil,
+                    onPlayNext: (tracks.isEmpty && !fallbackLocalTracks.isEmpty) ? {
+                        TrackQueueActionHelper.playNext(fallbackLocalTracks, playback: playback)
+                    } : nil,
+                    onAddToQueue: (tracks.isEmpty && !fallbackLocalTracks.isEmpty) ? {
+                        TrackQueueActionHelper.addToQueue(fallbackLocalTracks, playback: playback)
+                    } : nil
+                )
+            }
+        }
         .task {
             await loadTracks()
         }
+    }
+
+    private var collectionShareText: String {
+        if case .playlist(let playlist) = route {
+            return SpotifyActionMenuHelper.shareText(for: playlist)
+        }
+        return "\(titleText) — \(subtitleText)"
+    }
+
+    private var collectionShareURL: URL? {
+        if case .playlist(let playlist) = route {
+            return SpotifyActionMenuHelper.shareURL(for: playlist)
+        }
+        return nil
     }
 
     private var headerCard: some View {
@@ -839,6 +948,133 @@ struct SpotifyCollectionDetailView: View {
             let sink = PlaybackControllerSink(playback: playback)
             await activeQueue.playList(list, startingAt: index, shuffle: shuffle, sink: sink)
         }
+    }
+}
+
+// MARK: - Shared Spotify Context Menu Helpers
+
+enum SpotifyActionMenuHelper {
+    static func shareText(for playlist: SpotifyPlaylistSummary) -> String {
+        if let owner = playlist.owner?.trimmingCharacters(in: .whitespacesAndNewlines), !owner.isEmpty {
+            return "\(playlist.name) — \(owner)"
+        }
+        return playlist.name
+    }
+
+    static func shareURL(for playlist: SpotifyPlaylistSummary) -> URL? {
+        guard let cleanId = sanitizedSpotifyId(playlist.id, prefix: "spotify:playlist:") else {
+            return nil
+        }
+        return URL(string: "https://open.spotify.com/playlist/\(cleanId)")
+    }
+
+    static func shareText(for reference: SpotifyTrackReference) -> String {
+        let artist = reference.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return artist.isEmpty ? reference.title : "\(reference.title) — \(artist)"
+    }
+
+    static func shareURL(for reference: SpotifyTrackReference) -> URL? {
+        guard let cleanId = sanitizedSpotifyId(reference.id, prefix: "spotify:track:") else {
+            return nil
+        }
+        return URL(string: "https://open.spotify.com/track/\(cleanId)")
+    }
+
+    private static func sanitizedSpotifyId(_ raw: String, prefix: String) -> String? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix(prefix) {
+            value = String(value.dropFirst(prefix.count))
+        }
+        guard value.count >= 10,
+              value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return nil
+        }
+        return value
+    }
+}
+
+struct SpotifyTrackMenuContent: View {
+    let reference: SpotifyTrackReference
+    let playback: PlaybackController
+    let spotifyQueue: SpotifyQueueCoordinator
+    var onPlay: (() -> Void)? = nil
+
+    var body: some View {
+        if let onPlay {
+            Button {
+                onPlay()
+            } label: {
+                Label("Play", systemImage: "play.fill")
+            }
+        }
+
+        Button {
+            Task {
+                if let matched = await SpotifyTrackMatcher.shared.match(reference) {
+                    TrackQueueActionHelper.playNext(matched, playback: playback)
+                }
+            }
+        } label: {
+            Label("Play Next", systemImage: "text.insert")
+        }
+
+        Button {
+            Task {
+                if let matched = await SpotifyTrackMatcher.shared.match(reference) {
+                    TrackQueueActionHelper.addToQueue(matched, playback: playback)
+                }
+            }
+        } label: {
+            Label("Add to Queue", systemImage: "text.append")
+        }
+
+        Button {
+            Task {
+                let sink = PlaybackControllerSink(playback: playback)
+                await spotifyQueue.startRadio(for: reference, sink: sink)
+            }
+        } label: {
+            Label("Start Radio", systemImage: "dot.radiowaves.left.and.right")
+        }
+
+        let text = SpotifyActionMenuHelper.shareText(for: reference)
+        if let url = SpotifyActionMenuHelper.shareURL(for: reference) {
+            ShareLink(item: url, subject: Text(reference.title), message: Text(text)) {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+        } else {
+            ShareLink(item: text) {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+        }
+    }
+}
+
+struct SpotifyTrackMoreButton: View {
+    let reference: SpotifyTrackReference
+    let playback: PlaybackController
+    let spotifyQueue: SpotifyQueueCoordinator
+    var onPlay: (() -> Void)? = nil
+
+    @Environment(\.rechordPalette) private var palette
+
+    var body: some View {
+        Menu {
+            SpotifyTrackMenuContent(
+                reference: reference,
+                playback: playback,
+                spotifyQueue: spotifyQueue,
+                onPlay: onPlay
+            )
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palette.onSurfaceVariant)
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("More options for \(reference.title)")
     }
 }
 
@@ -1019,5 +1255,70 @@ private struct SpotifyPublicLinkSheet: View {
             errorMessage = error.localizedDescription
         }
         isLoading = false
+    }
+}
+
+// MARK: - Previews
+
+#Preview("Spotify Track Actions — Dark") {
+    SpotifyTrackActionMenuPreviewHost(mode: .dark)
+}
+
+#Preview("Spotify Track Actions — True Black") {
+    SpotifyTrackActionMenuPreviewHost(mode: .amoled)
+}
+
+#Preview("Spotify Track Actions — Light") {
+    SpotifyTrackActionMenuPreviewHost(mode: .light)
+}
+
+private struct SpotifyTrackActionMenuPreviewHost: View {
+    let mode: ReChordThemeMode
+
+    private let library = LibraryStore()
+    private let sampleRef = SpotifyTrackReference(
+        id: "4cOdK2wGLETKBW3PvgPWqT",
+        title: "Midnight City",
+        artist: "M83",
+        album: "Hurry Up, We're Dreaming",
+        durationSeconds: 243
+    )
+
+    var body: some View {
+        let palette = ReChordColorTokens.palette(for: mode, systemScheme: mode == .light ? .light : .dark)
+        let playback = PlaybackController(libraryStore: library)
+        let queue = SpotifyQueueCoordinator()
+
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(sampleRef.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.onSurface)
+                Text(sampleRef.artist)
+                    .font(.caption)
+                    .foregroundStyle(palette.onSurfaceVariant)
+            }
+            Spacer()
+            SpotifyTrackMoreButton(
+                reference: sampleRef,
+                playback: playback,
+                spotifyQueue: queue,
+                onPlay: {}
+            )
+        }
+        .padding(14)
+        .background(palette.surfaceContainer, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contextMenu {
+            SpotifyTrackMenuContent(
+                reference: sampleRef,
+                playback: playback,
+                spotifyQueue: queue,
+                onPlay: {}
+            )
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.background.ignoresSafeArea())
+        .environment(\.rechordPalette, palette)
     }
 }

@@ -494,8 +494,8 @@ Ordered by **biggest immediate visible difference** to a user comparing Android 
    - Upgrading the plain `List` sheet to the frosted floating card with animated circular Fidelity Gauge, color-coded badges, and 5-stage animated vertical signal bus (`audio-pipeline-fidelity.jpg`) backed honestly by `AudioSessionSnapshot`.
 9. **Settings Categorized Hub & Live Cross-Section Search** *(Effort: M, Phase 10)*
    - Upgrading the flat `AudioSettingsView` list into `14 pt` inset grouped category cards with live search, Skin Picker / Vinyl Studio links, and appearance toggles while keeping Diagnostics Log and Credits always reachable.
-10. **Track & Browse Context Menus (`SongActionsMenu` / `BrowseActionsMenu`) + Search Typeahead** *(Effort: M)*
-    - Wiring interactive `⋮` / `⋯` popovers across Home, Explore, Search, Library, and Now Playing (`Like`, `Play Next`, `Add to Queue`, `Start Radio`, `Go to Album/Artist`, `Song Info`, `Sleep Timer`), plus live search autocomplete, auto-hiding scope switcher, and Explore duotone artwork sleeves.
+10. **Track & Browse Context Menus (`SongActionsMenu` / `BrowseActionsMenu`) + Search Typeahead** *(Effort: M — **Done ✓** on `ui-parity`)*
+    - Implemented shared `TrackActionMenus` (`TrackMenuAvailability`, `CollectionMenuAvailability`, `TrackMoreButton`, `CollectionMoreButton`, `.trackContextMenu`, `.collectionContextMenu`) across Home, Explore, Radio, Library, Queue, Spotify views, and Search (`Play Next`, `Add to Queue`, `Like/Unlike`, `Start Radio`, `Go to Artist/Album` where local navigation exists, `Share`, `Remove from Queue/Library`), plus `SearchTypeaheadStore` (250 ms debounce, stale-request cancellation, `SearchHistoryStore` + local + read-only online suggestions) and auto-hiding Search scope switcher. Remaining follow-ups: `Song Info`, `Sleep Timer`, `Add to Playlist`, and Explore duotone artwork sleeves.
 
 
 ---

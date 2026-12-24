@@ -2,6 +2,8 @@
 // See LICENSE and NOTICE for full license text and upstream credits.
 // Explore screen adapted from dabestakoh/ReChord (GPL-3.0):
 //   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/ExploreScreen.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/SongActionsMenu.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/BrowseActionsMenu.kt
 
 import SwiftUI
 
@@ -103,11 +105,30 @@ struct ExploreCatalogView: View {
                                     .rechordTypography(ReChordTypography.headlineMedium)
                                     .foregroundStyle(palette.onBackground)
                                     .padding(.horizontal, ReChordSpacing.pageGutter)
+                                    .collectionContextMenu(
+                                        title: shelf.title,
+                                        shareText: shelf.title,
+                                        onPlay: shelf.tracks.isEmpty ? nil : {
+                                            QueuePreferencesStore.shared.activeSourceName = shelf.title
+                                            playback.play(tracks: shelf.tracks, startingAt: 0)
+                                        },
+                                        onShuffle: shelf.tracks.isEmpty ? nil : {
+                                            QueuePreferencesStore.shared.activeSourceName = shelf.title
+                                            playback.play(tracks: shelf.tracks.shuffled(), startingAt: 0)
+                                        },
+                                        onPlayNext: shelf.tracks.isEmpty ? nil : {
+                                            TrackQueueActionHelper.playNext(shelf.tracks, playback: playback)
+                                        },
+                                        onAddToQueue: shelf.tracks.isEmpty ? nil : {
+                                            TrackQueueActionHelper.addToQueue(shelf.tracks, playback: playback)
+                                        }
+                                    )
 
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(spacing: ReChordSpacing.shelfGap) {
                                         ForEach(Array(shelf.tracks.enumerated()), id: \.element.id) { index, track in
                                             Button {
+                                                QueuePreferencesStore.shared.activeSourceName = shelf.title
                                                 playback.play(tracks: shelf.tracks, startingAt: index)
                                             } label: {
                                                 ReChordShelfCard(title: track.title, subtitle: track.artist) {
@@ -119,6 +140,7 @@ struct ExploreCatalogView: View {
                                                 }
                                             }
                                             .buttonStyle(.plain)
+                                            .trackContextMenu(track: track, playback: playback)
                                         }
                                     }
                                     .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -143,6 +165,14 @@ struct ExploreCatalogView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("explore_mood_\(mood.id)")
+                                .collectionContextMenu(
+                                    title: mood.title,
+                                    shareText: "\(mood.title) — \(mood.subtitle)",
+                                    onPlay: { performMoodAction(mood, mode: .play) },
+                                    onShuffle: { performMoodAction(mood, mode: .shuffle) },
+                                    onPlayNext: { performMoodAction(mood, mode: .playNext) },
+                                    onAddToQueue: { performMoodAction(mood, mode: .addToQueue) }
+                                )
                             }
                         }
                         .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -194,6 +224,36 @@ struct ExploreCatalogView: View {
             AppLog.log("Explore", "Failed to load shelves: \(error.localizedDescription)", level: .error)
         }
         isLoadingShelves = false
+    }
+
+    private enum MoodCollectionAction {
+        case play
+        case shuffle
+        case playNext
+        case addToQueue
+    }
+
+    private func performMoodAction(_ mood: ExploreMoodItem, mode: MoodCollectionAction) {
+        Task { @MainActor in
+            do {
+                let tracks = try await YouTubeMusicClient.shared.searchSongs(query: mood.searchQuery)
+                guard !tracks.isEmpty else { return }
+                switch mode {
+                case .play:
+                    QueuePreferencesStore.shared.activeSourceName = mood.title
+                    playback.play(tracks: tracks, startingAt: 0)
+                case .shuffle:
+                    QueuePreferencesStore.shared.activeSourceName = mood.title
+                    playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                case .playNext:
+                    TrackQueueActionHelper.playNext(tracks, playback: playback)
+                case .addToQueue:
+                    TrackQueueActionHelper.addToQueue(tracks, playback: playback)
+                }
+            } catch {
+                AppLog.log("Explore", "Failed mood collection action for \(mood.title): \(error.localizedDescription)", level: .error)
+            }
+        }
     }
 }
 
@@ -296,13 +356,33 @@ struct MoodPlaylistDetailView: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: ReChordRadius.tile, style: .continuous))
                 .padding(.horizontal, ReChordSpacing.pageGutter)
+                .collectionContextMenu(
+                    title: mood.title,
+                    shareText: "\(mood.title) — \(mood.subtitle)",
+                    onPlay: tracks.isEmpty ? nil : {
+                        QueuePreferencesStore.shared.activeSourceName = mood.title
+                        playback.play(tracks: tracks, startingAt: 0)
+                    },
+                    onShuffle: tracks.isEmpty ? nil : {
+                        QueuePreferencesStore.shared.activeSourceName = mood.title
+                        playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                    },
+                    onPlayNext: tracks.isEmpty ? nil : {
+                        TrackQueueActionHelper.playNext(tracks, playback: playback)
+                    },
+                    onAddToQueue: tracks.isEmpty ? nil : {
+                        TrackQueueActionHelper.addToQueue(tracks, playback: playback)
+                    }
+                )
 
                 if !tracks.isEmpty {
                     HStack(spacing: 12) {
                         ReChordPillButton("Play", systemImage: "play.fill", style: .primary) {
+                            QueuePreferencesStore.shared.activeSourceName = mood.title
                             playback.play(tracks: tracks, startingAt: 0)
                         }
                         ReChordPillButton("Shuffle", systemImage: "shuffle", style: .secondary) {
+                            QueuePreferencesStore.shared.activeSourceName = mood.title
                             let shuffled = tracks.shuffled()
                             playback.play(tracks: shuffled, startingAt: 0)
                         }
@@ -336,25 +416,25 @@ struct MoodPlaylistDetailView: View {
                 } else {
                     LazyVStack(spacing: 2) {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                            Button {
-                                playback.play(tracks: tracks, startingAt: index)
-                            } label: {
-                                TrackRowView(
-                                    track: track,
-                                    artwork: nil,
-                                    isCurrent: playback.currentTrack?.youtubeVideoId == track.youtubeVideoId
-                                )
-                                .padding(.horizontal, ReChordSpacing.pageGutter)
-                                .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
+                            HStack(spacing: 4) {
                                 Button {
-                                    playback.enqueueNext(track)
+                                    QueuePreferencesStore.shared.activeSourceName = mood.title
+                                    playback.play(tracks: tracks, startingAt: index)
                                 } label: {
-                                    Label("Play Next", systemImage: "text.insert")
+                                    TrackRowView(
+                                        track: track,
+                                        artwork: nil,
+                                        isCurrent: playback.currentTrack?.youtubeVideoId == track.youtubeVideoId
+                                    )
                                 }
+                                .buttonStyle(.plain)
+
+                                TrackMoreButton(track: track, playback: playback)
                             }
+                            .padding(.leading, ReChordSpacing.pageGutter)
+                            .padding(.trailing, max(8, ReChordSpacing.pageGutter - 8))
+                            .padding(.vertical, 6)
+                            .trackContextMenu(track: track, playback: playback)
                         }
                     }
                 }
@@ -365,6 +445,28 @@ struct MoodPlaylistDetailView: View {
         .background(palette.background.ignoresSafeArea())
         .navigationTitle(mood.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                CollectionMoreButton(
+                    title: mood.title,
+                    shareText: "\(mood.title) — \(mood.subtitle)",
+                    onPlay: tracks.isEmpty ? nil : {
+                        QueuePreferencesStore.shared.activeSourceName = mood.title
+                        playback.play(tracks: tracks, startingAt: 0)
+                    },
+                    onShuffle: tracks.isEmpty ? nil : {
+                        QueuePreferencesStore.shared.activeSourceName = mood.title
+                        playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                    },
+                    onPlayNext: tracks.isEmpty ? nil : {
+                        TrackQueueActionHelper.playNext(tracks, playback: playback)
+                    },
+                    onAddToQueue: tracks.isEmpty ? nil : {
+                        TrackQueueActionHelper.addToQueue(tracks, playback: playback)
+                    }
+                )
+            }
+        }
         .task {
             if tracks.isEmpty {
                 await loadTracks()

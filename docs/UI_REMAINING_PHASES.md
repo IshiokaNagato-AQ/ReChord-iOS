@@ -9,12 +9,12 @@ Branch: **`ui-parity`** (push to remote **`ishioka`**).
 - **GPL-3.0 headers** naming the adapted Android Kotlin file(s) from `dabestakoh/ReChord` on every adapted SwiftUI file.
 - **Always reachable:** Settings (`AudioSettingsView`), Diagnostics Log (category filter, Copy, `ShareLink`, Clear), GPL-3.0 Credits row, and Queue (from both Mini-Player and Now Playing).
 - **Locked tab order:** `Home / Explore / Library` (glass pill) + detached `Search` (circle); **Local Music** stays inside **Library**.
-- **Already completed on `ui-parity`:** Step 0 Quick Wins (`c381acd`), Phase 6 Unified Queue (`c9881a5`, `48688ee`, `8d6eacb`), Phase 7 Now Playing Default Skin (`923f212`, `48688ee`).
+- **Already completed on `ui-parity`:** Step 0 Quick Wins (`c381acd`), Phase 6 Unified Queue (`c9881a5`, `48688ee`, `8d6eacb`), Phase 7 Now Playing Default Skin (`923f212`, `48688ee`), UI-1 Gap #10 Context Menus & Search Typeahead.
 
 ---
 
-## UI-1 — Gap #10: Track & Browse Context Menus + Search Typeahead *(NEXT)*
-- **Status:** Not started.
+## UI-1 — Gap #10: Track & Browse Context Menus + Search Typeahead *(Done ✓)*
+- **Status:** Done ✓ (on `ui-parity`).
 - **Android refs:** `SongActionsMenu.kt`, `BrowseActionsMenu.kt`, `SearchScreen.kt` (see `docs/parity-gap-report.md` §6 & §16).
 - **Goal:** Add consistent interactive `⋮`/`⋯` track & card menus across Home, Explore, Search, Library, and Now Playing, plus live search typeahead and auto-hiding scope switcher.
 - **Files to touch:**
@@ -34,7 +34,7 @@ Branch: **`ui-parity`** (push to remote **`ishioka`**).
 
 ---
 
-## UI-2 — Phase 5: Library & Local Music
+## UI-2 — Phase 5: Library & Local Music *(NEXT)*
 - **Status:** Not started.
 - **Android refs:** `LibraryScreen.kt`, `DetailScreen.kt`, `LocalFolder.kt`, `LocalMusicHub.kt`, `LocalLetterIndex.kt` (see `docs/ui-port-spec.md` §8, `docs/parity-gap-report.md` §7–8).
 - **Goal:** Upgrade Local Music with Hub/Tabs toggle, all categories, A–Z jump rail, Sort menu, pinned inline search, and migrate `LibraryView.swift` to `@Environment(\.rechordPalette)` while preserving 100% of Phase 2.5 Spotify-first Library.

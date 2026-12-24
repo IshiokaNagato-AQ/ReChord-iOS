@@ -118,6 +118,7 @@ struct SpotifyHomeShelfSection: View {
     let spotifyQueue: SpotifyQueueCoordinator
     let playback: PlaybackController
     var historyStore: ListeningHistoryStore? = nil
+    var spotify: SpotifyAccountStore? = nil
     let onSeeAll: (SpotifyFrontDestination) -> Void
 
     var body: some View {
@@ -247,6 +248,10 @@ struct SpotifyHomeShelfSection: View {
                                         .frame(width: 144, alignment: .leading)
                                     }
                                     .buttonStyle(.plain)
+                                    .trackContextMenu(
+                                        track: track,
+                                        playback: playback
+                                    )
                                 }
                             }
                             .padding(.horizontal, 20)
@@ -294,14 +299,17 @@ struct SpotifyHomeShelfSection: View {
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
-                                    Button {
-                                        Task {
-                                            let sink = PlaybackControllerSink(playback: playback)
-                                            await spotifyQueue.startRadio(for: ref, sink: sink)
+                                    SpotifyTrackMenuContent(
+                                        reference: ref,
+                                        playback: playback,
+                                        spotifyQueue: spotifyQueue,
+                                        onPlay: {
+                                            Task {
+                                                let sink = PlaybackControllerSink(playback: playback)
+                                                await spotifyQueue.playList(tracks, startingAt: index, shuffle: false, sink: sink)
+                                            }
                                         }
-                                    } label: {
-                                        Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
-                                    }
+                                    )
                                 }
                             }
                         }
@@ -373,6 +381,29 @@ struct SpotifyHomeShelfSection: View {
                             .frame(width: 144, alignment: .leading)
                         }
                         .buttonStyle(.plain)
+                        .collectionContextMenu(
+                            title: playlist.name,
+                            shareText: SpotifyActionMenuHelper.shareText(for: playlist),
+                            shareURL: SpotifyActionMenuHelper.shareURL(for: playlist),
+                            onPlay: spotify.map { store in
+                                {
+                                    Task {
+                                        guard let tracks = try? await store.playlistTracks(id: playlist.id), !tracks.isEmpty else { return }
+                                        let sink = PlaybackControllerSink(playback: playback)
+                                        await spotifyQueue.playList(tracks, startingAt: 0, shuffle: false, sink: sink)
+                                    }
+                                }
+                            },
+                            onShuffle: spotify.map { store in
+                                {
+                                    Task {
+                                        guard let tracks = try? await store.playlistTracks(id: playlist.id), !tracks.isEmpty else { return }
+                                        let sink = PlaybackControllerSink(playback: playback)
+                                        await spotifyQueue.playList(tracks, startingAt: 0, shuffle: true, sink: sink)
+                                    }
+                                }
+                            }
+                        )
                     }
                 }
                 .padding(.horizontal, 20)
@@ -473,6 +504,25 @@ struct SpotifyPlaylistsListView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .collectionContextMenu(
+                        title: playlist.name,
+                        shareText: SpotifyActionMenuHelper.shareText(for: playlist),
+                        shareURL: SpotifyActionMenuHelper.shareURL(for: playlist),
+                        onPlay: {
+                            Task {
+                                guard let tracks = try? await spotify.playlistTracks(id: playlist.id), !tracks.isEmpty else { return }
+                                let sink = PlaybackControllerSink(playback: playback)
+                                await spotifyQueue.playList(tracks, startingAt: 0, shuffle: false, sink: sink)
+                            }
+                        },
+                        onShuffle: {
+                            Task {
+                                guard let tracks = try? await spotify.playlistTracks(id: playlist.id), !tracks.isEmpty else { return }
+                                let sink = PlaybackControllerSink(playback: playback)
+                                await spotifyQueue.playList(tracks, startingAt: 0, shuffle: true, sink: sink)
+                            }
+                        }
+                    )
                 }
             }
             .padding(.top, 8)

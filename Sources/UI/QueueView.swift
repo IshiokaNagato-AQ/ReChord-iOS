@@ -301,6 +301,11 @@ struct QueueView: View {
                             .opacity(0.74)
                     }
                     .buttonStyle(.plain)
+                    .trackContextMenu(
+                        track: item.track,
+                        playback: playback,
+                        preferences: preferences
+                    )
                 }
             }
         }
@@ -387,6 +392,14 @@ struct QueueView: View {
                     }
                 }
         }
+        .trackContextMenu(
+            track: item.track,
+            playback: playback,
+            preferences: preferences,
+            onRemoveFromQueue: {
+                removeSingleItem(item)
+            }
+        )
         .offset(y: isDragging ? dragTranslationY : 0)
         .zIndex(isDragging ? 2 : 0)
         .accessibilityIdentifier("queue_row_\(item.upNextOffset ?? item.queueIndex)")

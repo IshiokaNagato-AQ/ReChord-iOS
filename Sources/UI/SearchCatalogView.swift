@@ -4,6 +4,7 @@
 //   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/SearchScreen.kt
 
 import SwiftUI
+import UIKit
 
 private enum SearchScope: String, CaseIterable, Identifiable {
     case online = "YouTube Music"
@@ -27,9 +28,15 @@ struct SearchCatalogView: View {
     @State private var onlineResults: [Track] = []
     @State private var isSearching = false
     @State private var searchError: String?
+    @State private var lastSubmittedQuery: String = ""
     @State private var history = SearchHistoryStore.shared
+    @State private var typeahead = SearchTypeaheadStore()
 
     private let quickSuggestions = ["Stars Align", "Lo-Fi Chill", "OPM Acoustic", "City Pop", "Wuthering Waves OST"]
+
+    private var showScopeSwitcher: Bool {
+        SearchTypeaheadStore.shouldShowScopeSwitcher(query: query)
+    }
 
     var body: some View {
         NavigationStack {
@@ -70,10 +77,7 @@ struct SearchCatalogView: View {
 
                     if !query.isEmpty {
                         Button {
-                            query = ""
-                            onlineResults = []
-                            searchError = nil
-                            activeFilter = .all
+                            clearSearch()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(palette.onSurfaceVariant)
@@ -88,12 +92,15 @@ struct SearchCatalogView: View {
                 .overlay(SquirclePillShape().stroke(palette.hairline, lineWidth: 0.8))
                 .padding(.horizontal, ReChordSpacing.pageGutter)
 
-                // Scope switcher (YouTube Music | Local Library)
-                ReChordSegmentedControl(
-                    options: SearchScope.allCases,
-                    selection: $scope
-                ) { $0.rawValue }
-                .padding(.horizontal, ReChordSpacing.pageGutter)
+                // Scope switcher (YouTube Music | Local Library) — auto-hides while typing
+                if showScopeSwitcher {
+                    ReChordSegmentedControl(
+                        options: SearchScope.allCases,
+                        selection: $scope
+                    ) { $0.rawValue }
+                    .padding(.horizontal, ReChordSpacing.pageGutter)
+                    .transition(reduceAnimation ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
 
                 if scope == .local {
                     localSearchBody
@@ -101,8 +108,37 @@ struct SearchCatalogView: View {
                     onlineSearchBody
                 }
             }
+            .animation(reduceAnimation ? nil : .easeInOut(duration: 0.2), value: showScopeSwitcher)
             .background(palette.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+            .onChange(of: query) { _, newValue in
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed != lastSubmittedQuery {
+                    onlineResults = []
+                    searchError = nil
+                    activeFilter = .all
+                    typeahead.updateQuery(
+                        newValue,
+                        historyQueries: history.queries,
+                        localTracks: libraryStore.tracks,
+                        includeOnline: scope == .online
+                    )
+                }
+            }
+            .onChange(of: scope) { _, newScope in
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    typeahead.updateQuery(
+                        query,
+                        historyQueries: history.queries,
+                        localTracks: libraryStore.tracks,
+                        includeOnline: newScope == .online
+                    )
+                }
+            }
+            .onDisappear {
+                typeahead.cancel()
+            }
         }
     }
 
@@ -123,21 +159,36 @@ struct SearchCatalogView: View {
                     LazyVStack(spacing: 2) {
                         Color.clear.frame(height: 0).id("rechord_scroll_top")
                         ForEach(Array(localMatches.enumerated()), id: \.element.id) { idx, track in
-                        Button {
-                            playback.play(tracks: localMatches, startingAt: idx)
-                        } label: {
-                            TrackRowView(
-                                track: track,
-                                artwork: libraryStore.artworkImage(for: track.artworkFileName),
-                                isCurrent: playback.currentTrack?.id == track.id
-                            )
+                            HStack(spacing: 8) {
+                                Button {
+                                    playback.play(tracks: localMatches, startingAt: idx)
+                                } label: {
+                                    searchTrackRow(
+                                        track: track,
+                                        artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                                        isCurrent: playback.currentTrack?.id == track.id
+                                    )
+                                }
+                                .buttonStyle(.plain)
+
+                                TrackMoreButton(
+                                    track: track,
+                                    playback: playback,
+                                    onGoToArtist: { navigateToArtist(track.artist) },
+                                    onGoToAlbum: { navigateToAlbum(track.album) }
+                                )
+                            }
                             .padding(.horizontal, ReChordSpacing.pageGutter)
                             .padding(.vertical, 6)
+                            .trackContextMenu(
+                                track: track,
+                                playback: playback,
+                                onGoToArtist: { navigateToArtist(track.artist) },
+                                onGoToAlbum: { navigateToAlbum(track.album) }
+                            )
                         }
-                        .buttonStyle(.plain)
                     }
-                }
-                .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                    .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
                 }
                 .onChange(of: scrollToTopToken) { _, _ in
                     if reduceAnimation {
@@ -156,6 +207,8 @@ struct SearchCatalogView: View {
 
     @ViewBuilder
     private var onlineSearchBody: some View {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
         if isSearching {
             ScrollView {
                 VStack(spacing: 8) {
@@ -200,21 +253,21 @@ struct SearchCatalogView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         Color.clear.frame(height: 0).id("rechord_scroll_top")
                         switch activeFilter {
-                    case .all:
-                        if let top = SearchResultGrouping.topResult(from: onlineResults) {
-                            topResultCard(top)
+                        case .all:
+                            if let top = SearchResultGrouping.topResult(from: onlineResults) {
+                                topResultCard(top)
+                            }
+                            songsResultSection(onlineResults)
+                        case .songs:
+                            songsResultSection(onlineResults)
+                        case .artists:
+                            artistsResultSection(SearchResultGrouping.artistGroups(from: onlineResults))
+                        case .albums:
+                            albumsResultSection(SearchResultGrouping.albumGroups(from: onlineResults))
                         }
-                        songsResultSection(onlineResults)
-                    case .songs:
-                        songsResultSection(onlineResults)
-                    case .artists:
-                        artistsResultSection(SearchResultGrouping.artistGroups(from: onlineResults))
-                    case .albums:
-                        albumsResultSection(SearchResultGrouping.albumGroups(from: onlineResults))
                     }
-                }
-                .padding(.top, 4)
-                .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+                    .padding(.top, 4)
+                    .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
                 }
                 .onChange(of: scrollToTopToken) { _, _ in
                     if reduceAnimation {
@@ -226,10 +279,130 @@ struct SearchCatalogView: View {
                     }
                 }
             }
+        } else if !trimmedQuery.isEmpty {
+            typeaheadSearchBody(trimmedQuery: trimmedQuery)
         } else {
             emptySearchBody
         }
     }
+
+    // MARK: - Live Typeahead Body
+
+    private func typeaheadSearchBody(trimmedQuery: String) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if !typeahead.textSuggestions.isEmpty {
+                    VStack(spacing: 2) {
+                        ForEach(typeahead.textSuggestions) { suggestion in
+                            HStack(spacing: 8) {
+                                Button {
+                                    query = suggestion.text
+                                    Task { await runSearch() }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: suggestionIcon(for: suggestion.source))
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(palette.onSurfaceVariant)
+                                            .frame(width: 20)
+                                        Text(suggestion.text)
+                                            .rechordTypography(ReChordTypography.bodyLarge)
+                                            .foregroundStyle(palette.onSurface)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    query = suggestion.text
+                                } label: {
+                                    Image(systemName: "arrow.up.left")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(palette.onSurfaceVariant)
+                                        .frame(width: 32, height: 32)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Fill search with \(suggestion.text)")
+                            }
+                            .padding(.horizontal, ReChordSpacing.pageGutter)
+                        }
+                    }
+                }
+
+                ReChordPillButton("Search YouTube Music for \"\(trimmedQuery)\"", systemImage: "magnifyingglass", style: .primary) {
+                    Task { await runSearch() }
+                }
+                .padding(.horizontal, ReChordSpacing.pageGutter)
+                .padding(.top, 2)
+
+                if !typeahead.mediaSuggestions.isEmpty {
+                    Text("Instant Matches")
+                        .rechordTypography(ReChordTypography.labelMedium)
+                        .foregroundStyle(palette.onSurfaceVariant)
+                        .padding(.horizontal, ReChordSpacing.pageGutter)
+                        .padding(.top, 6)
+
+                    LazyVStack(spacing: 2) {
+                        ForEach(Array(typeahead.mediaSuggestions.enumerated()), id: \.element.id) { idx, track in
+                            HStack(spacing: 8) {
+                                Button {
+                                    if track.isOnline {
+                                        playback.playOnlineTrackWithRadio(track)
+                                    } else {
+                                        playback.play(tracks: typeahead.mediaSuggestions, startingAt: idx)
+                                    }
+                                } label: {
+                                    searchTrackRow(
+                                        track: track,
+                                        artwork: track.isOnline ? nil : libraryStore.artworkImage(for: track.artworkFileName),
+                                        isCurrent: isCurrentTrack(track)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+
+                                TrackMoreButton(
+                                    track: track,
+                                    playback: playback,
+                                    onGoToArtist: { navigateToArtist(track.artist) },
+                                    onGoToAlbum: { navigateToAlbum(track.album) }
+                                )
+                            }
+                            .padding(.horizontal, ReChordSpacing.pageGutter)
+                            .padding(.vertical, 6)
+                            .trackContextMenu(
+                                track: track,
+                                playback: playback,
+                                onGoToArtist: { navigateToArtist(track.artist) },
+                                onGoToAlbum: { navigateToAlbum(track.album) }
+                            )
+                        }
+                    }
+                } else if typeahead.isLoadingOnline {
+                    VStack(spacing: 6) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            ReChordSongRowSkeleton()
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+        }
+    }
+
+    private func suggestionIcon(for source: SearchSuggestionSource) -> String {
+        switch source {
+        case .history: return "clock.arrow.circlepath"
+        case .localTrack: return "music.note"
+        case .localArtist: return "person.wave.2"
+        case .localAlbum: return "square.stack"
+        }
+    }
+
+    // MARK: - Search Result Sections
 
     private func topResultCard(_ track: Track) -> some View {
         ReChordCard(cornerRadius: ReChordRadius.topResult) {
@@ -256,6 +429,13 @@ struct SearchCatalogView: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
+
+                    TrackMoreButton(
+                        track: track,
+                        playback: playback,
+                        onGoToArtist: { navigateToArtist(track.artist) },
+                        onGoToAlbum: { navigateToAlbum(track.album) }
+                    )
                 }
 
                 HStack(spacing: 10) {
@@ -264,7 +444,7 @@ struct SearchCatalogView: View {
                     }
                     .frame(height: 42)
                     ReChordPillButton("Play Next", systemImage: "text.insert", style: .secondary) {
-                        playback.enqueueNext(track)
+                        TrackQueueActionHelper.playNext(track, playback: playback)
                     }
                     .frame(height: 42)
                 }
@@ -272,31 +452,45 @@ struct SearchCatalogView: View {
             .padding(14)
         }
         .padding(.horizontal, ReChordSpacing.pageGutter)
+        .trackContextMenu(
+            track: track,
+            playback: playback,
+            onGoToArtist: { navigateToArtist(track.artist) },
+            onGoToAlbum: { navigateToAlbum(track.album) }
+        )
     }
 
     private func songsResultSection(_ tracks: [Track]) -> some View {
         LazyVStack(spacing: 2) {
             ForEach(tracks) { track in
-                Button {
-                    playback.playOnlineTrackWithRadio(track)
-                } label: {
-                    TrackRowView(
-                        track: track,
-                        artwork: nil,
-                        isCurrent: playback.currentTrack?.youtubeVideoId == track.youtubeVideoId
-                    )
-                    .padding(.horizontal, ReChordSpacing.pageGutter)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("search_result_row")
-                .contextMenu {
+                HStack(spacing: 8) {
                     Button {
-                        playback.enqueueNext(track)
+                        playback.playOnlineTrackWithRadio(track)
                     } label: {
-                        Label("Play Next", systemImage: "text.insert")
+                        searchTrackRow(
+                            track: track,
+                            artwork: nil,
+                            isCurrent: isCurrentTrack(track)
+                        )
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("search_result_row")
+
+                    TrackMoreButton(
+                        track: track,
+                        playback: playback,
+                        onGoToArtist: { navigateToArtist(track.artist) },
+                        onGoToAlbum: { navigateToAlbum(track.album) }
+                    )
                 }
+                .padding(.horizontal, ReChordSpacing.pageGutter)
+                .padding(.vertical, 6)
+                .trackContextMenu(
+                    track: track,
+                    playback: playback,
+                    onGoToArtist: { navigateToArtist(track.artist) },
+                    onGoToAlbum: { navigateToAlbum(track.album) }
+                )
             }
         }
     }
@@ -304,40 +498,53 @@ struct SearchCatalogView: View {
     private func artistsResultSection(_ groups: [SearchResultGrouping.ArtistGroup]) -> some View {
         LazyVStack(spacing: 10) {
             ForEach(groups) { group in
-                Button {
-                    if let first = group.tracks.first {
+                HStack(spacing: 8) {
+                    Button {
                         playback.play(tracks: group.tracks, startingAt: 0)
-                        _ = first
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        ArtworkView(
-                            image: nil,
-                            remoteURL: group.tracks.first?.remoteArtworkURL,
-                            cornerRadius: 26
-                        )
-                        .frame(width: 52, height: 52)
-                        .clipShape(Circle())
+                    } label: {
+                        HStack(spacing: 12) {
+                            ArtworkView(
+                                image: nil,
+                                remoteURL: group.tracks.first?.remoteArtworkURL,
+                                cornerRadius: 26
+                            )
+                            .frame(width: 52, height: 52)
+                            .clipShape(Circle())
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(group.artist)
-                                .rechordTypography(ReChordTypography.titleMedium)
-                                .foregroundStyle(palette.onSurface)
-                                .lineLimit(1)
-                            Text("\(group.tracks.count) \(group.tracks.count == 1 ? "song" : "songs")")
-                                .rechordTypography(ReChordTypography.bodyMedium)
-                                .foregroundStyle(palette.onSurfaceVariant)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(group.artist)
+                                    .rechordTypography(ReChordTypography.titleMedium)
+                                    .foregroundStyle(palette.onSurface)
+                                    .lineLimit(1)
+                                Text("\(group.tracks.count) \(group.tracks.count == 1 ? "song" : "songs")")
+                                    .rechordTypography(ReChordTypography.bodyMedium)
+                                    .foregroundStyle(palette.onSurfaceVariant)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        Spacer()
-                        Image(systemName: "play.fill")
-                            .font(.caption)
-                            .foregroundStyle(palette.onSurfaceVariant)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, ReChordSpacing.pageGutter)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+
+                    CollectionMoreButton(
+                        title: group.artist,
+                        shareText: group.artist,
+                        onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
+                        onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                        onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
+                        onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                    )
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, ReChordSpacing.pageGutter)
+                .padding(.vertical, 4)
+                .collectionContextMenu(
+                    title: group.artist,
+                    shareText: group.artist,
+                    onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
+                    onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                    onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
+                    onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                )
             }
         }
     }
@@ -353,50 +560,65 @@ struct SearchCatalogView: View {
             } else {
                 LazyVStack(spacing: 10) {
                     ForEach(groups) { group in
-                        Button {
-                            playback.play(tracks: group.tracks, startingAt: 0)
-                        } label: {
-                            HStack(spacing: 12) {
-                                ArtworkView(
-                                    image: nil,
-                                    remoteURL: group.tracks.first?.remoteArtworkURL,
-                                    cornerRadius: ReChordRadius.rowThumb
-                                )
-                                .frame(width: 52, height: 52)
+                        let shareText = "\(group.album) — \(group.artist)"
+                        HStack(spacing: 8) {
+                            Button {
+                                playback.play(tracks: group.tracks, startingAt: 0)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ArtworkView(
+                                        image: nil,
+                                        remoteURL: group.tracks.first?.remoteArtworkURL,
+                                        cornerRadius: ReChordRadius.rowThumb
+                                    )
+                                    .frame(width: 52, height: 52)
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(group.album)
-                                        .rechordTypography(ReChordTypography.titleMedium)
-                                        .foregroundStyle(palette.onSurface)
-                                        .lineLimit(1)
-                                    Text("\(group.artist) · \(group.tracks.count) tracks")
-                                        .rechordTypography(ReChordTypography.bodyMedium)
-                                        .foregroundStyle(palette.onSurfaceVariant)
-                                        .lineLimit(1)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(group.album)
+                                            .rechordTypography(ReChordTypography.titleMedium)
+                                            .foregroundStyle(palette.onSurface)
+                                            .lineLimit(1)
+                                        Text("\(group.artist) · \(group.tracks.count) tracks")
+                                            .rechordTypography(ReChordTypography.bodyMedium)
+                                            .foregroundStyle(palette.onSurfaceVariant)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
                                 }
-                                Spacer()
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, ReChordSpacing.pageGutter)
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+
+                            CollectionMoreButton(
+                                title: group.album,
+                                shareText: shareText,
+                                onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
+                                onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                                onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
+                                onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                            )
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, ReChordSpacing.pageGutter)
+                        .padding(.vertical, 4)
+                        .collectionContextMenu(
+                            title: group.album,
+                            shareText: shareText,
+                            onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
+                            onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                            onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
+                            onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                        )
                     }
                 }
             }
         }
     }
 
+    // MARK: - Empty / Idle Search Body
+
     private var emptySearchBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ReChordPillButton("Search YouTube Music for \"\(query)\"", systemImage: "magnifyingglass", style: .primary) {
-                        Task { await runSearch() }
-                    }
-                    .padding(.horizontal, ReChordSpacing.pageGutter)
-                }
-
                 if !history.queries.isEmpty {
                     HStack {
                         Text("Recent searches")
@@ -414,7 +636,7 @@ struct SearchCatalogView: View {
                     .padding(.top, 6)
 
                     ForEach(history.queries, id: \.self) { term in
-                        HStack(spacing: 12) {
+                        HStack(spacing: 8) {
                             Button {
                                 query = term
                                 Task { await runSearch() }
@@ -427,11 +649,23 @@ struct SearchCatalogView: View {
                                         .rechordTypography(ReChordTypography.bodyLarge)
                                         .foregroundStyle(palette.onSurface)
                                         .lineLimit(1)
-                                    Spacer()
+                                    Spacer(minLength: 0)
                                 }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+
+                            Button {
+                                query = term
+                            } label: {
+                                Image(systemName: "arrow.up.left")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.onSurfaceVariant)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Fill search with \(term)")
 
                             Button {
                                 history.remove(term)
@@ -440,6 +674,7 @@ struct SearchCatalogView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(palette.onSurfaceVariant)
                                     .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Remove \(term)")
@@ -456,40 +691,131 @@ struct SearchCatalogView: View {
                     .padding(.top, 8)
 
                 ForEach(quickSuggestions, id: \.self) { term in
-                    Button {
-                        query = term
-                        Task { await runSearch() }
-                    } label: {
-                        HStack {
-                            Image(systemName: "magnifyingglass")
-                                .font(.caption)
-                                .foregroundStyle(palette.onSurfaceVariant)
-                            Text(term)
-                                .rechordTypography(ReChordTypography.bodyLarge)
-                                .foregroundStyle(palette.onSurface)
-                            Spacer()
-                            Image(systemName: "arrow.up.left")
-                                .font(.caption)
-                                .foregroundStyle(palette.onSurfaceVariant)
+                    HStack(spacing: 8) {
+                        Button {
+                            query = term
+                            Task { await runSearch() }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.onSurfaceVariant)
+                                Text(term)
+                                    .rechordTypography(ReChordTypography.bodyLarge)
+                                    .foregroundStyle(palette.onSurface)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, ReChordSpacing.pageGutter)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        Button {
+                            query = term
+                        } label: {
+                            Image(systemName: "arrow.up.left")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.onSurfaceVariant)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Fill search with \(term)")
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, ReChordSpacing.pageGutter)
                 }
             }
             .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
         }
     }
 
-    private func runSearch() async {
+    // MARK: - Palette-Aware Track Row
+
+    private func searchTrackRow(track: Track, artwork: UIImage?, isCurrent: Bool) -> some View {
+        HStack(spacing: 12) {
+            ArtworkView(image: artwork, remoteURL: track.remoteArtworkURL, cornerRadius: ReChordRadius.rowThumb)
+                .frame(width: 48, height: 48)
+                .overlay {
+                    if isCurrent {
+                        RoundedRectangle(cornerRadius: ReChordRadius.rowThumb, style: .continuous)
+                            .fill(.black.opacity(0.45))
+                        Image(systemName: "waveform")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                    }
+                }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(track.title)
+                    .rechordTypography(ReChordTypography.titleMedium)
+                    .fontWeight(isCurrent ? .semibold : .medium)
+                    .foregroundStyle(palette.onSurface)
+                    .lineLimit(1)
+                Text(track.artist)
+                    .rechordTypography(ReChordTypography.bodyMedium)
+                    .foregroundStyle(palette.onSurfaceVariant)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if track.isHiRes {
+                HiResPillBadge()
+            } else if track.durationSeconds > 0 {
+                Text(TimeFormatting.mmss(track.durationSeconds))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(palette.onSurfaceVariant)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Actions
+
+    private func isCurrentTrack(_ track: Track) -> Bool {
+        if let videoId = track.youtubeVideoId, !videoId.isEmpty {
+            return playback.currentTrack?.youtubeVideoId == videoId
+        }
+        return playback.currentTrack?.id == track.id
+    }
+
+    private func clearSearch() {
+        query = ""
+        lastSubmittedQuery = ""
+        onlineResults = []
+        searchError = nil
+        activeFilter = .all
+        typeahead.clear()
+    }
+
+    private func navigateToArtist(_ artist: String) {
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        query = trimmed
+        if scope == .online {
+            Task { await runSearch(preferredFilter: .artists) }
+        }
+    }
+
+    private func navigateToAlbum(_ album: String) {
+        let trimmed = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        query = trimmed
+        if scope == .online {
+            Task { await runSearch(preferredFilter: .albums) }
+        }
+    }
+
+    private func runSearch(preferredFilter: SearchFilterKind = .all) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        typeahead.cancel()
+        lastSubmittedQuery = trimmed
         history.record(trimmed)
         isSearching = true
         searchError = nil
-        activeFilter = .all
+        activeFilter = preferredFilter
         do {
             onlineResults = try await YouTubeMusicClient.shared.searchSongs(query: trimmed)
             AppLog.log("Search", "Found \(onlineResults.count) results", level: .debug)
@@ -501,12 +827,32 @@ struct SearchCatalogView: View {
     }
 }
 
+// MARK: - Previews
+
 #Preview("Search · Dark") {
-    let model = AppModel()
-    SearchCatalogView(
-        playback: model.playback,
-        libraryStore: model.libraryStore,
-        onOpenSettings: {}
-    )
-    .preferredColorScheme(.dark)
+    SearchCatalogPreviewHost(mode: .dark)
+}
+
+#Preview("Search · True Black") {
+    SearchCatalogPreviewHost(mode: .amoled)
+}
+
+#Preview("Search · Light") {
+    SearchCatalogPreviewHost(mode: .light)
+}
+
+private struct SearchCatalogPreviewHost: View {
+    let mode: ReChordThemeMode
+
+    var body: some View {
+        let palette = ReChordColorTokens.palette(for: mode, systemScheme: mode == .light ? .light : .dark)
+        let model = AppModel()
+        SearchCatalogView(
+            playback: model.playback,
+            libraryStore: model.libraryStore,
+            onOpenSettings: {}
+        )
+        .environment(\.rechordPalette, palette)
+        .preferredColorScheme(mode == .light ? .light : .dark)
+    }
 }

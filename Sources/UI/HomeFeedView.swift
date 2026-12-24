@@ -3,6 +3,8 @@
 // Home screen adapted from dabestakoh/ReChord (GPL-3.0):
 //   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/HomeScreen.kt
 //   - sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/TopPicksShelf.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/SongActionsMenu.kt
+//   - app/src/main/java/com/music/bitchord/ui/components/BrowseActionsMenu.kt
 
 import SwiftUI
 
@@ -292,6 +294,7 @@ struct HomeFeedView: View {
                             topPickCard(track: track, index: index, isCurrent: isCurrent)
                         }
                         .buttonStyle(.plain)
+                        .trackContextMenu(track: track, playback: playback)
                     }
                 }
                 .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -402,59 +405,52 @@ struct HomeFeedView: View {
                             ForEach(column) { track in
                                 let isCurrent = playback.currentTrack?.id == track.id
                                     || (track.youtubeVideoId != nil && playback.currentTrack?.youtubeVideoId == track.youtubeVideoId)
-                                Button {
-                                    if track.isOnline {
-                                        playback.playOnlineTrackWithRadio(track)
-                                    } else {
-                                        playback.play(tracks: [track], startingAt: 0)
-                                    }
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        ArtworkView(
-                                            image: libraryStore.artworkImage(for: track.artworkFileName),
-                                            remoteURL: track.remoteArtworkURL,
-                                            cornerRadius: ReChordRadius.compactThumb
-                                        )
-                                        .frame(width: 48, height: 48)
-                                        .overlay {
-                                            if isCurrent {
-                                                RoundedRectangle(cornerRadius: ReChordRadius.compactThumb, style: .continuous)
-                                                    .fill(.black.opacity(0.45))
-                                                Image(systemName: "waveform")
-                                                    .font(.caption.bold())
-                                                    .foregroundStyle(.white)
-                                            }
-                                        }
-
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(track.title)
-                                                .rechordTypography(ReChordTypography.titleMedium)
-                                                .foregroundStyle(palette.onSurface)
-                                                .lineLimit(1)
-                                            Text(track.artist)
-                                                .rechordTypography(ReChordTypography.bodyMedium)
-                                                .foregroundStyle(palette.onSurfaceVariant)
-                                                .lineLimit(1)
-                                        }
-
-                                        Spacer(minLength: 4)
-
-                                        Image(systemName: "ellipsis")
-                                            .font(.caption)
-                                            .foregroundStyle(palette.onSurfaceVariant)
-                                            .rotationEffect(.degrees(90))
-                                    }
-                                    .frame(width: 300)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .contextMenu {
+                                HStack(spacing: 4) {
                                     Button {
-                                        playback.enqueueNext(track)
+                                        if track.isOnline {
+                                            playback.playOnlineTrackWithRadio(track)
+                                        } else {
+                                            playback.play(tracks: [track], startingAt: 0)
+                                        }
                                     } label: {
-                                        Label("Play Next", systemImage: "text.insert")
+                                        HStack(spacing: 12) {
+                                            ArtworkView(
+                                                image: libraryStore.artworkImage(for: track.artworkFileName),
+                                                remoteURL: track.remoteArtworkURL,
+                                                cornerRadius: ReChordRadius.compactThumb
+                                            )
+                                            .frame(width: 48, height: 48)
+                                            .overlay {
+                                                if isCurrent {
+                                                    RoundedRectangle(cornerRadius: ReChordRadius.compactThumb, style: .continuous)
+                                                        .fill(.black.opacity(0.45))
+                                                    Image(systemName: "waveform")
+                                                        .font(.caption.bold())
+                                                        .foregroundStyle(.white)
+                                                }
+                                            }
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(track.title)
+                                                    .rechordTypography(ReChordTypography.titleMedium)
+                                                    .foregroundStyle(palette.onSurface)
+                                                    .lineLimit(1)
+                                                Text(track.artist)
+                                                    .rechordTypography(ReChordTypography.bodyMedium)
+                                                    .foregroundStyle(palette.onSurfaceVariant)
+                                                    .lineLimit(1)
+                                            }
+
+                                            Spacer(minLength: 4)
+                                        }
+                                        .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(.plain)
+
+                                    TrackMoreButton(track: track, playback: playback)
                                 }
+                                .frame(width: 300)
+                                .trackContextMenu(track: track, playback: playback)
                             }
                         }
                     }
@@ -560,6 +556,14 @@ struct HomeFeedView: View {
                             .frame(width: ReChordSpacing.shelfCardWidth, alignment: .leading)
                         }
                         .buttonStyle(.plain)
+                        .collectionContextMenu(
+                            title: mood.title,
+                            shareText: "\(mood.title) — \(mood.subtitle)",
+                            onPlay: { performMoodAction(mood, mode: .play) },
+                            onShuffle: { performMoodAction(mood, mode: .shuffle) },
+                            onPlayNext: { performMoodAction(mood, mode: .playNext) },
+                            onAddToQueue: { performMoodAction(mood, mode: .addToQueue) }
+                        )
                     }
                 }
                 .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -575,11 +579,30 @@ struct HomeFeedView: View {
                 .rechordTypography(ReChordTypography.headlineMedium)
                 .foregroundStyle(palette.onBackground)
                 .padding(.horizontal, ReChordSpacing.pageGutter)
+                .collectionContextMenu(
+                    title: shelf.title,
+                    shareText: shelf.title,
+                    onPlay: shelf.tracks.isEmpty ? nil : {
+                        QueuePreferencesStore.shared.activeSourceName = shelf.title
+                        playback.play(tracks: shelf.tracks, startingAt: 0)
+                    },
+                    onShuffle: shelf.tracks.isEmpty ? nil : {
+                        QueuePreferencesStore.shared.activeSourceName = shelf.title
+                        playback.play(tracks: shelf.tracks.shuffled(), startingAt: 0)
+                    },
+                    onPlayNext: shelf.tracks.isEmpty ? nil : {
+                        TrackQueueActionHelper.playNext(shelf.tracks, playback: playback)
+                    },
+                    onAddToQueue: shelf.tracks.isEmpty ? nil : {
+                        TrackQueueActionHelper.addToQueue(shelf.tracks, playback: playback)
+                    }
+                )
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: ReChordSpacing.shelfGap) {
                     ForEach(Array(shelf.tracks.enumerated()), id: \.element.id) { index, track in
                         Button {
+                            QueuePreferencesStore.shared.activeSourceName = shelf.title
                             playback.play(tracks: shelf.tracks, startingAt: index)
                         } label: {
                             ReChordShelfCard(title: track.title, subtitle: track.artist) {
@@ -591,9 +614,40 @@ struct HomeFeedView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .trackContextMenu(track: track, playback: playback)
                     }
                 }
                 .padding(.horizontal, ReChordSpacing.pageGutter)
+            }
+        }
+    }
+
+    private enum MoodCollectionAction {
+        case play
+        case shuffle
+        case playNext
+        case addToQueue
+    }
+
+    private func performMoodAction(_ mood: ExploreMoodItem, mode: MoodCollectionAction) {
+        Task { @MainActor in
+            do {
+                let tracks = try await YouTubeMusicClient.shared.searchSongs(query: mood.searchQuery)
+                guard !tracks.isEmpty else { return }
+                switch mode {
+                case .play:
+                    QueuePreferencesStore.shared.activeSourceName = mood.title
+                    playback.play(tracks: tracks, startingAt: 0)
+                case .shuffle:
+                    QueuePreferencesStore.shared.activeSourceName = mood.title
+                    playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                case .playNext:
+                    TrackQueueActionHelper.playNext(tracks, playback: playback)
+                case .addToQueue:
+                    TrackQueueActionHelper.addToQueue(tracks, playback: playback)
+                }
+            } catch {
+                AppLog.log("Home", "Failed mood collection action for \(mood.title): \(error.localizedDescription)", level: .error)
             }
         }
     }

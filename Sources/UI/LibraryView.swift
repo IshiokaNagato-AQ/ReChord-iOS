@@ -10,6 +10,8 @@ private enum LibraryHubRoute: Hashable {
     case spotifyPlaylists([SpotifyPlaylistSummary])
     case localMusic
     case history
+    case album(AlbumGroup)
+    case artist(ArtistGroup)
 }
 
 /// Library Hub matching upstream `dabestakoh/ReChord`'s `LibraryScreen.kt`:
@@ -76,6 +78,12 @@ struct LibraryView: View {
                                 ) {
                                     pushedRoute = .spotifyCollection(.likedSongs)
                                 }
+                                .collectionContextMenu(
+                                    title: "Liked Songs",
+                                    shareText: "Liked Songs — Spotify",
+                                    onPlay: { playSpotifyQuickCollection(.likedSongs, shuffle: false) },
+                                    onShuffle: { playSpotifyQuickCollection(.likedSongs, shuffle: true) }
+                                )
                                 linkDivider
                                 libraryLinkRow(
                                     title: "Playlists",
@@ -100,6 +108,12 @@ struct LibraryView: View {
                                 ) {
                                     pushedRoute = .spotifyCollection(.topSongs)
                                 }
+                                .collectionContextMenu(
+                                    title: "Top Songs",
+                                    shareText: "Top Songs — Spotify",
+                                    onPlay: { playSpotifyQuickCollection(.topSongs, shuffle: false) },
+                                    onShuffle: { playSpotifyQuickCollection(.topSongs, shuffle: true) }
+                                )
                                 linkDivider
                                 libraryLinkRow(
                                     title: "History",
@@ -110,6 +124,12 @@ struct LibraryView: View {
                                 ) {
                                     pushedRoute = .spotifyCollection(.songsHistory)
                                 }
+                                .collectionContextMenu(
+                                    title: "History",
+                                    shareText: "Listening History — Spotify",
+                                    onPlay: { playSpotifyQuickCollection(.songsHistory, shuffle: false) },
+                                    onShuffle: { playSpotifyQuickCollection(.songsHistory, shuffle: true) }
+                                )
                                 linkDivider
                                 libraryLinkRow(
                                     title: "Spotify Account & Import",
@@ -234,6 +254,25 @@ struct LibraryView: View {
                                             .frame(width: 144, alignment: .leading)
                                         }
                                         .buttonStyle(.plain)
+                                        .collectionContextMenu(
+                                            title: album.title,
+                                            shareText: "\(album.title) — \(album.artist)",
+                                            onPlay: {
+                                                playback.play(tracks: album.tracks, startingAt: 0)
+                                            },
+                                            onShuffle: {
+                                                if !playback.queue.isShuffled {
+                                                    playback.toggleShuffle()
+                                                }
+                                                playback.play(tracks: album.tracks, startingAt: 0)
+                                            },
+                                            onPlayNext: {
+                                                TrackQueueActionHelper.playNext(album.tracks, playback: playback)
+                                            },
+                                            onAddToQueue: {
+                                                TrackQueueActionHelper.addToQueue(album.tracks, playback: playback)
+                                            }
+                                        )
                                     }
                                 }
                                 .padding(.horizontal, 20)
@@ -259,22 +298,52 @@ struct LibraryView: View {
 
                             LazyVStack(spacing: 2) {
                                 ForEach(Array(historyStore.recentTracks.prefix(6).enumerated()), id: \.element.id) { index, track in
-                                    Button {
-                                        if track.isOnline {
-                                            playback.playOnlineTrackWithRadio(track)
-                                        } else {
-                                            playback.play(tracks: historyStore.recentTracks, startingAt: index)
-                                        }
-                                    } label: {
-                                        TrackRowView(
-                                            track: track,
-                                            artwork: libraryStore.artworkImage(for: track.artworkFileName),
-                                            isCurrent: playback.currentTrack?.id == track.id
-                                        )
-                                        .padding(.horizontal, 20)
-                                        .padding(.vertical, 6)
+                                    let matchedArtist = libraryStore.matchingArtist(for: track)
+                                    let matchedAlbum = libraryStore.matchingAlbum(for: track)
+                                    let goToArtist: (() -> Void)? = matchedArtist.map { artist in
+                                        { pushedRoute = .artist(artist) }
                                     }
-                                    .buttonStyle(.plain)
+                                    let goToAlbum: (() -> Void)? = matchedAlbum.map { album in
+                                        { pushedRoute = .album(album) }
+                                    }
+                                    let removeLocal: (() -> Void)? = track.isOnline ? nil : {
+                                        libraryStore.removeTrack(track)
+                                    }
+
+                                    HStack(spacing: 4) {
+                                        Button {
+                                            if track.isOnline {
+                                                playback.playOnlineTrackWithRadio(track)
+                                            } else {
+                                                playback.play(tracks: historyStore.recentTracks, startingAt: index)
+                                            }
+                                        } label: {
+                                            TrackRowView(
+                                                track: track,
+                                                artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                                                isCurrent: playback.currentTrack?.id == track.id
+                                            )
+                                            .padding(.vertical, 6)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        TrackMoreButton(
+                                            track: track,
+                                            playback: playback,
+                                            onGoToArtist: goToArtist,
+                                            onGoToAlbum: goToAlbum,
+                                            onRemoveFromLibrary: removeLocal
+                                        )
+                                    }
+                                    .padding(.leading, 20)
+                                    .padding(.trailing, 12)
+                                    .trackContextMenu(
+                                        track: track,
+                                        playback: playback,
+                                        onGoToArtist: goToArtist,
+                                        onGoToAlbum: goToAlbum,
+                                        onRemoveFromLibrary: removeLocal
+                                    )
                                 }
                             }
                         }
@@ -328,11 +397,48 @@ struct LibraryView: View {
                         libraryStore: libraryStore,
                         playback: playback
                     )
+                case .album(let album):
+                    AlbumDetailView(album: album, libraryStore: libraryStore, playback: playback)
+                case .artist(let artist):
+                    ArtistDetailView(artist: artist, libraryStore: libraryStore, playback: playback)
                 }
             }
             .task(id: spotify.isConnected) {
                 await spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected)
             }
+        }
+    }
+
+    private func playSpotifyQuickCollection(_ route: SpotifyCollectionRoute, shuffle: Bool) {
+        Task {
+            let loaded: [SpotifyTrackReference]
+            switch route {
+            case .likedSongs:
+                if let cached = spotifyFrontStore.likedSongsState.value, !cached.isEmpty {
+                    loaded = cached
+                } else {
+                    loaded = (try? await spotify.likedTracks()) ?? []
+                }
+            case .topSongs:
+                if let cached = spotifyFrontStore.topSongsState.value, !cached.isEmpty {
+                    loaded = cached
+                } else {
+                    loaded = (try? await spotify.topTracks()) ?? []
+                }
+            case .songsHistory:
+                if let cached = spotifyFrontStore.listeningHistoryState.value, !cached.isEmpty {
+                    loaded = cached
+                } else {
+                    loaded = (try? await spotify.recentlyPlayed()) ?? []
+                }
+            case .playlist(let playlist):
+                loaded = (try? await spotify.playlistTracks(id: playlist.id)) ?? []
+            case .publicImport(_, let tracks):
+                loaded = tracks
+            }
+            guard !loaded.isEmpty else { return }
+            let sink = PlaybackControllerSink(playback: playback)
+            await spotifyQueue.playList(loaded, startingAt: 0, shuffle: shuffle, sink: sink)
         }
     }
 
@@ -411,6 +517,8 @@ struct LocalMusicView: View {
     @State private var selectedTab: LocalMusicTab = .songs
     @State private var searchText: String = ""
     @State private var pickerMode: ImportPickerMode?
+    @State private var selectedAlbum: AlbumGroup?
+    @State private var selectedArtist: ArtistGroup?
 
     private var filteredTracks: [Track] {
         let base = libraryStore.search(query: searchText)
@@ -538,30 +646,48 @@ struct LocalMusicView: View {
                         } else {
                             LazyVStack(spacing: 0) {
                                 ForEach(Array(filteredTracks.enumerated()), id: \.element.id) { index, track in
-                                    Button {
-                                        playback.play(tracks: filteredTracks, startingAt: index)
-                                    } label: {
-                                        TrackRowView(
-                                            track: track,
-                                            artwork: libraryStore.artworkImage(for: track.artworkFileName),
-                                            isCurrent: playback.currentTrack?.id == track.id
-                                        )
-                                        .padding(.horizontal, 20)
-                                        .padding(.vertical, 8)
+                                    let matchedArtist = libraryStore.matchingArtist(for: track)
+                                    let matchedAlbum = libraryStore.matchingAlbum(for: track)
+                                    let goToArtist: (() -> Void)? = matchedArtist.map { artist in
+                                        { selectedArtist = artist }
                                     }
-                                    .buttonStyle(.plain)
-                                    .contextMenu {
+                                    let goToAlbum: (() -> Void)? = matchedAlbum.map { album in
+                                        { selectedAlbum = album }
+                                    }
+                                    let removeLocal: (() -> Void)? = track.isOnline ? nil : {
+                                        libraryStore.removeTrack(track)
+                                    }
+
+                                    HStack(spacing: 4) {
                                         Button {
-                                            playback.enqueueNext(track)
+                                            playback.play(tracks: filteredTracks, startingAt: index)
                                         } label: {
-                                            Label("Play Next", systemImage: "text.insert")
+                                            TrackRowView(
+                                                track: track,
+                                                artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                                                isCurrent: playback.currentTrack?.id == track.id
+                                            )
+                                            .padding(.vertical, 8)
                                         }
-                                        Button(role: .destructive) {
-                                            libraryStore.removeTrack(track)
-                                        } label: {
-                                            Label("Remove from Library", systemImage: "trash")
-                                        }
+                                        .buttonStyle(.plain)
+
+                                        TrackMoreButton(
+                                            track: track,
+                                            playback: playback,
+                                            onGoToArtist: goToArtist,
+                                            onGoToAlbum: goToAlbum,
+                                            onRemoveFromLibrary: removeLocal
+                                        )
                                     }
+                                    .padding(.leading, 20)
+                                    .padding(.trailing, 12)
+                                    .trackContextMenu(
+                                        track: track,
+                                        playback: playback,
+                                        onGoToArtist: goToArtist,
+                                        onGoToAlbum: goToAlbum,
+                                        onRemoveFromLibrary: removeLocal
+                                    )
                                 }
                             }
                         }
@@ -587,6 +713,25 @@ struct LocalMusicView: View {
                                     }
                                 }
                                 .buttonStyle(.plain)
+                                .collectionContextMenu(
+                                    title: album.title,
+                                    shareText: "\(album.title) — \(album.artist)",
+                                    onPlay: {
+                                        playback.play(tracks: album.tracks, startingAt: 0)
+                                    },
+                                    onShuffle: {
+                                        if !playback.queue.isShuffled {
+                                            playback.toggleShuffle()
+                                        }
+                                        playback.play(tracks: album.tracks, startingAt: 0)
+                                    },
+                                    onPlayNext: {
+                                        TrackQueueActionHelper.playNext(album.tracks, playback: playback)
+                                    },
+                                    onAddToQueue: {
+                                        TrackQueueActionHelper.addToQueue(album.tracks, playback: playback)
+                                    }
+                                )
                             }
                         }
                         .padding(.horizontal, 20)
@@ -622,6 +767,25 @@ struct LocalMusicView: View {
                                     .padding(.vertical, 8)
                                 }
                                 .buttonStyle(.plain)
+                                .collectionContextMenu(
+                                    title: artist.name,
+                                    shareText: artist.name,
+                                    onPlay: {
+                                        playback.play(tracks: artist.tracks, startingAt: 0)
+                                    },
+                                    onShuffle: {
+                                        if !playback.queue.isShuffled {
+                                            playback.toggleShuffle()
+                                        }
+                                        playback.play(tracks: artist.tracks, startingAt: 0)
+                                    },
+                                    onPlayNext: {
+                                        TrackQueueActionHelper.playNext(artist.tracks, playback: playback)
+                                    },
+                                    onAddToQueue: {
+                                        TrackQueueActionHelper.addToQueue(artist.tracks, playback: playback)
+                                    }
+                                )
                             }
                         }
                     }
@@ -663,6 +827,12 @@ struct LocalMusicView: View {
             DocumentPicker(mode: mode) { urls in
                 Task { await libraryStore.importURLs(urls) }
             }
+        }
+        .navigationDestination(item: $selectedAlbum) { album in
+            AlbumDetailView(album: album, libraryStore: libraryStore, playback: playback)
+        }
+        .navigationDestination(item: $selectedArtist) { artist in
+            ArtistDetailView(artist: artist, libraryStore: libraryStore, playback: playback)
         }
     }
 
@@ -718,6 +888,8 @@ struct ListeningHistoryView: View {
     let playback: PlaybackController
 
     @State private var filter: HistoryFilter = .recent
+    @State private var selectedAlbum: AlbumGroup?
+    @State private var selectedArtist: ArtistGroup?
 
     private var displayedEntries: [ListeningHistoryEntry] {
         switch filter {
@@ -759,35 +931,65 @@ struct ListeningHistoryView: View {
                     let tracks = displayedEntries.map(\.track)
                     LazyVStack(spacing: 2) {
                         ForEach(Array(displayedEntries.enumerated()), id: \.element.id) { index, entry in
-                            Button {
-                                if entry.track.isOnline {
-                                    playback.playOnlineTrackWithRadio(entry.track)
-                                } else {
-                                    playback.play(tracks: tracks, startingAt: index)
-                                }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    if filter == .top {
-                                        Text("\(index + 1)")
-                                            .font(.caption.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(index < 3 ? ReChordTheme.accentRed : ReChordTheme.secondaryText)
-                                            .frame(width: 22, alignment: .trailing)
-                                    }
-                                    TrackRowView(
-                                        track: entry.track,
-                                        artwork: libraryStore.artworkImage(for: entry.track.artworkFileName),
-                                        isCurrent: playback.currentTrack?.id == entry.track.id
-                                    )
-                                    if filter == .top {
-                                        Text("\(entry.playCount)×")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(ReChordTheme.secondaryText)
-                                    }
-                                }
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 6)
+                            let matchedArtist = libraryStore.matchingArtist(for: entry.track)
+                            let matchedAlbum = libraryStore.matchingAlbum(for: entry.track)
+                            let goToArtist: (() -> Void)? = matchedArtist.map { artist in
+                                { selectedArtist = artist }
                             }
-                            .buttonStyle(.plain)
+                            let goToAlbum: (() -> Void)? = matchedAlbum.map { album in
+                                { selectedAlbum = album }
+                            }
+                            let removeLocal: (() -> Void)? = entry.track.isOnline ? nil : {
+                                libraryStore.removeTrack(entry.track)
+                            }
+
+                            HStack(spacing: 4) {
+                                Button {
+                                    if entry.track.isOnline {
+                                        playback.playOnlineTrackWithRadio(entry.track)
+                                    } else {
+                                        playback.play(tracks: tracks, startingAt: index)
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        if filter == .top {
+                                            Text("\(index + 1)")
+                                                .font(.caption.weight(.bold).monospacedDigit())
+                                                .foregroundStyle(index < 3 ? ReChordTheme.accentRed : ReChordTheme.secondaryText)
+                                                .frame(width: 22, alignment: .trailing)
+                                        }
+                                        TrackRowView(
+                                            track: entry.track,
+                                            artwork: libraryStore.artworkImage(for: entry.track.artworkFileName),
+                                            isCurrent: playback.currentTrack?.id == entry.track.id
+                                        )
+                                        if filter == .top {
+                                            Text("\(entry.playCount)×")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(ReChordTheme.secondaryText)
+                                        }
+                                    }
+                                    .padding(.vertical, 6)
+                                }
+                                .buttonStyle(.plain)
+
+                                TrackMoreButton(
+                                    track: entry.track,
+                                    playback: playback,
+                                    onGoToArtist: goToArtist,
+                                    onGoToAlbum: goToAlbum,
+                                    onRemoveFromLibrary: removeLocal
+                                )
+                            }
+                            .padding(.leading, 20)
+                            .padding(.trailing, 12)
+                            .trackContextMenu(
+                                track: entry.track,
+                                playback: playback,
+                                onGoToArtist: goToArtist,
+                                onGoToAlbum: goToAlbum,
+                                onRemoveFromLibrary: removeLocal
+                            )
                         }
                     }
                 }
@@ -806,6 +1008,12 @@ struct ListeningHistoryView: View {
                     .foregroundStyle(.red)
                 }
             }
+        }
+        .navigationDestination(item: $selectedAlbum) { album in
+            AlbumDetailView(album: album, libraryStore: libraryStore, playback: playback)
+        }
+        .navigationDestination(item: $selectedArtist) { artist in
+            ArtistDetailView(artist: artist, libraryStore: libraryStore, playback: playback)
         }
     }
 }
@@ -860,6 +1068,8 @@ struct AlbumDetailView: View {
     let album: AlbumGroup
     let libraryStore: LibraryStore
     let playback: PlaybackController
+
+    @State private var selectedArtist: ArtistGroup?
 
     var body: some View {
         ScrollView {
@@ -924,39 +1134,63 @@ struct AlbumDetailView: View {
 
                 LazyVStack(spacing: 0) {
                     ForEach(Array(album.tracks.enumerated()), id: \.element.id) { index, track in
-                        Button {
-                            playback.play(tracks: album.tracks, startingAt: index)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text(track.trackNumber.map(String.init) ?? "\(index + 1)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(ReChordTheme.secondaryText)
-                                    .frame(width: 24, alignment: .trailing)
+                        let matchedArtist = libraryStore.matchingArtist(for: track)
+                        let goToArtist: (() -> Void)? = matchedArtist.map { artist in
+                            { selectedArtist = artist }
+                        }
+                        let removeLocal: (() -> Void)? = track.isOnline ? nil : {
+                            libraryStore.removeTrack(track)
+                        }
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(track.title)
-                                        .font(.body)
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    Text(track.qualitySummary)
-                                        .font(.caption2)
+                        HStack(spacing: 4) {
+                            Button {
+                                playback.play(tracks: album.tracks, startingAt: index)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text(track.trackNumber.map(String.init) ?? "\(index + 1)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(ReChordTheme.secondaryText)
+                                        .frame(width: 24, alignment: .trailing)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(track.title)
+                                            .font(.body)
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(track.qualitySummary)
+                                            .font(.caption2)
+                                            .foregroundStyle(ReChordTheme.secondaryText)
+                                    }
+
+                                    Spacer()
+
+                                    if track.isHiRes {
+                                        HiResPillBadge()
+                                    }
+                                    Text(TimeFormatting.mmss(track.durationSeconds))
+                                        .font(.caption.monospacedDigit())
                                         .foregroundStyle(ReChordTheme.secondaryText)
                                 }
-
-                                Spacer()
-
-                                if track.isHiRes {
-                                    HiResPillBadge()
-                                }
-                                Text(TimeFormatting.mmss(track.durationSeconds))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(ReChordTheme.secondaryText)
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+
+                            TrackMoreButton(
+                                track: track,
+                                playback: playback,
+                                onGoToArtist: goToArtist,
+                                onRemoveFromLibrary: removeLocal
+                            )
                         }
-                        .buttonStyle(.plain)
+                        .padding(.leading, 20)
+                        .padding(.trailing, 12)
+                        .trackContextMenu(
+                            track: track,
+                            playback: playback,
+                            onGoToArtist: goToArtist,
+                            onRemoveFromLibrary: removeLocal
+                        )
                     }
                 }
             }
@@ -964,6 +1198,32 @@ struct AlbumDetailView: View {
         }
         .background(ReChordTheme.background.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                CollectionMoreButton(
+                    title: album.title,
+                    shareText: "\(album.title) — \(album.artist)",
+                    onPlay: {
+                        playback.play(tracks: album.tracks, startingAt: 0)
+                    },
+                    onShuffle: {
+                        if !playback.queue.isShuffled {
+                            playback.toggleShuffle()
+                        }
+                        playback.play(tracks: album.tracks, startingAt: 0)
+                    },
+                    onPlayNext: {
+                        TrackQueueActionHelper.playNext(album.tracks, playback: playback)
+                    },
+                    onAddToQueue: {
+                        TrackQueueActionHelper.addToQueue(album.tracks, playback: playback)
+                    }
+                )
+            }
+        }
+        .navigationDestination(item: $selectedArtist) { artist in
+            ArtistDetailView(artist: artist, libraryStore: libraryStore, playback: playback)
+        }
     }
 }
 
@@ -972,22 +1232,48 @@ struct ArtistDetailView: View {
     let libraryStore: LibraryStore
     let playback: PlaybackController
 
+    @State private var selectedAlbum: AlbumGroup?
+
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 2) {
                 ForEach(Array(artist.tracks.enumerated()), id: \.element.id) { index, track in
-                    Button {
-                        playback.play(tracks: artist.tracks, startingAt: index)
-                    } label: {
-                        TrackRowView(
-                            track: track,
-                            artwork: libraryStore.artworkImage(for: track.artworkFileName),
-                            isCurrent: playback.currentTrack?.id == track.id
-                        )
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 8)
+                    let matchedAlbum = libraryStore.matchingAlbum(for: track)
+                    let goToAlbum: (() -> Void)? = matchedAlbum.map { album in
+                        { selectedAlbum = album }
                     }
-                    .buttonStyle(.plain)
+                    let removeLocal: (() -> Void)? = track.isOnline ? nil : {
+                        libraryStore.removeTrack(track)
+                    }
+
+                    HStack(spacing: 4) {
+                        Button {
+                            playback.play(tracks: artist.tracks, startingAt: index)
+                        } label: {
+                            TrackRowView(
+                                track: track,
+                                artwork: libraryStore.artworkImage(for: track.artworkFileName),
+                                isCurrent: playback.currentTrack?.id == track.id
+                            )
+                            .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+
+                        TrackMoreButton(
+                            track: track,
+                            playback: playback,
+                            onGoToAlbum: goToAlbum,
+                            onRemoveFromLibrary: removeLocal
+                        )
+                    }
+                    .padding(.leading, 20)
+                    .padding(.trailing, 12)
+                    .trackContextMenu(
+                        track: track,
+                        playback: playback,
+                        onGoToAlbum: goToAlbum,
+                        onRemoveFromLibrary: removeLocal
+                    )
                 }
             }
             .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
@@ -995,5 +1281,45 @@ struct ArtistDetailView: View {
         .background(ReChordTheme.background.ignoresSafeArea())
         .navigationTitle(artist.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                CollectionMoreButton(
+                    title: artist.name,
+                    shareText: artist.name,
+                    onPlay: {
+                        playback.play(tracks: artist.tracks, startingAt: 0)
+                    },
+                    onShuffle: {
+                        if !playback.queue.isShuffled {
+                            playback.toggleShuffle()
+                        }
+                        playback.play(tracks: artist.tracks, startingAt: 0)
+                    },
+                    onPlayNext: {
+                        TrackQueueActionHelper.playNext(artist.tracks, playback: playback)
+                    },
+                    onAddToQueue: {
+                        TrackQueueActionHelper.addToQueue(artist.tracks, playback: playback)
+                    }
+                )
+            }
+        }
+        .navigationDestination(item: $selectedAlbum) { album in
+            AlbumDetailView(album: album, libraryStore: libraryStore, playback: playback)
+        }
+    }
+}
+
+private extension LibraryStore {
+    func matchingAlbum(for track: Track) -> AlbumGroup? {
+        let target = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+        return albums.first { $0.title.caseInsensitiveCompare(target) == .orderedSame }
+    }
+
+    func matchingArtist(for track: Track) -> ArtistGroup? {
+        let target = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+        return artists.first { $0.name.caseInsensitiveCompare(target) == .orderedSame }
     }
 }
