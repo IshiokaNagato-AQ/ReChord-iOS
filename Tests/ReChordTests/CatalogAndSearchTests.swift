@@ -158,21 +158,21 @@ final class CatalogAndSearchTests: XCTestCase {
         )
 
         // History matches come first (prefix "City Pop" before substring "Night City"),
-        // then local prefix matches ("City Lights", "Cityscape", "Citizen"), capped at 5,
-        // with case-insensitive deduplication of "City Pop".
+        // then local prefix matches ("City Lights", "Cityscape", "City Dreams"), capped at 5,
+        // with case-insensitive deduplication of "City Pop" ("Citizen" does not contain "city").
         XCTAssertEqual(ranked.map(\.text), [
             "City Pop",
             "Night City",
             "City Lights",
             "Cityscape",
-            "Citizen"
+            "City Dreams"
         ])
         XCTAssertEqual(ranked.map(\.source), [
             .history,
             .history,
             .localArtist,
             .localTrack,
-            .localArtist
+            .localAlbum
         ])
 
         // Empty or whitespace query yields no suggestions.
