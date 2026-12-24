@@ -385,29 +385,23 @@ struct SpotifyHomeShelfSection: View {
                             title: playlist.name,
                             shareText: SpotifyActionMenuHelper.shareText(for: playlist),
                             shareURL: SpotifyActionMenuHelper.shareURL(for: playlist),
-                            onPlay: spotify == nil ? nil : {
-                                Task {
-                                    guard let store = spotify,
-                                          let tracks = try? await store.playlistTracks(id: playlist.id),
-                                          !tracks.isEmpty else { return }
-                                    let sink = PlaybackControllerSink(playback: playback)
-                                    await spotifyQueue.playList(tracks, startingAt: 0, shuffle: false, sink: sink)
-                                }
-                            },
-                            onShuffle: spotify == nil ? nil : {
-                                Task {
-                                    guard let store = spotify,
-                                          let tracks = try? await store.playlistTracks(id: playlist.id),
-                                          !tracks.isEmpty else { return }
-                                    let sink = PlaybackControllerSink(playback: playback)
-                                    await spotifyQueue.playList(tracks, startingAt: 0, shuffle: true, sink: sink)
-                                }
-                            }
+                            onPlay: spotify == nil ? nil : { playPlaylist(playlist, shuffle: false) },
+                            onShuffle: spotify == nil ? nil : { playPlaylist(playlist, shuffle: true) }
                         )
                     }
                 }
                 .padding(.horizontal, 20)
             }
+        }
+    }
+
+    private func playPlaylist(_ playlist: SpotifyPlaylistSummary, shuffle: Bool) {
+        guard let store = spotify else { return }
+        Task { @MainActor in
+            guard let tracks = try? await store.playlistTracks(id: playlist.id),
+                  !tracks.isEmpty else { return }
+            let sink = PlaybackControllerSink(playback: playback)
+            await spotifyQueue.playList(tracks, startingAt: 0, shuffle: shuffle, sink: sink)
         }
     }
 
