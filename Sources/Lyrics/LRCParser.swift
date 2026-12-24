@@ -285,7 +285,7 @@ public enum LRCParser {
     /// Solo songs (0 or 1 distinct non-group vocalist) stay left-aligned; duet songs align the secondary
     /// vocalist (`v2` or non-primary solo agents) to the trailing edge while keeping group/chorus (`v1000`) leading.
     public static func applyDuetAlignment(to lines: [LyricsLine]) -> [LyricsLine] {
-        let groupMarkers: Set<String> = ["v1000", "all", "both", "chorus", "group"]
+        let groupMarkers: Set<String> = ["v1000", "v2000", "all", "both", "chorus", "group"]
 
         var orderedSoloAgents: [String] = []
         for line in lines {

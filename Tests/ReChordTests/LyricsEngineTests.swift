@@ -469,6 +469,40 @@ final class LyricsEngineTests: XCTestCase {
         XCTAssertFalse(decoded.isBackground)
     }
 
+    func testBiniLyricsProviderFetchesTTMLWithDuetAlignment() async throws {
+        let query = LyricsQuery(
+            title: "Stars Align (feat. Astra Yao)",
+            artist: "Sān-Z",
+            durationSeconds: 231
+        )
+        let http = MockLyricsHTTPClient { req in
+            if req.url?.host == "lyrics-api.binimum.org" {
+                let searchJSON = #"{"results":[{"track_name":"Stars Align (feat. Astra Yao)","artist_name":"Sān-Z, HOYO-MiX","duration":231,"timing_type":"line","lyricsUrl":"https://lrc.red/s/FR2X42551676.ttml"}],"total":1}"#
+                return (Data(searchJSON.utf8), 200)
+            }
+            let ttml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body>
+                <div>
+                  <p begin="1:09.444" end="1:13.275" ttm:agent="v1">It's always you</p>
+                  <p begin="1:13.322" end="1:16.405" ttm:agent="v1">Always you</p>
+                  <p begin="1:18.820" end="1:25.360" ttm:agent="v2">I lost my way all the time</p>
+                  <p begin="1:27.397" end="1:33.565" ttm:agent="v2">You lifted the shadows and gave me light</p>
+                </div>
+              </body>
+            </tt>
+            """
+            return (Data(ttml.utf8), 200)
+        }
+
+        let doc = try await BiniLyricsProvider(http: http).fetchLyrics(for: query)
+        XCTAssertEqual(doc?.provider, "BiniLyrics")
+        XCTAssertEqual(doc?.syncMode, .lineSynced)
+        XCTAssertEqual(doc?.lines.count, 4)
+        XCTAssertEqual(doc?.lines.map(\.isOppositeAligned), [false, false, true, true])
+        XCTAssertEqual(doc?.lines.map(\.isBackground), [false, false, false, false])
+    }
+
     func testArtworkURLResolverUpgradesGoogleSpotifyAndYouTubeURLs() {
         let ytm544 = URL(string: "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj")!
         XCTAssertEqual(

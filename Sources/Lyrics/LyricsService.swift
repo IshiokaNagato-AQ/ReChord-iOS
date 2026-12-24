@@ -41,6 +41,7 @@ public final class LyricsService {
 
     public init(
         providers: [any LyricsProvider] = [
+            BiniLyricsProvider(),
             BetterLyricsProvider(),
             LRCLIBProvider(),
             NetEaseLyricsProvider(),

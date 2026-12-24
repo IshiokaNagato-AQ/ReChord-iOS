@@ -1,6 +1,7 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
 // Adapted from dabestakoh/ReChord (GPL-3.0):
+//   - BiniLyrics.kt
 //   - BetterLyrics.kt
 //   - DirectCatalogLyrics.kt
 //   - YouTubeLyrics.kt
@@ -46,6 +47,126 @@ enum LyricsLogHelper {
         let scheme = url.scheme?.lowercased() ?? "https"
         let host = url.host?.lowercased() ?? "unknown"
         return "\(scheme)://\(host)"
+    }
+}
+
+// MARK: - 0. BiniLyrics / lrc.red Apple Music TTML (`https://lyrics-api.binimum.org/`)
+
+public struct BiniLyricsProvider: LyricsProvider {
+    public let name = "BiniLyrics"
+    private let http: any LyricsHTTPClient
+    private let timeoutSeconds: TimeInterval
+
+    public static let searchEndpoint = "https://lyrics-api.binimum.org/"
+    public static let userAgent = "ReChord (https://github.com/dabestakoh/ReChord)"
+
+    public init(http: any LyricsHTTPClient = URLSessionLyricsHTTPClient.shared, timeoutSeconds: TimeInterval = 8.0) {
+        self.http = http
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    public func fetchLyrics(for query: LyricsQuery) async throws -> LyricsDocument? {
+        guard !query.title.isEmpty else { return nil }
+        guard var comps = URLComponents(string: Self.searchEndpoint) else { return nil }
+
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "track", value: query.title),
+            URLQueryItem(name: "artist", value: query.artist),
+        ]
+        if let album = query.album, !album.isEmpty {
+            items.append(URLQueryItem(name: "album", value: album))
+        }
+        if query.durationSeconds > 0 {
+            items.append(URLQueryItem(name: "duration", value: String(Int(query.durationSeconds.rounded()))))
+        }
+        comps.queryItems = items
+
+        guard let searchURL = comps.url else { return nil }
+        var searchReq = URLRequest(url: searchURL)
+        searchReq.timeoutInterval = timeoutSeconds
+        searchReq.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        searchReq.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let origin = LyricsLogHelper.schemeAndHost(searchURL)
+        let (searchData, searchStatus) = try await http.data(for: searchReq)
+        guard (200...299).contains(searchStatus) else {
+            AppLog.log("Lyrics", "\(name) \(origin) HTTP \(searchStatus)", level: .debug)
+            return nil
+        }
+
+        guard let ttmlURL = Self.selectBestTTMLURL(from: searchData, query: query) else {
+            return nil
+        }
+
+        var docReq = URLRequest(url: ttmlURL)
+        docReq.timeoutInterval = timeoutSeconds
+        docReq.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        docReq.setValue("application/xml, text/xml, */*", forHTTPHeaderField: "Accept")
+
+        let docOrigin = LyricsLogHelper.schemeAndHost(ttmlURL)
+        let (docData, docStatus) = try await http.data(for: docReq)
+        guard (200...299).contains(docStatus),
+              let rawText = String(data: docData, encoding: .utf8)
+        else {
+            AppLog.log("Lyrics", "\(name) \(docOrigin) TTML HTTP \(docStatus)", level: .debug)
+            return nil
+        }
+
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let doc: LyricsDocument?
+        if trimmed.hasPrefix("<") {
+            doc = LRCParser.parseTTML(trimmed, provider: name)
+        } else {
+            doc = LRCParser.parseLRC(trimmed, provider: name)
+        }
+        if let doc {
+            AppLog.log("Lyrics", "\(name) \(docOrigin) hit (\(doc.syncMode.rawValue), \(doc.lines.count) lines)", level: .debug)
+        }
+        return doc
+    }
+
+    public static func selectBestTTMLURL(from data: Data, query: LyricsQuery) -> URL? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = root["results"] as? [[String: Any]],
+              !results.isEmpty
+        else {
+            return nil
+        }
+
+        var firstAcceptable: URL?
+        for item in results {
+            guard let urlString = item["lyricsUrl"] as? String,
+                  let url = URL(string: urlString),
+                  url.scheme?.lowercased() == "https"
+            else {
+                continue
+            }
+            let candTitle = (item["track_name"] as? String) ?? ""
+            let candArtist = (item["artist_name"] as? String) ?? ""
+            let candDuration: Double? = {
+                if let d = item["duration"] as? Double { return d }
+                if let i = item["duration"] as? Int { return Double(i) }
+                return nil
+            }()
+
+            guard LyricsMatchValidator.isAcceptableMatch(
+                query: query,
+                candidateTitle: candTitle,
+                candidateArtist: candArtist,
+                candidateDuration: candDuration
+            ) else {
+                continue
+            }
+
+            let timingType = (item["timing_type"] as? String)?.lowercased()
+            if timingType == "word" {
+                return url
+            }
+            if firstAcceptable == nil {
+                firstAcceptable = url
+            }
+        }
+        return firstAcceptable
     }
 }
 
