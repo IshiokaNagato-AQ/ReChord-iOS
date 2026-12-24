@@ -84,6 +84,10 @@ public struct LyricsLine: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let text: String
     public let words: [LyricsWord]
     public let isBackingVocal: Bool
+    /// Optional vocalist identifier from TTML `ttm:agent` (e.g. `"v1"`, `"v2"`, `"v1000"`) or LRC voice tag.
+    public let agent: String?
+    /// When `true` on duet tracks, this line aligns to the trailing (right) edge like Apple Music / Android ReChord.
+    public let alignTrailing: Bool
 
     public init(
         id: Int,
@@ -91,7 +95,9 @@ public struct LyricsLine: Identifiable, Codable, Equatable, Hashable, Sendable {
         endTime: Double? = nil,
         text: String,
         words: [LyricsWord] = [],
-        isBackingVocal: Bool = false
+        isBackingVocal: Bool = false,
+        agent: String? = nil,
+        alignTrailing: Bool = false
     ) {
         self.id = id
         self.startTime = startTime
@@ -99,6 +105,24 @@ public struct LyricsLine: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.text = text
         self.words = words
         self.isBackingVocal = isBackingVocal
+        self.agent = agent
+        self.alignTrailing = alignTrailing
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, startTime, endTime, text, words, isBackingVocal, agent, alignTrailing
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.startTime = try container.decodeIfPresent(Double.self, forKey: .startTime)
+        self.endTime = try container.decodeIfPresent(Double.self, forKey: .endTime)
+        self.text = try container.decode(String.self, forKey: .text)
+        self.words = try container.decodeIfPresent([LyricsWord].self, forKey: .words) ?? []
+        self.isBackingVocal = try container.decodeIfPresent(Bool.self, forKey: .isBackingVocal) ?? false
+        self.agent = try container.decodeIfPresent(String.self, forKey: .agent)
+        self.alignTrailing = try container.decodeIfPresent(Bool.self, forKey: .alignTrailing) ?? false
     }
 
     public var isSynced: Bool { startTime != nil }

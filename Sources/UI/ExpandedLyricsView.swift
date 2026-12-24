@@ -265,6 +265,7 @@ struct ExpandedLyricsView: View {
             at: currentTimeSeconds,
             userOffsetSeconds: lyricsService.currentOffsetSeconds
         )
+        let hasDuet = document.lines.contains(\.alignTrailing)
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
@@ -276,7 +277,8 @@ struct ExpandedLyricsView: View {
                             document: document,
                             line: line,
                             index: index,
-                            activeIndex: activeIdx
+                            activeIndex: activeIdx,
+                            hasDuet: hasDuet
                         )
                         .id(line.id)
                     }
@@ -339,7 +341,8 @@ struct ExpandedLyricsView: View {
         document: LyricsDocument,
         line: LyricsLine,
         index: Int,
-        activeIndex: Int?
+        activeIndex: Int?,
+        hasDuet: Bool
     ) -> some View {
         let isSynced = document.syncMode.isSynced
         let isActive = isSynced && activeIndex == index
@@ -392,9 +395,10 @@ struct ExpandedLyricsView: View {
             }
         }()
 
+        let isTrailing = line.alignTrailing
         let xOffset: CGFloat = {
             guard isSynced, !effectiveReduceAnimation, style == .wave else { return 0 }
-            return isActive ? 4 : 0
+            return isActive ? (isTrailing ? -4 : 4) : 0
         }()
 
         let blurRadius: CGFloat = {
@@ -405,8 +409,12 @@ struct ExpandedLyricsView: View {
         }()
 
         let romanized = lyricsService.romanizationEnabled ? LyricsRomanizer.romanizeIfNonLatin(line.text) : nil
+        let stackAlignment: HorizontalAlignment = isTrailing ? .trailing : .leading
+        let frameAlignment: Alignment = isTrailing ? .trailing : .leading
+        let scaleAnchor: UnitPoint = isTrailing ? .trailing : .leading
+        let duetInset: CGFloat = hasDuet ? 36 : 0
 
-        let content = VStack(alignment: .leading, spacing: 5) {
+        let content = VStack(alignment: stackAlignment, spacing: 5) {
             if document.syncMode == .wordSynced && line.hasWordTimings {
                 wordSyncedText(
                     document: document,
@@ -428,9 +436,12 @@ struct ExpandedLyricsView: View {
                     .lineSpacing(4)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(isTrailing ? .trailing : .leading)
+        .padding(.leading, isTrailing ? duetInset : 0)
+        .padding(.trailing, isTrailing ? 0 : duetInset)
+        .frame(maxWidth: .infinity, alignment: frameAlignment)
         .opacity(lineOpacity)
-        .scaleEffect(lineScale, anchor: .leading)
+        .scaleEffect(lineScale, anchor: scaleAnchor)
         .offset(x: xOffset, y: yOffset)
         .blur(radius: blurRadius)
         .animation(

@@ -17,16 +17,18 @@ public enum LRCParser {
         let rawLines = normalizedNewlines.components(separatedBy: "\n")
 
         var offsetSeconds: Double = 0
-        var parsedEntries: [(start: Double, text: String, words: [LyricsWord])] = []
+        var parsedEntries: [(start: Double, text: String, words: [LyricsWord], agent: String?)] = []
         var hasAnyWordTimings = false
 
         let lineTagPattern = #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
         let offsetTagPattern = #"^\[offset:\s*([+-]?\d+)\s*\]$"#
         let metadataTagPattern = #"^\[[a-zA-Z]{2,}:.*\]$"#
+        let voicePrefixPattern = #"^(v\d+)\s*:\s*(.+)$"#
 
         guard let lineTagRegex = try? NSRegularExpression(pattern: lineTagPattern),
               let offsetRegex = try? NSRegularExpression(pattern: offsetTagPattern, options: [.caseInsensitive]),
-              let metadataRegex = try? NSRegularExpression(pattern: metadataTagPattern)
+              let metadataRegex = try? NSRegularExpression(pattern: metadataTagPattern),
+              let voicePrefixRegex = try? NSRegularExpression(pattern: voicePrefixPattern, options: [.caseInsensitive])
         else {
             return parsePlain(raw, provider: provider)
         }
@@ -64,8 +66,17 @@ public enum LRCParser {
                 }
             }
 
-            let bodyRaw = String(trimmed[lastMatchEnd...]).trimmingCharacters(in: .whitespaces)
+            var bodyRaw = String(trimmed[lastMatchEnd...]).trimmingCharacters(in: .whitespaces)
             guard !bodyRaw.isEmpty else { continue }
+
+            var lineAgent: String?
+            let bodyNSRange = NSRange(bodyRaw.startIndex..., in: bodyRaw)
+            if let voiceMatch = voicePrefixRegex.firstMatch(in: bodyRaw, range: bodyNSRange),
+               let agentRange = Range(voiceMatch.range(at: 1), in: bodyRaw),
+               let remainderRange = Range(voiceMatch.range(at: 2), in: bodyRaw) {
+                lineAgent = String(bodyRaw[agentRange]).lowercased()
+                bodyRaw = String(bodyRaw[remainderRange]).trimmingCharacters(in: .whitespaces)
+            }
 
             let (cleanText, words) = parseEnhancedWords(from: bodyRaw, fallbackStart: timestamps.first ?? 0)
             guard !cleanText.isEmpty else { continue }
@@ -84,7 +95,7 @@ public enum LRCParser {
                 } else {
                     shiftedWords = words
                 }
-                parsedEntries.append((start: ts, text: cleanText, words: shiftedWords))
+                parsedEntries.append((start: ts, text: cleanText, words: shiftedWords, agent: lineAgent))
             }
         }
 
@@ -125,14 +136,15 @@ public enum LRCParser {
                 endTime: lineEnd,
                 text: entry.text,
                 words: finalizedWords,
-                isBackingVocal: false
+                isBackingVocal: false,
+                agent: entry.agent
             ))
         }
 
         return LyricsDocument(
             provider: provider,
             syncMode: hasAnyWordTimings ? .wordSynced : .lineSynced,
-            lines: lines,
+            lines: applyDuetAlignment(to: lines),
             offsetSeconds: offsetSeconds
         )
     }
@@ -260,10 +272,59 @@ public enum LRCParser {
                 endTime: line.endTime,
                 text: line.text,
                 words: line.words,
-                isBackingVocal: line.isBackingVocal
+                isBackingVocal: line.isBackingVocal,
+                agent: line.agent
             )
         }
-        return LyricsDocument(provider: provider, syncMode: mode, lines: reindexed)
+        return LyricsDocument(provider: provider, syncMode: mode, lines: applyDuetAlignment(to: reindexed))
+    }
+
+    // MARK: - Duet / Multi-Voice Alignment
+
+    /// Resolves left vs right (trailing) duet alignment from TTML `ttm:agent` or LRC `v1:`/`v2:` tags.
+    /// Solo songs (0 or 1 distinct non-group vocalist) stay left-aligned; duet songs align the secondary
+    /// vocalist (`v2` or odd-indexed distinct agents) to the trailing edge while keeping group/chorus (`v1000`) leading.
+    public static func applyDuetAlignment(to lines: [LyricsLine]) -> [LyricsLine] {
+        let groupMarkers: Set<String> = ["v1000", "all", "both", "chorus", "group"]
+
+        var orderedSoloAgents: [String] = []
+        for line in lines {
+            guard let raw = line.agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !raw.isEmpty,
+                  !groupMarkers.contains(raw)
+            else { continue }
+            if !orderedSoloAgents.contains(raw) {
+                orderedSoloAgents.append(raw)
+            }
+        }
+
+        guard orderedSoloAgents.count >= 2 else { return lines }
+
+        // Prefer "v1" as primary (leading) vocalist when present; otherwise first seen agent.
+        let primaryAgent = orderedSoloAgents.contains("v1") ? "v1" : orderedSoloAgents[0]
+        var trailingAgents: Set<String> = []
+        var nonPrimaryIndex = 0
+        for agent in orderedSoloAgents where agent != primaryAgent {
+            if agent == "v2" || nonPrimaryIndex % 2 == 0 {
+                trailingAgents.insert(agent)
+            }
+            nonPrimaryIndex += 1
+        }
+
+        return lines.map { line in
+            let normalized = line.agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let isTrailing = !normalized.isEmpty && trailingAgents.contains(normalized)
+            return LyricsLine(
+                id: line.id,
+                startTime: line.startTime,
+                endTime: line.endTime,
+                text: line.text,
+                words: line.words,
+                isBackingVocal: line.isBackingVocal,
+                agent: line.agent,
+                alignTrailing: isTrailing
+            )
+        }
     }
 
     // MARK: - Plain Text Fallback
@@ -390,6 +451,7 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
     private var paragraphStart: Double?
     private var paragraphEnd: Double?
     private var paragraphIsBG = false
+    private var paragraphAgent: String?
     private var paragraphText = ""
     private var paragraphWords: [LyricsWord] = []
 
@@ -413,6 +475,9 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
             paragraphEnd = LRCParser.parseTTMLTimestamp(attributeDict["end"])
             let role = attributeDict["ttm:role"] ?? attributeDict["role"] ?? ""
             paragraphIsBG = role.lowercased() == "x-bg"
+            let rawAgent = attributeDict["ttm:agent"] ?? attributeDict["agent"]
+            let trimmedAgent = rawAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
+            paragraphAgent = (trimmedAgent?.isEmpty == false) ? trimmedAgent : nil
             paragraphText = ""
             paragraphWords = []
         } else if local == "span", inParagraph {
@@ -475,7 +540,8 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
                 endTime: end,
                 text: cleaned,
                 words: paragraphWords,
-                isBackingVocal: paragraphIsBG || (currentSpanIsBG && paragraphWords.isEmpty)
+                isBackingVocal: paragraphIsBG || (currentSpanIsBG && paragraphWords.isEmpty),
+                agent: paragraphAgent
             ))
         }
     }

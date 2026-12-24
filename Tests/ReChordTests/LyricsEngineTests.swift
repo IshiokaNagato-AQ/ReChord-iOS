@@ -368,4 +368,95 @@ final class LyricsEngineTests: XCTestCase {
         await service.load(query: query)
         XCTAssertEqual(fastMiss.callCount, 1)
     }
+
+    // MARK: 7. Duet / Multi-Voice Lyrics Alignment & High-Res Artwork Resolver
+
+    func testTTMLParserDetectsDuetVocalistsAndAlignsSecondaryTrailing() {
+        let duetTTML = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:01.00" end="00:03.00" ttm:agent="v1">It's always you</p>
+              <p begin="00:03.50" end="00:06.00" ttm:agent="v2">I lost my way all the time</p>
+              <p begin="00:06.50" end="00:09.00" ttm:agent="v1000">Together we shine</p>
+              <p begin="00:09.50" end="00:12.00" ttm:agent="v1">Could you give me a hand?</p>
+            </div>
+          </body>
+        </tt>
+        """
+        let doc = LRCParser.parseTTML(duetTTML)
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.lines.count, 4)
+        XCTAssertEqual(doc?.lines[0].agent, "v1")
+        XCTAssertEqual(doc?.lines[0].alignTrailing, false)
+        XCTAssertEqual(doc?.lines[1].agent, "v2")
+        XCTAssertEqual(doc?.lines[1].alignTrailing, true)
+        XCTAssertEqual(doc?.lines[2].agent, "v1000")
+        XCTAssertEqual(doc?.lines[2].alignTrailing, false)
+        XCTAssertEqual(doc?.lines[3].agent, "v1")
+        XCTAssertEqual(doc?.lines[3].alignTrailing, false)
+
+        // Solo track with only v1 should never right-align
+        let soloTTML = """
+        <tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div><p begin="1.0s" end="3.0s" ttm:agent="v1">Solo line</p></div></body>
+        </tt>
+        """
+        let soloDoc = LRCParser.parseTTML(soloTTML)
+        XCTAssertEqual(soloDoc?.lines.first?.alignTrailing, false)
+    }
+
+    func testLRCParserDetectsV1V2DuetPrefixes() {
+        let raw = """
+        [00:01.00]v1: Always you
+        [00:04.00]v2: Standing in front of me
+        [00:08.00]v1: Take me away
+        """
+        let doc = LRCParser.parseLRC(raw, provider: "LRCLIB")
+        XCTAssertEqual(doc?.lines.map(\.text), ["Always you", "Standing in front of me", "Take me away"])
+        XCTAssertEqual(doc?.lines.map(\.alignTrailing), [false, true, false])
+    }
+
+    func testLyricsLineDecodesLegacyJSONWithoutDuetFields() throws {
+        let legacyJSON = #"{"id":0,"startTime":1.5,"endTime":4.0,"text":"Hello","words":[],"isBackingVocal":false}"#
+        let decoded = try JSONDecoder().decode(LyricsLine.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.text, "Hello")
+        XCTAssertNil(decoded.agent)
+        XCTAssertFalse(decoded.alignTrailing)
+    }
+
+    func testArtworkURLResolverUpgradesGoogleSpotifyAndYouTubeURLs() {
+        let ytm544 = URL(string: "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj")!
+        XCTAssertEqual(
+            ArtworkURLResolver.highResURL(from: ytm544).absoluteString,
+            "https://lh3.googleusercontent.com/abc123=s0"
+        )
+
+        let ggpht120 = URL(string: "https://yt3.ggpht.com/xyz789=w120-h120-l90-rj")!
+        XCTAssertEqual(
+            ArtworkURLResolver.highResURL(from: ggpht120).absoluteString,
+            "https://yt3.ggpht.com/xyz789=s0"
+        )
+
+        let spotify64 = URL(string: "https://i.scdn.co/image/ab67616d00004851abcdef123456")!
+        XCTAssertEqual(
+            ArtworkURLResolver.highResURL(from: spotify64).absoluteString,
+            "https://i.scdn.co/image/ab67616d0000b273abcdef123456"
+        )
+
+        let spotify300 = URL(string: "https://i.scdn.co/image/ab67616d00001e02abcdef123456")!
+        XCTAssertEqual(
+            ArtworkURLResolver.highResURL(from: spotify300).absoluteString,
+            "https://i.scdn.co/image/ab67616d0000b273abcdef123456"
+        )
+
+        let ytThumb = URL(string: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")!
+        XCTAssertEqual(
+            ArtworkURLResolver.highResURL(from: ytThumb).absoluteString,
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+        )
+
+        let custom = URL(string: "https://example.com/cover.png")!
+        XCTAssertEqual(ArtworkURLResolver.highResURL(from: custom), custom)
+    }
 }
