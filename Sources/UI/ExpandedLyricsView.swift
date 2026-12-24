@@ -265,7 +265,7 @@ struct ExpandedLyricsView: View {
             at: currentTimeSeconds,
             userOffsetSeconds: lyricsService.currentOffsetSeconds
         )
-        let hasDuet = document.lines.contains(\.alignTrailing)
+        let hasDuet = document.lines.contains(where: \.alignTrailing)
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
