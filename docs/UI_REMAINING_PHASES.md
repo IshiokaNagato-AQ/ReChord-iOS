@@ -9,7 +9,7 @@ Branch: **`ui-parity`** (push to remote **`ishioka`**).
 - **GPL-3.0 headers** naming the adapted Android Kotlin file(s) from `dabestakoh/ReChord` on every adapted SwiftUI file.
 - **Always reachable:** Settings (`AudioSettingsView`), Diagnostics Log (category filter, Copy, `ShareLink`, Clear), GPL-3.0 Credits row, and Queue (from both Mini-Player and Now Playing).
 - **Locked tab order:** `Home / Explore / Library` (glass pill) + detached `Search` (circle); **Local Music** stays inside **Library**.
-- **Already completed on `ui-parity`:** Step 0 Quick Wins (`c381acd`), Phase 6 Unified Queue (`c9881a5`, `48688ee`, `8d6eacb`), Phase 7 Now Playing Default Skin (`923f212`, `48688ee`), UI-1 Gap #10 Context Menus & Search Typeahead.
+- **Already completed on `ui-parity`:** Step 0 Quick Wins (`c381acd`), Phase 6 Unified Queue (`c9881a5`, `48688ee`, `8d6eacb`), Phase 7 Now Playing Default Skin (`923f212`, `48688ee`), UI-1 Gap #10 Context Menus & Search Typeahead (`d9d9b6c`..`99a2221`), Duet Lyrics via BiniLyrics TTML (`5f08a0e`..`ce584d6`), High-Res Cover Art (`5f08a0e`, `7098084`).
 
 ---
 
