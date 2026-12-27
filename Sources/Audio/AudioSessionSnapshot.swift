@@ -126,7 +126,7 @@ public struct AudioSessionSnapshot: Equatable, Sendable {
 @Observable
 final class AudioSessionMonitor {
     private(set) var snapshot: AudioSessionSnapshot
-    private var routeChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
 
     init() {
         self.snapshot = AudioSessionSnapshot.captureCurrent()

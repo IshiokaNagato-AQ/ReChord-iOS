@@ -37,11 +37,11 @@ public final class PlaybackController {
     // Online AVPlayer engine (AAC/M4A & HLS)
     private let onlinePlayer = AVPlayer()
     private var isUsingOnlinePlayer = false
-    private var onlineEndObserver: NSObjectProtocol?
-    private var onlineStatusObs: NSKeyValueObservation?
-    private var onlineRateObs: NSKeyValueObservation?
-    private var onlineFailObserver: NSObjectProtocol?
-    private var onlineResourceLoader: OnlineStreamResourceLoader?
+    @ObservationIgnored private nonisolated(unsafe) var onlineEndObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var onlineStatusObs: NSKeyValueObservation?
+    @ObservationIgnored private nonisolated(unsafe) var onlineRateObs: NSKeyValueObservation?
+    @ObservationIgnored private nonisolated(unsafe) var onlineFailObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var onlineResourceLoader: OnlineStreamResourceLoader?
     private var onlineResolveTask: Task<Void, Never>?
     private var localStartTask: Task<Void, Never>?
     private var pendingOnlineSeekTarget: Double?
@@ -90,12 +90,12 @@ public final class PlaybackController {
     private var totalScheduledFramesSinceStart: AVAudioFramePosition = 0
     private var pendingBoundaries: [PendingBoundary] = []
 
-    private var progressTimer: Timer?
-    private var routeObserver: NSObjectProtocol?
-    private var interruptionObserver: NSObjectProtocol?
-    private var engineConfigObserver: NSObjectProtocol?
-    private var mediaServicesResetObserver: NSObjectProtocol?
-    private var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
+    @ObservationIgnored private nonisolated(unsafe) var progressTimer: Timer?
+    @ObservationIgnored private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var engineConfigObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var mediaServicesResetObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
 
     public init(libraryStore: LibraryStore, youtubeClient: YouTubeMusicClient = .shared) {
         self.libraryStore = libraryStore
@@ -600,7 +600,7 @@ public final class PlaybackController {
         }
     }
 
-    private static func describePlayerError(_ error: Error?, errorLog: AVPlayerItemErrorLog?) -> String {
+    private nonisolated static func describePlayerError(_ error: Error?, errorLog: AVPlayerItemErrorLog?) -> String {
         var parts: [String] = []
         if let ns = error as NSError? {
             parts.append("\(ns.localizedDescription) [\(ns.domain) \(ns.code)]")
