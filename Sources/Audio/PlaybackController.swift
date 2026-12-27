@@ -788,7 +788,7 @@ public final class PlaybackController {
                     AppLog.log(
                         "YT-Radio",
                         "Radio fetch attempt 1 failed for videoId=\(videoId) mode=\(mode): \(error.localizedDescription); retrying once",
-                        level: .warning
+                        level: .error
                     )
                     if radioRetryDelayNanoseconds > 0 {
                         try? await Task.sleep(nanoseconds: radioRetryDelayNanoseconds)
