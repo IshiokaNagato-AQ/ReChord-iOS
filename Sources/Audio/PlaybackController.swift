@@ -488,6 +488,8 @@ public final class PlaybackController {
                     let client = self.youtubeClient
                     let loader = OnlineStreamResourceLoader(
                         stream: stream,
+                        videoId: videoId,
+                        diskCache: .shared,
                         onReResolve: {
                             try await client.resolveAudioStream(videoId: videoId)
                         }

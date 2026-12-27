@@ -1,13 +1,77 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
+// Chunked range streaming & write-through disk caching adapted from MuwMx/YumaPlayer (GNU GPL-3.0):
+//   - app/src/main/kotlin/re/muwmix/yuma/playback/engine/ChunkedDataSource.kt
+//   - app/src/main/kotlin/re/muwmix/yuma/playback/engine/MusicServiceDataSourceFactories.kt
 
 import AVFoundation
 import Foundation
 import UniformTypeIdentifiers
 
+/// Internal abstraction over `AVAssetResourceLoadingRequest` so `OnlineStreamResourceLoader`
+/// can be exercised end-to-end with `URLSession` + mock `URLProtocol` in offline XCTests.
+internal protocol StreamLoadingRequest: AnyObject {
+    var identity: ObjectIdentifier { get }
+    var url: URL? { get }
+    var isFinished: Bool { get }
+    var isCancelled: Bool { get }
+    var hasContentInformationRequest: Bool { get }
+    var hasDataRequest: Bool { get }
+    var requestedOffset: Int64 { get }
+    var currentOffset: Int64 { get }
+    var requestedLength: Int { get }
+    var requestsAllDataToEndOfResource: Bool { get }
+
+    func populateContentInformation(contentType: String, contentLength: Int64, byteRangeSupported: Bool)
+    func respond(with data: Data)
+    func finishLoading()
+    func finishLoading(with error: Error?)
+}
+
+private final class LiveStreamLoadingRequest: StreamLoadingRequest {
+    let raw: AVAssetResourceLoadingRequest
+
+    init(_ raw: AVAssetResourceLoadingRequest) {
+        self.raw = raw
+    }
+
+    var identity: ObjectIdentifier { ObjectIdentifier(raw) }
+    var url: URL? { raw.request.url }
+    var isFinished: Bool { raw.isFinished }
+    var isCancelled: Bool { raw.isCancelled }
+    var hasContentInformationRequest: Bool { raw.contentInformationRequest != nil }
+    var hasDataRequest: Bool { raw.dataRequest != nil }
+    var requestedOffset: Int64 { raw.dataRequest?.requestedOffset ?? 0 }
+    var currentOffset: Int64 { raw.dataRequest?.currentOffset ?? 0 }
+    var requestedLength: Int { raw.dataRequest?.requestedLength ?? 0 }
+    var requestsAllDataToEndOfResource: Bool { raw.dataRequest?.requestsAllDataToEndOfResource ?? false }
+
+    func populateContentInformation(contentType: String, contentLength: Int64, byteRangeSupported: Bool) {
+        guard let info = raw.contentInformationRequest else { return }
+        info.contentType = contentType
+        info.contentLength = contentLength
+        info.isByteRangeAccessSupported = byteRangeSupported
+    }
+
+    func respond(with data: Data) {
+        raw.dataRequest?.respond(with: data)
+    }
+
+    func finishLoading() {
+        raw.finishLoading()
+    }
+
+    func finishLoading(with error: Error?) {
+        raw.finishLoading(with: error)
+    }
+}
+
 /// Bridges `AVURLAsset` range requests through `URLSession` using bounded byte-range chunks
 /// (never open-ended `bytes=0-`), matching YumaPlayer's `ChunkedDataSource` so `googlevideo.com`
 /// receives both the exact client headers and bounded `Range: bytes=start-end` requests.
+///
+/// Supports write-through persistence into `AudioDiskCache` without blocking `AVPlayer` delivery
+/// or weakening `delegateQueue` confinement (`BUG-01`) or B2 mid-song stream re-resolve.
 ///
 /// All mutable state and `AVAssetResourceLoadingRequest` callbacks are confined strictly to
 /// `delegateQueue` so `invalidate()` never races with `AVAssetResourceLoader` or `URLSession`.
@@ -18,7 +82,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     static let maxReResolveAttempts = 2
 
     private final class ChunkedRequestState {
-        let loadingRequest: AVAssetResourceLoadingRequest
+        let loadingRequest: any StreamLoadingRequest
         let chunkSize: Int64
         var nextOffset: Int64
         var targetEnd: Int64?
@@ -26,8 +90,17 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         var bytesReceivedInCurrentChunk: Int64 = 0
         var bytesDelivered: Int64 = 0
 
+        // Write-through chunk buffer bound to the exact stream identity (key, itag, totalLength)
+        // active when this chunk was issued so B2 re-resolve never splices bytes across entries.
+        var chunkStartOffset: Int64 = 0
+        var chunkCacheKey: String?
+        var chunkItag: Int = 0
+        var chunkTotalLength: Int64 = 0
+        var chunkMetadata: AudioCacheStreamMetadata?
+        var chunkBuffer: Data = Data()
+
         init(
-            loadingRequest: AVAssetResourceLoadingRequest,
+            loadingRequest: any StreamLoadingRequest,
             chunkSize: Int64,
             startOffset: Int64,
             targetEnd: Int64?
@@ -37,15 +110,34 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             self.nextOffset = startOffset
             self.targetEnd = targetEnd
         }
+
+        func resetChunkBuffer(
+            startOffset: Int64,
+            cacheKey: String?,
+            itag: Int,
+            totalLength: Int64,
+            metadata: AudioCacheStreamMetadata?
+        ) {
+            self.chunkStartOffset = startOffset
+            self.chunkCacheKey = cacheKey
+            self.chunkItag = itag
+            self.chunkTotalLength = totalLength
+            self.chunkMetadata = metadata
+            self.chunkBuffer.removeAll(keepingCapacity: true)
+        }
     }
 
     // All mutable properties below are accessed exclusively on `delegateQueue`.
     private var stream: ResolvedAudioStream
+    private let videoId: String?
+    private let diskCache: AudioDiskCache?
     private let onReResolve: (@Sendable () async throws -> ResolvedAudioStream)?
     private let delegateQueue = DispatchQueue(label: "com.rechord.audio.resourceloader", qos: .userInitiated)
     private var statesByTaskID: [Int: ChunkedRequestState] = [:]
     private var statesByRequestID: [ObjectIdentifier: ChunkedRequestState] = [:]
     private var knownContentLength: Int64?
+    private var currentItag: Int
+    private var pinnedCacheKey: String?
     private var loggedFirstChunk = false
     private var isInvalidated = false
     private var bytesServedTotal: Int64 = 0
@@ -57,12 +149,17 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     init(
         stream: ResolvedAudioStream,
+        videoId: String? = nil,
+        diskCache: AudioDiskCache? = nil,
         onReResolve: (@Sendable () async throws -> ResolvedAudioStream)? = nil,
         sessionConfiguration: URLSessionConfiguration? = nil
     ) {
         self.stream = stream
+        self.videoId = videoId
+        self.diskCache = diskCache
         self.onReResolve = onReResolve
         self.knownContentLength = Self.parseClen(from: stream.url)
+        self.currentItag = AudioDiskCache.parseItag(from: stream.url) ?? 0
         super.init()
         let config = sessionConfiguration ?? {
             let cfg = URLSessionConfiguration.ephemeral
@@ -76,6 +173,12 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         opQueue.underlyingQueue = delegateQueue
         opQueue.maxConcurrentOperationCount = 1
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: opQueue)
+
+        if diskCache != nil, videoId != nil {
+            delegateQueue.async { [weak self] in
+                self?.refreshPinnedCacheKey()
+            }
+        }
     }
 
     func makeAsset() -> AVURLAsset {
@@ -103,14 +206,43 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             isReResolving = false
 
             for state in states {
+                flushChunkBufferToCache(for: state)
                 state.currentTask?.cancel()
                 state.currentTask = nil
                 if !state.loadingRequest.isFinished && !state.loadingRequest.isCancelled {
                     state.loadingRequest.finishLoading()
                 }
             }
+            unpinCurrentCacheKey()
             session.invalidateAndCancel()
         }
+    }
+
+    /// Test-only seam to submit a mock `StreamLoadingRequest` directly on `delegateQueue`.
+    internal func submitLoadingRequestForTesting(_ request: any StreamLoadingRequest) {
+        delegateQueue.async { [self] in
+            _ = handleLoadingRequest(request)
+        }
+    }
+
+    /// Test-only seam to cancel a mock `StreamLoadingRequest` on `delegateQueue`.
+    internal func cancelLoadingRequestForTesting(_ request: any StreamLoadingRequest) {
+        delegateQueue.async { [self] in
+            cancelLoadingRequest(identity: request.identity)
+        }
+    }
+
+    /// Test-only barrier ensuring all queued work on `delegateQueue` has finished.
+    internal func drainDelegateQueueForTesting() {
+        delegateQueue.sync {}
+    }
+
+    /// Builds a proxied `rechord-stream-` URL matching `makeAsset()` for unit tests.
+    internal static func proxiedURL(for url: URL) -> URL {
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let origScheme = comps?.scheme ?? "https"
+        comps?.scheme = customSchemePrefix + origScheme
+        return comps?.url ?? url
     }
 
     // MARK: - Pure Range & Clamping Helpers (Unit Tested)
@@ -178,8 +310,19 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         _ resourceLoader: AVAssetResourceLoader,
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
     ) -> Bool {
+        handleLoadingRequest(LiveStreamLoadingRequest(loadingRequest))
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        cancelLoadingRequest(identity: ObjectIdentifier(loadingRequest))
+    }
+
+    private func handleLoadingRequest(_ loadingRequest: any StreamLoadingRequest) -> Bool {
         guard !isInvalidated else { return false }
-        guard restoredURL(from: loadingRequest.request.url) != nil else {
+        guard restoredURL(from: loadingRequest.url) != nil else {
             return false
         }
 
@@ -187,13 +330,13 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         let startOffset: Int64
         let targetEnd: Int64?
 
-        if let dataRequest = loadingRequest.dataRequest {
+        if loadingRequest.hasDataRequest {
             let total = knownContentLength ?? Self.parseClen(from: stream.url)
             let range = Self.computeByteRange(
-                requestedOffset: dataRequest.requestedOffset,
-                currentOffset: dataRequest.currentOffset,
-                requestedLength: dataRequest.requestedLength,
-                requestsAllDataToEndOfResource: dataRequest.requestsAllDataToEndOfResource,
+                requestedOffset: loadingRequest.requestedOffset,
+                currentOffset: loadingRequest.currentOffset,
+                requestedLength: loadingRequest.requestedLength,
+                requestsAllDataToEndOfResource: loadingRequest.requestsAllDataToEndOfResource,
                 knownContentLength: total
             )
             if range.finishImmediately {
@@ -215,7 +358,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             startOffset: startOffset,
             targetEnd: targetEnd
         )
-        let reqID = ObjectIdentifier(loadingRequest)
+        let reqID = loadingRequest.identity
         statesByRequestID[reqID] = state
 
         if isReResolving {
@@ -226,18 +369,99 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         return true
     }
 
-    func resourceLoader(
-        _ resourceLoader: AVAssetResourceLoader,
-        didCancel loadingRequest: AVAssetResourceLoadingRequest
-    ) {
-        let reqID = ObjectIdentifier(loadingRequest)
+    private func cancelLoadingRequest(identity reqID: ObjectIdentifier) {
         let state = statesByRequestID.removeValue(forKey: reqID)
+        if let state {
+            flushChunkBufferToCache(for: state)
+        }
         if let taskID = state?.currentTask?.taskIdentifier {
             statesByTaskID.removeValue(forKey: taskID)
         }
-        statesWaitingForReResolve.removeAll { ObjectIdentifier($0.loadingRequest) == reqID }
+        statesWaitingForReResolve.removeAll { $0.loadingRequest.identity == reqID }
         state?.currentTask?.cancel()
         state?.currentTask = nil
+    }
+
+    // MARK: - Write-Through Disk Cache Helpers (runs on `delegateQueue`)
+
+    private func activeCacheKey() -> String? {
+        guard !stream.isHLS,
+              let videoId, !videoId.isEmpty,
+              let total = knownContentLength, total > 0
+        else {
+            return nil
+        }
+        return AudioDiskCache.makeKey(
+            source: AudioDiskCache.defaultSource,
+            videoId: videoId,
+            itag: currentItag,
+            totalLength: total
+        )
+    }
+
+    private func activeStreamMetadata() -> AudioCacheStreamMetadata {
+        AudioCacheStreamMetadata(
+            mimeType: stream.mimeType,
+            bitrateKbps: stream.bitrateKbps,
+            sampleRateHz: stream.sampleRateHz,
+            durationSeconds: stream.durationSeconds,
+            clientName: stream.clientName
+        )
+    }
+
+    private func refreshPinnedCacheKey() {
+        guard let diskCache, !isInvalidated else { return }
+        let nextKey = activeCacheKey()
+        guard nextKey != pinnedCacheKey else { return }
+        if let oldKey = pinnedCacheKey {
+            diskCache.unpinActiveKey(oldKey)
+        }
+        pinnedCacheKey = nextKey
+        if let nextKey {
+            diskCache.pinActiveKey(nextKey)
+        }
+    }
+
+    private func unpinCurrentCacheKey() {
+        guard let diskCache, let oldKey = pinnedCacheKey else { return }
+        pinnedCacheKey = nil
+        diskCache.unpinActiveKey(oldKey)
+    }
+
+    private func flushChunkBufferToCache(for state: ChunkedRequestState) {
+        guard !state.chunkBuffer.isEmpty else { return }
+        let data = state.chunkBuffer
+        let start = state.chunkStartOffset
+        let end = start + Int64(data.count)
+        let key = state.chunkCacheKey
+        let itag = state.chunkItag
+        let totalLength = state.chunkTotalLength
+        let metadata = state.chunkMetadata
+
+        state.chunkBuffer.removeAll(keepingCapacity: true)
+
+        guard let diskCache,
+              let videoId, !videoId.isEmpty,
+              let key,
+              let metadata,
+              totalLength > 0,
+              start >= 0,
+              end > start,
+              end <= totalLength
+        else {
+            return
+        }
+
+        diskCache.writeAsync(
+            key: key,
+            source: AudioDiskCache.defaultSource,
+            videoId: videoId,
+            itag: itag,
+            totalLength: totalLength,
+            range: start..<end,
+            data: data,
+            metadata: metadata
+        )
     }
 
     // MARK: - Chunk Scheduling (runs on `delegateQueue`)
@@ -275,6 +499,13 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         req.setValue(rangeHeader, forHTTPHeaderField: "Range")
 
         state.bytesReceivedInCurrentChunk = 0
+        state.resetChunkBuffer(
+            startOffset: start,
+            cacheKey: activeCacheKey(),
+            itag: currentItag,
+            totalLength: knownContentLength ?? 0,
+            metadata: diskCache != nil ? activeStreamMetadata() : nil
+        )
         let task = session.dataTask(with: req)
         state.currentTask = task
         statesByTaskID[task.taskIdentifier] = state
@@ -300,12 +531,13 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 
     private func enqueueForMidSongReResolve(_ state: ChunkedRequestState, reason: String) {
+        flushChunkBufferToCache(for: state)
         if let taskID = state.currentTask?.taskIdentifier {
             statesByTaskID.removeValue(forKey: taskID)
         }
         state.currentTask = nil
 
-        if !statesWaitingForReResolve.contains(where: { ObjectIdentifier($0.loadingRequest) == ObjectIdentifier(state.loadingRequest) }) {
+        if !statesWaitingForReResolve.contains(where: { $0.loadingRequest.identity == state.loadingRequest.identity }) {
             statesWaitingForReResolve.append(state)
         }
 
@@ -329,10 +561,18 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 let refreshed = try await onReResolve()
                 self?.delegateQueue.async { [weak self] in
                     guard let self, !self.isInvalidated else { return }
+                    let previousItag = self.currentItag
+                    let refreshedItag = AudioDiskCache.parseItag(from: refreshed.url) ?? 0
                     self.stream = refreshed
+                    self.currentItag = refreshedItag
                     if let clen = Self.parseClen(from: refreshed.url), clen > 0 {
                         self.knownContentLength = clen
+                    } else if refreshedItag != previousItag {
+                        // Do not carry the old format's content length onto a different itag;
+                        // wait for the refreshed stream's Content-Range header before caching.
+                        self.knownContentLength = nil
                     }
+                    self.refreshPinnedCacheKey()
                     self.isReResolving = false
                     self.reResolveTask = nil
                     let waiting = self.statesWaitingForReResolve
@@ -426,13 +666,21 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 } else if let existingTarget = state.targetEnd, existingTarget >= resolvedTotal {
                     state.targetEnd = resolvedTotal - 1
                 }
+                if state.chunkTotalLength != resolvedTotal || state.chunkCacheKey == nil {
+                    state.chunkTotalLength = resolvedTotal
+                    state.chunkCacheKey = activeCacheKey()
+                    refreshPinnedCacheKey()
+                }
             }
 
-            if let info = state.loadingRequest.contentInformationRequest {
-                info.contentType = resolvedUTType()
-                info.contentLength = resolvedTotal
-                info.isByteRangeAccessSupported = true
-                AppLog.log("StreamLoader", "Content info: HTTP \(http.statusCode) length=\(info.contentLength) type=\(info.contentType ?? "-")")
+            if state.loadingRequest.hasContentInformationRequest {
+                let utType = resolvedUTType()
+                state.loadingRequest.populateContentInformation(
+                    contentType: utType,
+                    contentLength: resolvedTotal,
+                    byteRangeSupported: true
+                )
+                AppLog.log("StreamLoader", "Content info: HTTP \(http.statusCode) length=\(resolvedTotal) type=\(utType)")
             }
         }
         completionHandler(.allow)
@@ -454,7 +702,10 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         state.bytesDelivered += count
         bytesServedTotal += count
         state.nextOffset += count
-        state.loadingRequest.dataRequest?.respond(with: payload)
+        if diskCache != nil, state.chunkCacheKey != nil {
+            state.chunkBuffer.append(payload)
+        }
+        state.loadingRequest.respond(with: payload)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -464,13 +715,15 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
         guard !state.loadingRequest.isFinished, !state.loadingRequest.isCancelled else {
+            flushChunkBufferToCache(for: state)
             return
         }
 
         if let error = error as NSError? {
+            flushChunkBufferToCache(for: state)
             if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
                 // If waiting for mid-song re-resolve, leave state queued; otherwise clean up.
-                if !statesWaitingForReResolve.contains(where: { ObjectIdentifier($0.loadingRequest) == ObjectIdentifier(state.loadingRequest) }) {
+                if !statesWaitingForReResolve.contains(where: { $0.loadingRequest.identity == state.loadingRequest.identity }) {
                     cleanup(state)
                 }
                 return
@@ -484,9 +737,12 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
 
+        // Persist the completed chunk asynchronously via `AudioDiskCache`'s serial queue.
+        flushChunkBufferToCache(for: state)
+
         // If AVPlayer asked for a range larger than one chunk (e.g. open-ended to EOF),
         // seamlessly issue the next bounded Range chunk until targetEnd is reached.
-        if state.loadingRequest.dataRequest != nil,
+        if state.loadingRequest.hasDataRequest,
            let targetEnd = state.targetEnd,
            state.nextOffset <= targetEnd {
             if state.bytesReceivedInCurrentChunk > 0 {
@@ -498,7 +754,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 finish(state, error: nil)
                 return
             }
-            if state.bytesDelivered > 0, state.loadingRequest.dataRequest?.requestsAllDataToEndOfResource == true {
+            if state.bytesDelivered > 0, state.loadingRequest.requestsAllDataToEndOfResource {
                 finish(state, error: nil)
                 return
             }
@@ -512,6 +768,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     // MARK: - Helpers
 
     private func finish(_ state: ChunkedRequestState, error: Error?) {
+        flushChunkBufferToCache(for: state)
         cleanup(state)
         guard !state.loadingRequest.isFinished, !state.loadingRequest.isCancelled else { return }
         if let error {
@@ -522,12 +779,12 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 
     private func cleanup(_ state: ChunkedRequestState) {
-        let reqID = ObjectIdentifier(state.loadingRequest)
+        let reqID = state.loadingRequest.identity
         statesByRequestID.removeValue(forKey: reqID)
         if let taskID = state.currentTask?.taskIdentifier {
             statesByTaskID.removeValue(forKey: taskID)
         }
-        statesWaitingForReResolve.removeAll { ObjectIdentifier($0.loadingRequest) == reqID }
+        statesWaitingForReResolve.removeAll { $0.loadingRequest.identity == reqID }
         state.currentTask = nil
     }
 
