@@ -43,12 +43,26 @@ public final class PlaybackController {
     private var onlineFailObserver: NSObjectProtocol?
     private var onlineResourceLoader: OnlineStreamResourceLoader?
     private var onlineResolveTask: Task<Void, Never>?
-    private var remoteArtworkCache: [URL: UIImage] = [:]
+    private var localStartTask: Task<Void, Never>?
+    private var pendingOnlineSeekTarget: Double?
+    private let remoteArtworkCache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 40
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+    private let remoteArtworkSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.timeoutIntervalForRequest = 15
+        return URLSession(configuration: cfg)
+    }()
 
     private var currentGraphSampleRate: Double = 0
     private var generation: UInt64 = 0
     private var activeDecoder: CoreAudioTrackDecoder?
-    private var preloadedNextDecoder: (trackIndex: Int, decoder: CoreAudioTrackDecoder)?
+    private var preloadedNextDecoder: (trackId: UUID, trackIndex: Int, decoder: CoreAudioTrackDecoder)?
+    private var wasPlayingBeforeInterruption = false
 
     // Tracking accurate sample-based timeline across gapless local transitions.
     private var scheduledTrackStartSampleTime: AVAudioFramePosition = 0
@@ -61,11 +75,12 @@ public final class PlaybackController {
     private enum DrainAction {
         case none
         case stopAtEndOfQueue
-        case startNextTrackWithNewRate(Int)
+        case startNextTrackWithNewRate(trackId: UUID, fallbackIndex: Int)
     }
 
     private struct PendingBoundary {
         let boundarySampleTime: AVAudioFramePosition
+        let trackId: UUID
         let trackIndex: Int
         let durationSeconds: Double
         let sampleRate: Double
@@ -78,6 +93,9 @@ public final class PlaybackController {
     private var progressTimer: Timer?
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
+    private var engineConfigObserver: NSObjectProtocol?
+    private var mediaServicesResetObserver: NSObjectProtocol?
+    private var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
 
     public init(libraryStore: LibraryStore, youtubeClient: YouTubeMusicClient = .shared) {
         self.libraryStore = libraryStore
@@ -91,6 +109,39 @@ public final class PlaybackController {
         startProgressTimer()
     }
 
+    deinit {
+        progressTimer?.invalidate()
+        for observer in [routeObserver, interruptionObserver, engineConfigObserver, mediaServicesResetObserver, onlineEndObserver, onlineFailObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        onlineStatusObs?.invalidate()
+        onlineRateObs?.invalidate()
+        onlineResourceLoader?.invalidate()
+        for (command, token) in remoteCommandTokens {
+            command.removeTarget(token)
+        }
+        remoteArtworkSession.invalidateAndCancel()
+    }
+
+    /// Reads persisted AutoPlay preference (`rechord.queue.autoplayEnabled`, default `true`).
+    public static func isAutoplayEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: "rechord.queue.autoplayEnabled") == nil {
+            return true
+        }
+        return defaults.bool(forKey: "rechord.queue.autoplayEnabled")
+    }
+
+    /// Reads persisted AutoPlay mode (`rechord.queue.autoplayMode`, default `"familiar"`).
+    public static func currentAutoplayMode(defaults: UserDefaults = .standard) -> String {
+        let raw = defaults.string(forKey: "rechord.queue.autoplayMode")?.lowercased() ?? "familiar"
+        return raw == "discovery" ? "discovery" : "familiar"
+    }
+
+    /// Returns true when playback is parked at or within 0.25 s of track EOF (`BUG-02`).
+    public static func isAtEndOfTrack(currentTimeSeconds: Double, durationSeconds: Double) -> Bool {
+        durationSeconds > 0 && currentTimeSeconds >= max(0, durationSeconds - 0.25)
+    }
+
     // MARK: - Public Transport API
 
     public func play(tracks: [Track], startingAt index: Int = 0) {
@@ -98,18 +149,48 @@ public final class PlaybackController {
         startCurrentTrack(seekSeconds: 0)
     }
 
-    /// Plays a single online track and populates Up Next with YouTube Music Radio recommendations.
+    /// Plays `tracks` in random shuffled order (picking a random first track rather than pinning index 0).
+    public func playShuffled(tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        queue.setShuffledQueue(tracks)
+        startCurrentTrack(seekSeconds: 0)
+    }
+
+    /// Plays `tracks` in order with shuffle explicitly disabled.
+    public func playInOrder(tracks: [Track], startingAt index: Int = 0) {
+        guard !tracks.isEmpty else { return }
+        queue.setOrderedQueue(tracks, startAt: index)
+        startCurrentTrack(seekSeconds: 0)
+    }
+
+    /// Stops playback and empties the entire queue (`BUG-24`).
+    public func clearQueue() {
+        stop()
+        queue.clear()
+        durationSeconds = 0
+        updateNowPlayingInfo()
+    }
+
+    /// Plays a single online track and populates Up Next with YouTube Music Radio recommendations
+    /// when AutoPlay is enabled.
     public func playOnlineTrackWithRadio(_ track: Track) {
         queue.setQueue([track], startAt: 0)
         startCurrentTrack(seekSeconds: 0)
         guard let videoId = track.youtubeVideoId else { return }
+        guard Self.isAutoplayEnabled() else {
+            AppLog.log("YT-Radio", "AutoPlay=false mode=\(Self.currentAutoplayMode()) count=0", level: .info)
+            return
+        }
         let expectedGen = generation
+        let mode = Self.currentAutoplayMode()
         Task { [weak self] in
             guard let self else { return }
             if let radio = try? await self.youtubeClient.fetchUpNextRadio(videoId: videoId),
                self.generation == expectedGen,
                !radio.isEmpty {
-                for rec in radio.prefix(15) {
+                let filtered = radio.filter { $0.youtubeVideoId != videoId }
+                AppLog.log("YT-Radio", "AutoPlay=true mode=\(mode) count=\(filtered.count)", level: .info)
+                for rec in filtered.prefix(15) {
                     self.queue.append(rec)
                 }
             }
@@ -143,13 +224,23 @@ public final class PlaybackController {
 
     public func resume() {
         guard let track = currentTrack else { return }
+        let atEOF = Self.isAtEndOfTrack(currentTimeSeconds: currentTimeSeconds, durationSeconds: durationSeconds)
         if isUsingOnlinePlayer {
             if onlinePlayer.currentItem == nil {
-                startCurrentTrack(seekSeconds: currentTimeSeconds)
+                startCurrentTrack(seekSeconds: atEOF ? 0 : currentTimeSeconds)
                 return
             }
             do {
                 try activateSessionIfNeeded()
+                if atEOF {
+                    currentTimeSeconds = 0
+                    pendingOnlineSeekTarget = 0
+                    onlinePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.pendingOnlineSeekTarget = nil
+                        }
+                    }
+                }
                 onlinePlayer.play()
                 isPlaying = true
                 refreshAudioSnapshot()
@@ -161,12 +252,19 @@ public final class PlaybackController {
         }
 
         if activeDecoder == nil && !track.isOnline {
-            startCurrentTrack(seekSeconds: currentTimeSeconds)
+            startCurrentTrack(seekSeconds: atEOF ? 0 : currentTimeSeconds)
+            return
+        }
+        if atEOF {
+            startCurrentTrack(seekSeconds: 0)
             return
         }
         do {
             try activateSessionIfNeeded()
             if !engine.isRunning {
+                if let decoder = activeDecoder {
+                    try configureGraphIfNeeded(for: decoder.processingFormat)
+                }
                 try engine.start()
             }
             playerNode.play()
@@ -201,13 +299,21 @@ public final class PlaybackController {
     }
 
     public func seek(to seconds: Double) {
-        guard currentTrack != nil else { return }
-        let clamped = max(0, min(seconds, max(durationSeconds, 1)))
+        guard currentTrack != nil, seconds.isFinite else { return }
+        let upperBound = max(0, durationSeconds)
+        let clamped = max(0, min(seconds, upperBound))
         if isUsingOnlinePlayer {
             let target = CMTime(seconds: clamped, preferredTimescale: 1000)
-            onlinePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            pendingOnlineSeekTarget = clamped
             currentTimeSeconds = clamped
             updateNowPlayingInfo()
+            let expectedGen = generation
+            onlinePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == expectedGen else { return }
+                    self.pendingOnlineSeekTarget = nil
+                }
+            }
             return
         }
         let shouldContinue = isPlaying
@@ -218,6 +324,10 @@ public final class PlaybackController {
         generation &+= 1
         onlineResolveTask?.cancel()
         onlineResolveTask = nil
+        localStartTask?.cancel()
+        localStartTask = nil
+        pendingOnlineSeekTarget = nil
+        wasPlayingBeforeInterruption = false
         teardownOnlinePlayer()
         playerNode.stop()
         activeDecoder = nil
@@ -237,18 +347,18 @@ public final class PlaybackController {
 
     public func toggleShuffle() {
         queue.toggleShuffle()
-        preloadedNextDecoder = nil
+        invalidatePreloadedLocalNext()
     }
 
     public func cycleRepeatMode() {
         queue.repeatMode = queue.repeatMode.next
-        preloadedNextDecoder = nil
+        invalidatePreloadedLocalNext()
     }
 
     public func enqueueNext(_ track: Track) {
         let wasEmpty = currentTrack == nil
         queue.enqueueNext(track)
-        preloadedNextDecoder = nil
+        invalidatePreloadedLocalNext()
         if wasEmpty {
             startCurrentTrack(seekSeconds: 0)
         }
@@ -257,13 +367,24 @@ public final class PlaybackController {
     public func removeFromQueue(at index: Int) {
         let removingCurrent = (queue.currentIndex == index)
         queue.remove(at: index)
-        preloadedNextDecoder = nil
+        invalidatePreloadedLocalNext()
         if removingCurrent {
             if currentTrack != nil {
                 startCurrentTrack(seekSeconds: 0)
             } else {
                 stop()
             }
+        }
+    }
+
+    private func invalidatePreloadedLocalNext() {
+        preloadedNextDecoder = nil
+        // If gapless buffers for a now-stale upcoming track were already queued into `playerNode`,
+        // rebuild the local schedule cleanly from the current position (`BUG-05`).
+        if !isUsingOnlinePlayer, !pendingBoundaries.isEmpty, currentTrack != nil {
+            let elapsed = computeElapsedSeconds()
+            let wasPlaying = isPlaying
+            startCurrentTrack(seekSeconds: elapsed, autoPlay: wasPlaying)
         }
     }
 
@@ -283,6 +404,9 @@ public final class PlaybackController {
         let activeGeneration = generation
         onlineResolveTask?.cancel()
         onlineResolveTask = nil
+        localStartTask?.cancel()
+        localStartTask = nil
+        pendingOnlineSeekTarget = nil
         playbackError = nil
         activeStreamInfo = nil
         isLoadingStream = false
@@ -336,10 +460,14 @@ public final class PlaybackController {
 
         onlineResolveTask = Task { [weak self] in
             guard let self else { return }
+            // Protect next-track resolution when the screen is locked or app is backgrounded (`B1.5`).
+            let bgGuard = PlaybackBackgroundTaskGuard(name: "ReChordNextTrackResolve")
+            defer { bgGuard.end() }
+
             AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
             do {
                 let stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
-                guard self.generation == expectedGen else { return }
+                guard self.generation == expectedGen, !Task.isCancelled else { return }
 
                 AppLog.log("Playback", "Stream ready: \(stream.mimeType) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")")
                 self.activeStreamInfo = stream
@@ -357,7 +485,13 @@ public final class PlaybackController {
                     }
                     asset = AVURLAsset(url: stream.url, options: options)
                 } else {
-                    let loader = OnlineStreamResourceLoader(stream: stream)
+                    let client = self.youtubeClient
+                    let loader = OnlineStreamResourceLoader(
+                        stream: stream,
+                        onReResolve: {
+                            try await client.resolveAudioStream(videoId: videoId)
+                        }
+                    )
                     self.onlineResourceLoader = loader
                     asset = loader.makeAsset()
                 }
@@ -379,6 +513,8 @@ public final class PlaybackController {
                 if seekSeconds > 0 {
                     let target = CMTime(seconds: seekSeconds, preferredTimescale: 1000)
                     await self.onlinePlayer.seek(to: target)
+                    // Re-check generation after async seek (`BUG-07`).
+                    guard self.generation == expectedGen, !Task.isCancelled else { return }
                 }
 
                 if autoPlay {
@@ -391,7 +527,7 @@ public final class PlaybackController {
                 self.updateNowPlayingInfo()
                 self.fetchRemoteArtworkIfNeeded(for: track, expectedGen: expectedGen)
             } catch {
-                guard self.generation == expectedGen else { return }
+                guard self.generation == expectedGen, !Task.isCancelled else { return }
                 AppLog.log("Playback", "Resolve failed: \(error.localizedDescription)")
                 self.isLoadingStream = false
                 self.isPlaying = false
@@ -401,14 +537,56 @@ public final class PlaybackController {
     }
 
     private func handleOnlineTrackEnded() {
-        guard let nextIdx = queue.nextTrackIndex(forAutoAdvance: true) else {
-            isPlaying = false
-            currentTimeSeconds = durationSeconds
-            updateNowPlayingInfo()
+        let currentIdx = queue.currentIndex
+        let nextIdx = queue.nextTrackIndex(forAutoAdvance: true)
+        AppLog.log(
+            "Playback",
+            "Online track ended; currentIdx=\(currentIdx ?? -1) nextIdx=\(nextIdx ?? -1) queueCount=\(queue.activeTracks.count)",
+            level: .info
+        )
+
+        if let nextIdx {
+            queue.select(index: nextIdx)
+            startCurrentTrack(seekSeconds: 0, autoPlay: true)
             return
         }
-        queue.select(index: nextIdx)
-        startCurrentTrack(seekSeconds: 0, autoPlay: true)
+
+        // If Up Next is empty at EOF and AutoPlay is enabled, seed radio from the finished track (`B1.5`).
+        if Self.isAutoplayEnabled(), let finishedVideoId = currentTrack?.youtubeVideoId {
+            let expectedGen = generation
+            let mode = Self.currentAutoplayMode()
+            isLoadingStream = true
+            isPlaying = false
+            onlineResolveTask?.cancel()
+            onlineResolveTask = Task { [weak self] in
+                guard let self else { return }
+                let bgGuard = PlaybackBackgroundTaskGuard(name: "ReChordEOFAutoPlay")
+                defer { bgGuard.end() }
+                let radio = (try? await self.youtubeClient.fetchUpNextRadio(videoId: finishedVideoId)) ?? []
+                guard self.generation == expectedGen, !Task.isCancelled else { return }
+                let filtered = radio.filter { $0.youtubeVideoId != finishedVideoId }
+                AppLog.log("YT-Radio", "EOF AutoPlay=true mode=\(mode) count=\(filtered.count)", level: .info)
+                guard !filtered.isEmpty else {
+                    self.isLoadingStream = false
+                    self.isPlaying = false
+                    self.currentTimeSeconds = self.durationSeconds
+                    self.updateNowPlayingInfo()
+                    return
+                }
+                let nextIndex = self.queue.activeTracks.count
+                for rec in filtered.prefix(15) {
+                    self.queue.append(rec)
+                }
+                if self.queue.select(index: nextIndex) != nil {
+                    self.startCurrentTrack(seekSeconds: 0, autoPlay: true)
+                }
+            }
+            return
+        }
+
+        isPlaying = false
+        currentTimeSeconds = durationSeconds
+        updateNowPlayingInfo()
     }
 
     private func clearOnlineObservers() {
@@ -487,7 +665,13 @@ public final class PlaybackController {
                     self.updateNowPlayingInfo()
                 case .waitingToPlayAtSpecifiedRate:
                     self.isLoadingStream = true
-                default:
+                case .paused:
+                    self.isLoadingStream = false
+                    if self.isPlaying {
+                        self.isPlaying = false
+                        self.updateNowPlayingInfo()
+                    }
+                @unknown default:
                     break
                 }
             }
@@ -496,7 +680,7 @@ public final class PlaybackController {
 
     private func handleOnlineFailure(_ message: String, expectedGen: UInt64) {
         guard generation == expectedGen else { return }
-        clearOnlineObservers()
+        teardownOnlinePlayer()
         isLoadingStream = false
         isPlaying = false
         playbackError = message
@@ -517,15 +701,18 @@ public final class PlaybackController {
 
     private func fetchRemoteArtworkIfNeeded(for track: Track, expectedGen: UInt64) {
         guard let url = track.remoteArtworkURL else { return }
-        if remoteArtworkCache[url] != nil {
+        let key = url as NSURL
+        if remoteArtworkCache.object(forKey: key) != nil {
             updateNowPlayingInfo()
             return
         }
+        let session = remoteArtworkSession
         Task { [weak self] in
             guard let self else { return }
-            if let (data, _) = try? await URLSession.shared.data(from: url),
+            if let (data, _) = try? await session.data(from: url),
                let image = UIImage(data: data) {
-                self.remoteArtworkCache[url] = image
+                let cost = data.count
+                self.remoteArtworkCache.setObject(image, forKey: key, cost: cost)
                 if self.generation == expectedGen {
                     self.updateNowPlayingInfo()
                 }
@@ -541,39 +728,74 @@ public final class PlaybackController {
         autoPlay: Bool,
         expectedGen: UInt64
     ) {
-        do {
-            let decoder = try openDecoder(for: track)
-            activeDecoder = decoder
-            currentTrackSampleRate = decoder.sampleRate
-            durationSeconds = decoder.durationSeconds > 0 ? decoder.durationSeconds : track.durationSeconds
+        currentTimeSeconds = seekSeconds
+        durationSeconds = track.durationSeconds
+        isPlaying = false
 
-            let seekFrame = Int64((seekSeconds * decoder.sampleRate).rounded())
-            decoder.seek(toTrimmedFrame: seekFrame)
-            seekBaseSeconds = seekSeconds
-            currentTimeSeconds = seekSeconds
-            scheduledTrackStartSampleTime = 0
+        // Open bookmark + CoreAudio decoder off `@MainActor` (`BUG-03`).
+        let bookmarkData = track.bookmarkData
+        let format = track.format
+        let gapless = track.gapless
+        let trackId = track.id
 
-            try configureGraphIfNeeded(for: decoder.processingFormat)
-            try activateSessionIfNeeded()
-            if !engine.isRunning {
-                try engine.start()
+        localStartTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let opened: (decoder: CoreAudioTrackDecoder, refreshedBookmark: Data?) = try await withCheckedThrowingContinuation { continuation in
+                    self.decodeQueue.async {
+                        do {
+                            let resolved = try BookmarkStore.resolve(bookmarkData)
+                            let decoder = try CoreAudioTrackDecoder(
+                                url: resolved.url,
+                                format: format,
+                                gapless: gapless
+                            )
+                            continuation.resume(returning: (decoder, resolved.refreshedBookmarkData))
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+                guard self.generation == expectedGen, !Task.isCancelled else { return }
+
+                if let refreshed = opened.refreshedBookmark {
+                    self.libraryStore.updateBookmark(for: trackId, refreshedData: refreshed)
+                }
+
+                let decoder = opened.decoder
+                self.activeDecoder = decoder
+                self.currentTrackSampleRate = decoder.sampleRate
+                self.durationSeconds = decoder.durationSeconds > 0 ? decoder.durationSeconds : track.durationSeconds
+
+                let seekFrame = Int64((seekSeconds * decoder.sampleRate).rounded())
+                decoder.seek(toTrimmedFrame: seekFrame)
+                self.seekBaseSeconds = seekSeconds
+                self.currentTimeSeconds = seekSeconds
+                self.scheduledTrackStartSampleTime = 0
+
+                try self.configureGraphIfNeeded(for: decoder.processingFormat)
+                try self.activateSessionIfNeeded()
+                if !self.engine.isRunning {
+                    try self.engine.start()
+                }
+
+                self.scheduleMoreBuffers(forGeneration: expectedGen, applyFadeIn: seekSeconds > 0)
+
+                if autoPlay {
+                    self.playerNode.play()
+                    self.isPlaying = true
+                } else {
+                    self.isPlaying = false
+                }
+
+                self.refreshAudioSnapshot()
+                self.updateNowPlayingInfo()
+                self.preloadNextTrackIfAvailable(forGeneration: expectedGen)
+            } catch {
+                guard self.generation == expectedGen, !Task.isCancelled else { return }
+                self.playbackError = error.localizedDescription
+                self.isPlaying = false
             }
-
-            scheduleMoreBuffers(forGeneration: expectedGen, applyFadeIn: seekSeconds > 0)
-
-            if autoPlay {
-                playerNode.play()
-                isPlaying = true
-            } else {
-                isPlaying = false
-            }
-
-            refreshAudioSnapshot()
-            updateNowPlayingInfo()
-            preloadNextTrackIfAvailable(forGeneration: expectedGen)
-        } catch {
-            playbackError = error.localizedDescription
-            isPlaying = false
         }
     }
 
@@ -638,7 +860,15 @@ public final class PlaybackController {
                     }
                 }
             } catch {
+                // Clean failure state on decode error (`BUG-10`).
+                playerNode.stop()
+                activeDecoder = nil
+                pendingBoundaries.removeAll()
+                buffersInFlight = 0
+                drainAction = .none
+                isPlaying = false
                 playbackError = error.localizedDescription
+                updateNowPlayingInfo()
                 break
             }
         }
@@ -661,7 +891,7 @@ public final class PlaybackController {
         // If the next track in a mixed queue is online, drain local track then switch cleanly.
         if nextTrack.isOnline {
             activeDecoder = nil
-            drainAction = .startNextTrackWithNewRate(nextIdx)
+            drainAction = .startNextTrackWithNewRate(trackId: nextTrack.id, fallbackIndex: nextIdx)
             if buffersInFlight == 0 {
                 executeDrainAction(forGeneration: expectedGen)
             }
@@ -669,7 +899,7 @@ public final class PlaybackController {
         }
 
         let nextDecoder: CoreAudioTrackDecoder?
-        if let preloaded = preloadedNextDecoder, preloaded.trackIndex == nextIdx {
+        if let preloaded = preloadedNextDecoder, preloaded.trackId == nextTrack.id {
             nextDecoder = preloaded.decoder
             preloadedNextDecoder = nil
         } else {
@@ -688,6 +918,7 @@ public final class PlaybackController {
         if abs(nextDecoder.sampleRate - currentGraphSampleRate) < 0.5 {
             let boundary = PendingBoundary(
                 boundarySampleTime: totalScheduledFramesSinceStart,
+                trackId: nextTrack.id,
                 trackIndex: nextIdx,
                 durationSeconds: nextDecoder.durationSeconds > 0 ? nextDecoder.durationSeconds : nextTrack.durationSeconds,
                 sampleRate: nextDecoder.sampleRate
@@ -697,7 +928,7 @@ public final class PlaybackController {
             drainAction = .none
         } else {
             activeDecoder = nil
-            drainAction = .startNextTrackWithNewRate(nextIdx)
+            drainAction = .startNextTrackWithNewRate(trackId: nextTrack.id, fallbackIndex: nextIdx)
             if buffersInFlight == 0 {
                 executeDrainAction(forGeneration: expectedGen)
             }
@@ -715,9 +946,15 @@ public final class PlaybackController {
             isPlaying = false
             currentTimeSeconds = durationSeconds
             updateNowPlayingInfo()
-        case .startNextTrackWithNewRate(let nextIdx):
-            queue.select(index: nextIdx)
-            startCurrentTrack(seekSeconds: 0, autoPlay: true)
+        case .startNextTrackWithNewRate(let trackId, let fallbackIndex):
+            let resolvedIdx = queue.activeTracks.firstIndex(where: { $0.id == trackId }) ?? fallbackIndex
+            if queue.select(index: resolvedIdx) != nil {
+                startCurrentTrack(seekSeconds: 0, autoPlay: true)
+            } else {
+                isPlaying = false
+                currentTimeSeconds = durationSeconds
+                updateNowPlayingInfo()
+            }
         }
     }
 
@@ -725,6 +962,7 @@ public final class PlaybackController {
         guard let nextIdx = queue.nextTrackIndex(forAutoAdvance: true) else { return }
         let nextTrack = queue.activeTracks[nextIdx]
         guard !nextTrack.isOnline else { return }
+        let nextTrackId = nextTrack.id
         decodeQueue.async { [weak self] in
             guard let resolved = try? BookmarkStore.resolve(nextTrack.bookmarkData),
                   let decoder = try? CoreAudioTrackDecoder(
@@ -737,7 +975,7 @@ public final class PlaybackController {
             }
             Task { @MainActor [weak self] in
                 guard let self, self.generation == expectedGen else { return }
-                self.preloadedNextDecoder = (nextIdx, decoder)
+                self.preloadedNextDecoder = (nextTrackId, nextIdx, decoder)
             }
         }
     }
@@ -771,8 +1009,12 @@ public final class PlaybackController {
                             self.updateNowPlayingInfo()
                         }
                     }
-                    let elapsed = self.computeElapsedSeconds()
-                    self.currentTimeSeconds = self.durationSeconds > 0 ? min(self.durationSeconds, elapsed) : elapsed
+                    if let pendingSeek = self.pendingOnlineSeekTarget {
+                        self.currentTimeSeconds = pendingSeek
+                    } else {
+                        let elapsed = self.computeElapsedSeconds()
+                        self.currentTimeSeconds = self.durationSeconds > 0 ? min(self.durationSeconds, elapsed) : elapsed
+                    }
                 } else {
                     self.currentTimeSeconds = min(self.durationSeconds, self.computeElapsedSeconds())
                 }
@@ -795,7 +1037,8 @@ public final class PlaybackController {
         while let nextBoundary = pendingBoundaries.first,
               playerTime.sampleTime >= nextBoundary.boundarySampleTime {
             pendingBoundaries.removeFirst()
-            queue.select(index: nextBoundary.trackIndex)
+            let resolvedIdx = queue.activeTracks.firstIndex(where: { $0.id == nextBoundary.trackId }) ?? nextBoundary.trackIndex
+            queue.select(index: resolvedIdx)
             scheduledTrackStartSampleTime = nextBoundary.boundarySampleTime
             seekBaseSeconds = 0
             currentTrackSampleRate = nextBoundary.sampleRate
@@ -860,16 +1103,62 @@ public final class PlaybackController {
                 }
                 switch type {
                 case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
                     if self.isPlaying {
                         self.pause()
                     }
                 case .ended:
+                    let shouldResume = self.wasPlayingBeforeInterruption
+                    self.wasPlayingBeforeInterruption = false
                     let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue ?? 0)
-                    if options.contains(.shouldResume) {
+                    if shouldResume && options.contains(.shouldResume) {
                         self.resume()
                     }
                 @unknown default:
                     break
+                }
+            }
+        }
+
+        // Rebuild local AVAudioEngine graph after DAC / Bluetooth / hardware format changes (`BUG-04`).
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshAudioSnapshot()
+                guard !self.isUsingOnlinePlayer, let decoder = self.activeDecoder else { return }
+                let wasPlaying = self.isPlaying
+                self.currentGraphSampleRate = 0
+                do {
+                    try self.configureGraphIfNeeded(for: decoder.processingFormat)
+                    if wasPlaying {
+                        try self.engine.start()
+                        self.playerNode.play()
+                    }
+                } catch {
+                    self.playbackError = error.localizedDescription
+                    self.isPlaying = false
+                }
+            }
+        }
+
+        // Recover cleanly after CoreAudio media server resets (`BUG-04`).
+        mediaServicesResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasPlaying = self.isPlaying
+                let savedTime = self.currentTimeSeconds
+                self.currentGraphSampleRate = 0
+                self.configureAudioSession(preferredSampleRate: nil)
+                if self.currentTrack != nil {
+                    self.startCurrentTrack(seekSeconds: savedTime, autoPlay: wasPlaying)
                 }
             }
         }
@@ -881,37 +1170,42 @@ public final class PlaybackController {
         let center = MPRemoteCommandCenter.shared()
 
         center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        let playTok = center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.resume() }
             return .success
         }
+        remoteCommandTokens.append((center.playCommand, playTok))
 
         center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
+        let pauseTok = center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.pause() }
             return .success
         }
+        remoteCommandTokens.append((center.pauseCommand, pauseTok))
 
         center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        let toggleTok = center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.togglePlayPause() }
             return .success
         }
+        remoteCommandTokens.append((center.togglePlayPauseCommand, toggleTok))
 
         center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
+        let nextTok = center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.nextTrack() }
             return .success
         }
+        remoteCommandTokens.append((center.nextTrackCommand, nextTok))
 
         center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
+        let prevTok = center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.previousTrack() }
             return .success
         }
+        remoteCommandTokens.append((center.previousTrackCommand, prevTok))
 
         center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        let seekTok = center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
@@ -919,6 +1213,7 @@ public final class PlaybackController {
             Task { @MainActor in self?.seek(to: targetTime) }
             return .success
         }
+        remoteCommandTokens.append((center.changePlaybackPositionCommand, seekTok))
     }
 
     private func updateNowPlayingInfo() {
@@ -938,10 +1233,43 @@ public final class PlaybackController {
 
         if let localImage = libraryStore.artworkImage(for: track.artworkFileName) {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: localImage.size) { _ in localImage }
-        } else if let remoteURL = track.remoteArtworkURL, let remoteImage = remoteArtworkCache[remoteURL] {
+        } else if let remoteURL = track.remoteArtworkURL,
+                  let remoteImage = remoteArtworkCache.object(forKey: remoteURL as NSURL) {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: remoteImage.size) { _ in remoteImage }
         }
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+/// Thread-safe RAII wrapper around `UIApplication.beginBackgroundTask` so expiration and `defer`
+/// always end the task exactly once without capturing mutable `var`s in `@Sendable` closures.
+private final class PlaybackBackgroundTaskGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    @MainActor
+    init(name: String) {
+        let id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+        lock.lock()
+        taskID = id
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        let id = taskID
+        taskID = .invalid
+        lock.unlock()
+        guard id != .invalid else { return }
+        Task { @MainActor in
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    deinit {
+        end()
     }
 }

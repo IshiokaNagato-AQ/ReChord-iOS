@@ -343,12 +343,41 @@ public final class CoreAudioTrackDecoder {
 
         stereo.frameLength = actuallyRead
         let count = Int(actuallyRead)
-        if rawBuffer.format.channelCount == 1 {
+        let channels = Int(rawBuffer.format.channelCount)
+        if channels == 1 {
             dstData[0].update(from: srcData[0], count: count)
             dstData[1].update(from: srcData[0], count: count)
+        } else if channels >= 6 {
+            // Standard ITU-R BS.775 5.1/7.1 downmix (L, R, C, LFE, Ls, Rs[, Lrs, Rrs]) so vocals in center are preserved.
+            let centerGain: Float = 0.70710678
+            let surroundGain: Float = 0.70710678
+            let norm: Float = 1.0 / (1.0 + centerGain + surroundGain)
+            let hasBackSurrounds = channels >= 8
+            for i in 0..<count {
+                let c = srcData[2][i] * centerGain
+                var l = srcData[0][i] + c + srcData[4][i] * surroundGain
+                var r = srcData[1][i] + c + srcData[5][i] * surroundGain
+                if hasBackSurrounds {
+                    l += srcData[6][i] * surroundGain
+                    r += srcData[7][i] * surroundGain
+                }
+                dstData[0][i] = max(-1.0, min(1.0, l * norm))
+                dstData[1][i] = max(-1.0, min(1.0, r * norm))
+            }
         } else {
-            dstData[0].update(from: srcData[0], count: count)
-            dstData[1].update(from: srcData[1], count: count)
+            // Balanced stereo fold-down for 3/4/5-channel layouts (preserves center/surround channels).
+            let scale = 1.0 / sqrt(Float(channels) / 2.0)
+            for i in 0..<count {
+                var l = srcData[0][i]
+                var r = srcData[1][i]
+                for ch in 2..<channels {
+                    let s = srcData[ch][i] * 0.70710678
+                    l += s
+                    r += s
+                }
+                dstData[0][i] = max(-1.0, min(1.0, l * scale))
+                dstData[1][i] = max(-1.0, min(1.0, r * scale))
+            }
         }
         return stereo
     }

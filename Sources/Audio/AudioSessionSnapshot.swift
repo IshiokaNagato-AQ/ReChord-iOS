@@ -132,6 +132,12 @@ final class AudioSessionMonitor {
         self.snapshot = AudioSessionSnapshot.captureCurrent()
     }
 
+    deinit {
+        if let observer = routeChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
     func start() {
         guard routeChangeObserver == nil else { return }
         configurePlaybackSession()

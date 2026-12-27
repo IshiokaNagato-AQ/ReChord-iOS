@@ -98,4 +98,68 @@ final class PlaybackQueueAndLibraryTests: XCTestCase {
         XCTAssertEqual(queue.currentTrack?.id, currentID)
         XCTAssertEqual(queue.currentIndex, 3)
     }
+
+    func testQueueClearResetsAllState() {
+        let tracks = (1...3).map { makeTrack(title: "Track \($0)", track: $0) }
+        var queue = PlaybackQueue()
+        queue.setQueue(tracks, startAt: 1)
+        XCTAssertEqual(queue.activeTracks.count, 3)
+
+        queue.clear()
+        XCTAssertTrue(queue.activeTracks.isEmpty)
+        XCTAssertTrue(queue.originalTracks.isEmpty)
+        XCTAssertNil(queue.currentIndex)
+        XCTAssertNil(queue.currentTrack)
+    }
+
+    func testShuffleAndUnshufflePreservesEnqueuedTracksAndDuplicates() {
+        let t1 = makeTrack(title: "One", track: 1)
+        let t2 = makeTrack(title: "Two", track: 2)
+        let t3 = makeTrack(title: "Three", track: 3)
+        let enqueued = makeTrack(title: "Inserted", track: 99)
+
+        var queue = PlaybackQueue()
+        queue.setQueue([t1, t2, t3], startAt: 0)
+        queue.toggleShuffle()
+        queue.enqueueNext(enqueued)
+
+        XCTAssertEqual(queue.activeTracks.count, 4)
+        XCTAssertEqual(queue.activeTracks[1].id, enqueued.id)
+
+        queue.toggleShuffle()
+        XCTAssertFalse(queue.isShuffled)
+        XCTAssertEqual(queue.activeTracks.count, 4)
+        XCTAssertTrue(queue.activeTracks.contains(where: { $0.id == enqueued.id }))
+
+        // Duplicate removal removes only one occurrence, not all matching IDs.
+        queue.append(t2)
+        let countBefore = queue.activeTracks.filter { $0.id == t2.id }.count
+        XCTAssertEqual(countBefore, 2)
+        if let dupIdx = queue.activeTracks.lastIndex(where: { $0.id == t2.id }) {
+            queue.remove(at: dupIdx)
+        }
+        XCTAssertEqual(queue.activeTracks.filter { $0.id == t2.id }.count, 1)
+        XCTAssertEqual(queue.originalTracks.filter { $0.id == t2.id }.count, 1)
+    }
+
+    func testEOFDetectionForReplayDeadlockGuard() {
+        XCTAssertTrue(PlaybackController.isAtEndOfTrack(currentTimeSeconds: 180.0, durationSeconds: 180.0))
+        XCTAssertTrue(PlaybackController.isAtEndOfTrack(currentTimeSeconds: 179.8, durationSeconds: 180.0))
+        XCTAssertFalse(PlaybackController.isAtEndOfTrack(currentTimeSeconds: 90.0, durationSeconds: 180.0))
+        XCTAssertFalse(PlaybackController.isAtEndOfTrack(currentTimeSeconds: 0.0, durationSeconds: 0.0))
+    }
+
+    func testAutoplayPreferencesDefaultsAndOverrides() {
+        let suite = "rechord.test.autoplay.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertTrue(PlaybackController.isAutoplayEnabled(defaults: defaults))
+        XCTAssertEqual(PlaybackController.currentAutoplayMode(defaults: defaults), "familiar")
+
+        defaults.set(false, forKey: "rechord.queue.autoplayEnabled")
+        defaults.set("discovery", forKey: "rechord.queue.autoplayMode")
+        XCTAssertFalse(PlaybackController.isAutoplayEnabled(defaults: defaults))
+        XCTAssertEqual(PlaybackController.currentAutoplayMode(defaults: defaults), "discovery")
+    }
 }

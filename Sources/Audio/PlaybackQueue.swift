@@ -45,6 +45,12 @@ public struct PlaybackQueue: Equatable, Sendable {
         return Array(activeTracks[(currentIndex + 1)...])
     }
 
+    public mutating func clear() {
+        originalTracks = []
+        activeTracks = []
+        currentIndex = nil
+    }
+
     public mutating func setQueue(_ tracks: [Track], startAt index: Int = 0) {
         originalTracks = tracks
         guard !tracks.isEmpty else {
@@ -66,17 +72,38 @@ public struct PlaybackQueue: Equatable, Sendable {
         }
     }
 
+    /// Starts a freshly shuffled queue picking a random starting track instead of pinning index 0.
+    public mutating func setShuffledQueue(_ tracks: [Track]) {
+        isShuffled = true
+        guard !tracks.isEmpty else {
+            clear()
+            return
+        }
+        let randomStart = Int.random(in: tracks.indices)
+        setQueue(tracks, startAt: randomStart)
+    }
+
+    /// Starts an ordered queue with shuffle explicitly disabled.
+    public mutating func setOrderedQueue(_ tracks: [Track], startAt index: Int = 0) {
+        isShuffled = false
+        setQueue(tracks, startAt: index)
+    }
+
     public mutating func toggleShuffle() {
         isShuffled.toggle()
-        guard let current = currentTrack else { return }
+        guard let currentIndex, activeTracks.indices.contains(currentIndex) else { return }
+        let current = activeTracks[currentIndex]
         if isShuffled {
-            var others = originalTracks.filter { $0.id != current.id }
+            var others = originalTracks
+            if let removeIdx = others.firstIndex(where: { $0.id == current.id }) {
+                others.remove(at: removeIdx)
+            }
             others.shuffle()
             activeTracks = [current] + others
-            currentIndex = 0
+            self.currentIndex = 0
         } else {
             activeTracks = originalTracks
-            currentIndex = originalTracks.firstIndex(where: { $0.id == current.id }) ?? 0
+            self.currentIndex = originalTracks.firstIndex(where: { $0.id == current.id }) ?? 0
         }
     }
 
@@ -87,7 +114,16 @@ public struct PlaybackQueue: Equatable, Sendable {
         }
         let insertIndex = min(currentIndex + 1, activeTracks.count)
         activeTracks.insert(track, at: insertIndex)
-        originalTracks.append(track)
+        if !isShuffled {
+            originalTracks = activeTracks
+        } else {
+            let current = activeTracks[currentIndex]
+            if let origIdx = originalTracks.firstIndex(where: { $0.id == current.id }) {
+                originalTracks.insert(track, at: min(origIdx + 1, originalTracks.count))
+            } else {
+                originalTracks.append(track)
+            }
+        }
     }
 
     public mutating func append(_ track: Track) {
@@ -102,7 +138,9 @@ public struct PlaybackQueue: Equatable, Sendable {
     public mutating func remove(at index: Int) {
         guard activeTracks.indices.contains(index) else { return }
         let removed = activeTracks.remove(at: index)
-        originalTracks.removeAll { $0.id == removed.id }
+        if let origIdx = originalTracks.firstIndex(where: { $0.id == removed.id }) {
+            originalTracks.remove(at: origIdx)
+        }
         guard let current = currentIndex else { return }
         if activeTracks.isEmpty {
             currentIndex = nil

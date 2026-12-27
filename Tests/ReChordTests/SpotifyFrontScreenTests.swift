@@ -383,6 +383,31 @@ final class SpotifyFrontScreenTests: XCTestCase {
         XCTAssertEqual(sink.radioCalls.map(\.youtubeVideoId), ["vidA"])
     }
 
+    @MainActor
+    func testSpotifyCoordinatorPrematchDoesNotRaceWithHandleCurrentTrackChanged() async {
+        let t1 = SpotifyTrackReference(id: "race-1", title: "Alpha", artist: "Artist", durationSeconds: 180)
+        let t2 = SpotifyTrackReference(id: "race-2", title: "Beta", artist: "Artist", durationSeconds: 185)
+        let t3 = SpotifyTrackReference(id: "race-3", title: "Gamma", artist: "Artist", durationSeconds: 190)
+
+        let provider = MockYouTubeSearchProvider(responses: [
+            t1.searchQuery: [makeYouTubeTrack(videoId: "v1", title: "Alpha", artist: "Artist", duration: 180)],
+            t2.searchQuery: [makeYouTubeTrack(videoId: "v2", title: "Beta", artist: "Artist", duration: 185)],
+            t3.searchQuery: [makeYouTubeTrack(videoId: "v3", title: "Gamma", artist: "Artist", duration: 190)],
+        ])
+        let matcher = SpotifyTrackMatcher(cache: SpotifyMatchCache(cacheFileURL: nil), searchProvider: provider)
+        let coordinator = SpotifyQueueCoordinator(matcher: matcher, prematchLookahead: 2)
+        let sink = MockPlaybackSink()
+
+        // Fire handleCurrentTrackChanged concurrently while playList runs (simulating SwiftUI .onChange).
+        async let playTask: Void = coordinator.playList([t1, t2, t3], startingAt: 0, shuffle: false, sink: sink)
+        await Task.yield()
+        coordinator.handleCurrentTrackChanged(sink.currentTrack, sink: sink)
+        await playTask
+
+        // Queue must contain all 3 tracks in exact order with no duplicates or dropped tracks.
+        XCTAssertEqual(sink.activeTracks.compactMap(\.youtubeVideoId), ["v1", "v2", "v3"])
+    }
+
     // MARK: 7. HTTP 429 Cooldown & YouTube SAPISID1P/3P Auth Headers
 
     @MainActor
