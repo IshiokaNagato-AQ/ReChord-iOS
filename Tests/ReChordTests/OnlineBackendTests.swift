@@ -293,4 +293,29 @@ final class OnlineBackendTests: XCTestCase {
             "https://rr1---sn-test.googlevideo.com/videoplayback/sq/0/itag/140"
         )
     }
+
+    // MARK: - B3: Bot-check detection & B5: Radio Discovery diversification
+
+    func testVisionOSBotCheckDetectionDistinguishesBotCheckFromAgeGate() {
+        XCTAssertTrue(YouTubeMusicClient.isBotCheckResponse(status: "LOGIN_REQUIRED", reason: "Sign in to confirm you're not a bot"))
+        XCTAssertTrue(YouTubeMusicClient.isBotCheckResponse(status: "LOGIN_REQUIRED", reason: "Sign in to confirm you\u{2019}re not a bot"))
+        XCTAssertTrue(YouTubeMusicClient.isBotCheckResponse(status: "LOGIN_REQUIRED", reason: "LOGIN_REQUIRED"))
+        XCTAssertFalse(YouTubeMusicClient.isBotCheckResponse(status: "LOGIN_REQUIRED", reason: "Sign in to confirm your age"))
+        XCTAssertFalse(YouTubeMusicClient.isBotCheckResponse(status: "OK", reason: nil))
+    }
+
+    func testDiscoveryModeDiversifiesRadioResultsWhileFamiliarPreservesOrder() {
+        let tracks = [
+            Track(relativePath: "ytm://1", fileName: "1.m4a", format: .m4a, title: "A1", artist: "Artist A", album: "YT", durationSeconds: 180, youtubeVideoId: "1"),
+            Track(relativePath: "ytm://2", fileName: "2.m4a", format: .m4a, title: "A2", artist: "Artist A", album: "YT", durationSeconds: 180, youtubeVideoId: "2"),
+            Track(relativePath: "ytm://3", fileName: "3.m4a", format: .m4a, title: "B1", artist: "Artist B", album: "YT", durationSeconds: 180, youtubeVideoId: "3"),
+            Track(relativePath: "ytm://4", fileName: "4.m4a", format: .m4a, title: "C1", artist: "Artist C", album: "YT", durationSeconds: 180, youtubeVideoId: "4"),
+        ]
+
+        let familiar = YouTubeMusicClient.applyRadioMode(tracks, mode: "familiar")
+        XCTAssertEqual(familiar.map(\.title), ["A1", "A2", "B1", "C1"])
+
+        let discovery = YouTubeMusicClient.applyRadioMode(tracks, mode: "discovery")
+        XCTAssertEqual(discovery.map(\.title), ["A1", "B1", "C1", "A2"])
+    }
 }

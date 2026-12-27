@@ -49,27 +49,50 @@ public struct SpotifyMatchedTrackEntry: Codable, Equatable, Sendable {
     }
 }
 
-/// Thread-safe in-memory + size-capped Caches disk cache mapping Spotify track IDs to YouTube video IDs.
+/// Lookup outcome from `SpotifyMatchCache` (supports 24-hour negative miss caching).
+public enum SpotifyMatchCacheLookup: Equatable, Sendable {
+    case hit(SpotifyMatchedTrackEntry)
+    case negativeHit
+    case miss
+}
+
+/// Thread-safe in-memory + size-capped Caches disk cache mapping Spotify track IDs to YouTube video IDs,
+/// plus 24-hour negative caching for unmatchable tracks (`B4`).
 public final class SpotifyMatchCache: @unchecked Sendable {
     public static let shared = SpotifyMatchCache()
 
     public static let defaultMaxEntries = 1_000
     public static let defaultMaxBytes = 512 * 1024 // 512 KB cap in Caches
+    public static let defaultNegativeTTLSeconds: TimeInterval = 24 * 60 * 60
+
+    private struct NegativeEntry: Codable, Equatable, Sendable {
+        let spotifyTrackId: String
+        let cachedAt: Date
+    }
+
+    private struct DiskPayload: Codable {
+        var positives: [SpotifyMatchedTrackEntry]
+        var negatives: [NegativeEntry]
+    }
 
     private let lock = NSLock()
     private let fileURL: URL?
     private let maxEntries: Int
     private let maxBytes: Int
+    private let negativeTTLSeconds: TimeInterval
     private var entries: [String: SpotifyMatchedTrackEntry] = [:]
+    private var negativeEntries: [String: Date] = [:]
 
     public init(
         cacheFileURL: URL? = SpotifyMatchCache.defaultCacheURL(),
         maxEntries: Int = SpotifyMatchCache.defaultMaxEntries,
-        maxBytes: Int = SpotifyMatchCache.defaultMaxBytes
+        maxBytes: Int = SpotifyMatchCache.defaultMaxBytes,
+        negativeTTLSeconds: TimeInterval = SpotifyMatchCache.defaultNegativeTTLSeconds
     ) {
         self.fileURL = cacheFileURL
         self.maxEntries = max(1, maxEntries)
         self.maxBytes = max(1_024, maxBytes)
+        self.negativeTTLSeconds = max(60, negativeTTLSeconds)
         loadFromDisk()
     }
 
@@ -96,12 +119,36 @@ public final class SpotifyMatchCache: @unchecked Sendable {
         return entries[spotifyTrackId]
     }
 
+    /// Looks up a positive match or non-expired 24h negative miss for `spotifyTrackId`.
+    public func lookup(for spotifyTrackId: String, now: Date = Date()) -> SpotifyMatchCacheLookup {
+        guard !spotifyTrackId.isEmpty else { return .miss }
+        lock.lock()
+        if let positive = entries[spotifyTrackId] {
+            lock.unlock()
+            return .hit(positive)
+        }
+        if let cachedAt = negativeEntries[spotifyTrackId] {
+            if now.timeIntervalSince(cachedAt) < negativeTTLSeconds {
+                lock.unlock()
+                return .negativeHit
+            }
+            negativeEntries.removeValue(forKey: spotifyTrackId)
+            let snapshot = snapshotLocked()
+            lock.unlock()
+            persist(snapshot)
+            return .miss
+        }
+        lock.unlock()
+        return .miss
+    }
+
     public func store(_ entry: SpotifyMatchedTrackEntry) {
         guard !entry.spotifyTrackId.isEmpty, !entry.videoId.isEmpty else { return }
         lock.lock()
         entries[entry.spotifyTrackId] = entry
+        negativeEntries.removeValue(forKey: entry.spotifyTrackId)
         pruneLocked()
-        let snapshot = Array(entries.values)
+        let snapshot = snapshotLocked()
         lock.unlock()
         persist(snapshot)
     }
@@ -124,47 +171,96 @@ public final class SpotifyMatchCache: @unchecked Sendable {
         ))
     }
 
+    /// Persists a 24-hour negative ("no match") cache entry so unmatchable tracks are not re-queried every session.
+    public func storeNegative(spotifyTrackId: String, now: Date = Date()) {
+        guard !spotifyTrackId.isEmpty else { return }
+        lock.lock()
+        if entries[spotifyTrackId] != nil {
+            lock.unlock()
+            return
+        }
+        negativeEntries[spotifyTrackId] = now
+        pruneLocked()
+        let snapshot = snapshotLocked()
+        lock.unlock()
+        persist(snapshot)
+    }
+
     public func removeAll() {
         lock.lock()
         entries.removeAll()
+        negativeEntries.removeAll()
         lock.unlock()
         if let fileURL {
             try? FileManager.default.removeItem(at: fileURL)
         }
     }
 
+    private func snapshotLocked() -> DiskPayload {
+        DiskPayload(
+            positives: Array(entries.values),
+            negatives: negativeEntries.map { NegativeEntry(spotifyTrackId: $0.key, cachedAt: $0.value) }
+        )
+    }
+
     private func pruneLocked() {
-        guard entries.count > maxEntries else { return }
-        let sorted = entries.values.sorted { $0.cachedAt > $1.cachedAt }
-        let kept = sorted.prefix(maxEntries)
-        entries = Dictionary(uniqueKeysWithValues: kept.map { ($0.spotifyTrackId, $0) })
+        if entries.count > maxEntries {
+            let sorted = entries.values.sorted { $0.cachedAt > $1.cachedAt }
+            let kept = sorted.prefix(maxEntries)
+            entries = Dictionary(uniqueKeysWithValues: kept.map { ($0.spotifyTrackId, $0) })
+        }
+        if negativeEntries.count > maxEntries {
+            let sorted = negativeEntries.sorted { $0.value > $1.value }
+            let kept = sorted.prefix(maxEntries)
+            negativeEntries = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
     }
 
     private func loadFromDisk() {
         guard let fileURL,
-              let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([SpotifyMatchedTrackEntry].self, from: data)
+              let data = try? Data(contentsOf: fileURL)
         else {
             return
         }
-        lock.lock()
-        for item in decoded where !item.spotifyTrackId.isEmpty && !item.videoId.isEmpty {
-            entries[item.spotifyTrackId] = item
+        let decoder = JSONDecoder()
+        if let payload = try? decoder.decode(DiskPayload.self, from: data) {
+            lock.lock()
+            for item in payload.positives where !item.spotifyTrackId.isEmpty && !item.videoId.isEmpty {
+                entries[item.spotifyTrackId] = item
+            }
+            for neg in payload.negatives where !neg.spotifyTrackId.isEmpty && entries[neg.spotifyTrackId] == nil {
+                negativeEntries[neg.spotifyTrackId] = neg.cachedAt
+            }
+            pruneLocked()
+            lock.unlock()
+            return
         }
-        pruneLocked()
-        lock.unlock()
+        // Backwards-compatible fallback for legacy `[SpotifyMatchedTrackEntry]` cache files.
+        if let decoded = try? decoder.decode([SpotifyMatchedTrackEntry].self, from: data) {
+            lock.lock()
+            for item in decoded where !item.spotifyTrackId.isEmpty && !item.videoId.isEmpty {
+                entries[item.spotifyTrackId] = item
+            }
+            pruneLocked()
+            lock.unlock()
+        }
     }
 
-    private func persist(_ snapshot: [SpotifyMatchedTrackEntry]) {
+    private func persist(_ snapshot: DiskPayload) {
         guard let fileURL else { return }
         let encoder = JSONEncoder()
-        var ordered = snapshot.sorted { $0.cachedAt > $1.cachedAt }
-        guard var data = try? encoder.encode(ordered) else { return }
+        var orderedPos = snapshot.positives.sorted { $0.cachedAt > $1.cachedAt }
+        var orderedNeg = snapshot.negatives.sorted { $0.cachedAt > $1.cachedAt }
+        guard var data = try? encoder.encode(DiskPayload(positives: orderedPos, negatives: orderedNeg)) else { return }
 
-        while data.count > maxBytes && ordered.count > 1 {
-            let nextCount = max(1, (ordered.count * 3) / 4)
-            ordered = Array(ordered.prefix(nextCount))
-            guard let trimmed = try? encoder.encode(ordered) else { return }
+        while data.count > maxBytes && (orderedPos.count > 1 || !orderedNeg.isEmpty) {
+            if !orderedNeg.isEmpty {
+                orderedNeg = Array(orderedNeg.prefix(orderedNeg.count / 2))
+            } else {
+                let nextCount = max(1, (orderedPos.count * 3) / 4)
+                orderedPos = Array(orderedPos.prefix(nextCount))
+            }
+            guard let trimmed = try? encoder.encode(DiskPayload(positives: orderedPos, negatives: orderedNeg)) else { return }
             data = trimmed
         }
 
@@ -172,9 +268,10 @@ public final class SpotifyMatchCache: @unchecked Sendable {
             return
         }
 
-        if ordered.count < snapshot.count {
+        if orderedPos.count < snapshot.positives.count || orderedNeg.count < snapshot.negatives.count {
             lock.lock()
-            entries = Dictionary(uniqueKeysWithValues: ordered.map { ($0.spotifyTrackId, $0) })
+            entries = Dictionary(uniqueKeysWithValues: orderedPos.map { ($0.spotifyTrackId, $0) })
+            negativeEntries = Dictionary(uniqueKeysWithValues: orderedNeg.map { ($0.spotifyTrackId, $0.cachedAt) })
             lock.unlock()
         }
 

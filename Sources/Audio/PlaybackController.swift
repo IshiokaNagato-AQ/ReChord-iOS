@@ -185,7 +185,7 @@ public final class PlaybackController {
         let mode = Self.currentAutoplayMode()
         Task { [weak self] in
             guard let self else { return }
-            if let radio = try? await self.youtubeClient.fetchUpNextRadio(videoId: videoId),
+            if let radio = try? await self.youtubeClient.fetchUpNextRadio(videoId: videoId, mode: mode),
                self.generation == expectedGen,
                !radio.isEmpty {
                 let filtered = radio.filter { $0.youtubeVideoId != videoId }
@@ -562,7 +562,7 @@ public final class PlaybackController {
                 guard let self else { return }
                 let bgGuard = PlaybackBackgroundTaskGuard(name: "ReChordEOFAutoPlay")
                 defer { bgGuard.end() }
-                let radio = (try? await self.youtubeClient.fetchUpNextRadio(videoId: finishedVideoId)) ?? []
+                let radio = (try? await self.youtubeClient.fetchUpNextRadio(videoId: finishedVideoId, mode: mode)) ?? []
                 guard self.generation == expectedGen, !Task.isCancelled else { return }
                 let filtered = radio.filter { $0.youtubeVideoId != finishedVideoId }
                 AppLog.log("YT-Radio", "EOF AutoPlay=true mode=\(mode) count=\(filtered.count)", level: .info)
