@@ -124,7 +124,7 @@ public final class PlaybackController {
     }
 
     /// Reads persisted AutoPlay preference (`rechord.queue.autoplayEnabled`, default `true`).
-    public static func isAutoplayEnabled(defaults: UserDefaults = .standard) -> Bool {
+    public nonisolated static func isAutoplayEnabled(defaults: UserDefaults = .standard) -> Bool {
         if defaults.object(forKey: "rechord.queue.autoplayEnabled") == nil {
             return true
         }
@@ -132,13 +132,13 @@ public final class PlaybackController {
     }
 
     /// Reads persisted AutoPlay mode (`rechord.queue.autoplayMode`, default `"familiar"`).
-    public static func currentAutoplayMode(defaults: UserDefaults = .standard) -> String {
+    public nonisolated static func currentAutoplayMode(defaults: UserDefaults = .standard) -> String {
         let raw = defaults.string(forKey: "rechord.queue.autoplayMode")?.lowercased() ?? "familiar"
         return raw == "discovery" ? "discovery" : "familiar"
     }
 
     /// Returns true when playback is parked at or within 0.25 s of track EOF (`BUG-02`).
-    public static func isAtEndOfTrack(currentTimeSeconds: Double, durationSeconds: Double) -> Bool {
+    public nonisolated static func isAtEndOfTrack(currentTimeSeconds: Double, durationSeconds: Double) -> Bool {
         durationSeconds > 0 && currentTimeSeconds >= max(0, durationSeconds - 0.25)
     }
 
