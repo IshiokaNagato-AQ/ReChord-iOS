@@ -91,6 +91,7 @@
 | 7 | B1 | Local track plays to EOF, then tapping Play replays cleanly from `0:00` (no deadlock). | [ ] |
 | 8 | B1 | Rapidly skipping online tracks causes no crash (`OnlineStreamResourceLoader.invalidate` race fixed). | [ ] |
 | 9 | B1 | Clearing Queue / toggling Shuffle keeps active track and upcoming list consistent. | [ ] |
+| 9b | B1.5 | Let an online song and a local song play naturally to the very end (both screen awake and screen locked): next queued track starts automatically without tapping Next. | [ ] |
 | 10 | B2 | Turn Wi-Fi off mid-song (switch to cellular): playback continues without stopping; `YT-Stream` re-resolve logged. | [ ] |
 | 11 | B3 | Bot-check response from YouTube auto-refreshes `visitorData` and plays without manual retry. | [ ] |
 | 12 | B4 | Tap a Spotify fan-remix / obscure track with no YT Music song match: plays matching YouTube video with correct duration. | [ ] |
