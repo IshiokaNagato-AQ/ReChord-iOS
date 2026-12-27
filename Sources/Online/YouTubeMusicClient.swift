@@ -78,6 +78,11 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     private let stsLock = NSLock()
     private var cachedSTS: Int?
     private var stsFetchedAt: Date?
+    private let homeShelvesLock = NSLock()
+    private var cachedHomeShelves: [MusicShelf]?
+    private var homeShelvesFetchedAt: Date?
+    private var inFlightHomeShelvesTask: Task<[MusicShelf], Error>?
+    private let homeShelvesTTL: TimeInterval = 300
 
     /// True when requests are routed through the ReChord account backend.
     public var isUsingBackend: Bool {
@@ -90,6 +95,18 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         backendBaseURL = baseURL
         backendToken = token
         backendLock.unlock()
+        clearHomeShelvesCache()
+    }
+
+    /// Clears the in-memory Home/Explore shelves cache and cancels any in-flight shared load.
+    public func clearHomeShelvesCache() {
+        homeShelvesLock.lock()
+        cachedHomeShelves = nil
+        homeShelvesFetchedAt = nil
+        let task = inFlightHomeShelvesTask
+        inFlightHomeShelvesTask = nil
+        homeShelvesLock.unlock()
+        task?.cancel()
     }
 
     private func backendSnapshot() -> (baseURL: URL?, token: String?) {
@@ -359,7 +376,60 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     }
 
     /// Loads YouTube Music Home shelves (`FEmusic_home`), falling back to Explore (`FEmusic_explore`).
-    public func fetchHomeShelves() async throws -> [MusicShelf] {
+    /// Coalesces concurrent cold-launch callers (Home, Explore, Radio) and caches non-empty results
+    /// for 5 minutes unless `forceRefresh` is true (`BUG-25`).
+    public func fetchHomeShelves(forceRefresh: Bool = false) async throws -> [MusicShelf] {
+        let now = Date()
+        let taskToAwait: Task<[MusicShelf], Error>
+        var createdNewTask = false
+
+        homeShelvesLock.lock()
+        if !forceRefresh,
+           let cached = cachedHomeShelves,
+           !cached.isEmpty,
+           let fetchedAt = homeShelvesFetchedAt,
+           now.timeIntervalSince(fetchedAt) < homeShelvesTTL {
+            homeShelvesLock.unlock()
+            return cached
+        }
+        if !forceRefresh, let existing = inFlightHomeShelvesTask {
+            taskToAwait = existing
+            homeShelvesLock.unlock()
+        } else {
+            let newTask = Task<[MusicShelf], Error> { [self] in
+                try await self.performFetchHomeShelves()
+            }
+            if !forceRefresh {
+                inFlightHomeShelvesTask = newTask
+            }
+            createdNewTask = true
+            taskToAwait = newTask
+            homeShelvesLock.unlock()
+        }
+
+        do {
+            let shelves = try await taskToAwait.value
+            homeShelvesLock.lock()
+            if !shelves.isEmpty {
+                cachedHomeShelves = shelves
+                homeShelvesFetchedAt = Date()
+            }
+            if createdNewTask, inFlightHomeShelvesTask == taskToAwait {
+                inFlightHomeShelvesTask = nil
+            }
+            homeShelvesLock.unlock()
+            return shelves
+        } catch {
+            homeShelvesLock.lock()
+            if createdNewTask, inFlightHomeShelvesTask == taskToAwait {
+                inFlightHomeShelvesTask = nil
+            }
+            homeShelvesLock.unlock()
+            throw error
+        }
+    }
+
+    private func performFetchHomeShelves() async throws -> [MusicShelf] {
         let backend = backendSnapshot()
         if let baseURL = backend.baseURL {
             let response: BackendShelvesResponse = try await backendRequest(

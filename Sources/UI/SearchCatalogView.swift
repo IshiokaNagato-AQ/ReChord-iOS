@@ -31,6 +31,8 @@ struct SearchCatalogView: View {
     @State private var lastSubmittedQuery: String = ""
     @State private var history = SearchHistoryStore.shared
     @State private var typeahead = SearchTypeaheadStore()
+    @State private var activeSearchTask: Task<Void, Never>?
+    @State private var searchGeneration: UInt64 = 0
 
     private let quickSuggestions = ["Stars Align", "Lo-Fi Chill", "OPM Acoustic", "City Pop", "Wuthering Waves OST"]
 
@@ -72,7 +74,7 @@ struct SearchCatalogView: View {
                     .autocorrectionDisabled()
                     .accessibilityIdentifier("search_text_field")
                     .onSubmit {
-                        Task { await runSearch() }
+                        submitSearch()
                     }
 
                     if !query.isEmpty {
@@ -137,6 +139,8 @@ struct SearchCatalogView: View {
                 }
             }
             .onDisappear {
+                activeSearchTask?.cancel()
+                activeSearchTask = nil
                 typeahead.cancel()
             }
         }
@@ -229,7 +233,7 @@ struct SearchCatalogView: View {
                     .foregroundStyle(palette.onSurfaceVariant)
                     .multilineTextAlignment(.center)
                 ReChordPillButton("Retry", style: .primary) {
-                    Task { await runSearch() }
+                    submitSearch()
                 }
                 .frame(maxWidth: 140)
             }
@@ -297,7 +301,7 @@ struct SearchCatalogView: View {
                             HStack(spacing: 8) {
                                 Button {
                                     query = suggestion.text
-                                    Task { await runSearch() }
+                                    submitSearch()
                                 } label: {
                                     HStack(spacing: 12) {
                                         Image(systemName: suggestionIcon(for: suggestion.source))
@@ -333,7 +337,7 @@ struct SearchCatalogView: View {
                 }
 
                 ReChordPillButton("Search YouTube Music for \"\(trimmedQuery)\"", systemImage: "magnifyingglass", style: .primary) {
-                    Task { await runSearch() }
+                    submitSearch()
                 }
                 .padding(.horizontal, ReChordSpacing.pageGutter)
                 .padding(.top, 2)
@@ -506,7 +510,8 @@ struct SearchCatalogView: View {
                             ArtworkView(
                                 image: nil,
                                 remoteURL: group.tracks.first?.remoteArtworkURL,
-                                cornerRadius: 26
+                                cornerRadius: 26,
+                                resolution: .thumbnail
                             )
                             .frame(width: 52, height: 52)
                             .clipShape(Circle())
@@ -529,8 +534,8 @@ struct SearchCatalogView: View {
                     CollectionMoreButton(
                         title: group.artist,
                         shareText: group.artist,
-                        onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
-                        onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                        onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
+                        onShuffle: { playback.playShuffled(tracks: group.tracks) },
                         onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
                         onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
                     )
@@ -540,8 +545,8 @@ struct SearchCatalogView: View {
                 .collectionContextMenu(
                     title: group.artist,
                     shareText: group.artist,
-                    onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
-                    onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                    onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
+                    onShuffle: { playback.playShuffled(tracks: group.tracks) },
                     onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
                     onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
                 )
@@ -569,7 +574,8 @@ struct SearchCatalogView: View {
                                     ArtworkView(
                                         image: nil,
                                         remoteURL: group.tracks.first?.remoteArtworkURL,
-                                        cornerRadius: ReChordRadius.rowThumb
+                                        cornerRadius: ReChordRadius.rowThumb,
+                                        resolution: .thumbnail
                                     )
                                     .frame(width: 52, height: 52)
 
@@ -592,8 +598,8 @@ struct SearchCatalogView: View {
                             CollectionMoreButton(
                                 title: group.album,
                                 shareText: shareText,
-                                onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
-                                onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                                onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
+                                onShuffle: { playback.playShuffled(tracks: group.tracks) },
                                 onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
                                 onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
                             )
@@ -603,8 +609,8 @@ struct SearchCatalogView: View {
                         .collectionContextMenu(
                             title: group.album,
                             shareText: shareText,
-                            onPlay: { playback.play(tracks: group.tracks, startingAt: 0) },
-                            onShuffle: { playback.play(tracks: group.tracks.shuffled(), startingAt: 0) },
+                            onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
+                            onShuffle: { playback.playShuffled(tracks: group.tracks) },
                             onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
                             onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
                         )
@@ -639,7 +645,7 @@ struct SearchCatalogView: View {
                         HStack(spacing: 8) {
                             Button {
                                 query = term
-                                Task { await runSearch() }
+                                submitSearch()
                             } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: "clock.arrow.circlepath")
@@ -694,7 +700,7 @@ struct SearchCatalogView: View {
                     HStack(spacing: 8) {
                         Button {
                             query = term
-                            Task { await runSearch() }
+                            submitSearch()
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "magnifyingglass")
@@ -734,7 +740,12 @@ struct SearchCatalogView: View {
 
     private func searchTrackRow(track: Track, artwork: UIImage?, isCurrent: Bool) -> some View {
         HStack(spacing: 12) {
-            ArtworkView(image: artwork, remoteURL: track.remoteArtworkURL, cornerRadius: ReChordRadius.rowThumb)
+            ArtworkView(
+                image: artwork,
+                remoteURL: track.remoteArtworkURL,
+                cornerRadius: ReChordRadius.rowThumb,
+                resolution: .thumbnail
+            )
                 .frame(width: 48, height: 48)
                 .overlay {
                     if isCurrent {
@@ -781,9 +792,13 @@ struct SearchCatalogView: View {
     }
 
     private func clearSearch() {
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
+        searchGeneration &+= 1
         query = ""
         lastSubmittedQuery = ""
         onlineResults = []
+        isSearching = false
         searchError = nil
         activeFilter = .all
         typeahead.clear()
@@ -794,7 +809,7 @@ struct SearchCatalogView: View {
         guard !trimmed.isEmpty else { return }
         query = trimmed
         if scope == .online {
-            Task { await runSearch(preferredFilter: .artists) }
+            submitSearch(preferredFilter: .artists)
         }
     }
 
@@ -803,7 +818,14 @@ struct SearchCatalogView: View {
         guard !trimmed.isEmpty else { return }
         query = trimmed
         if scope == .online {
-            Task { await runSearch(preferredFilter: .albums) }
+            submitSearch(preferredFilter: .albums)
+        }
+    }
+
+    private func submitSearch(preferredFilter: SearchFilterKind = .all) {
+        activeSearchTask?.cancel()
+        activeSearchTask = Task {
+            await runSearch(preferredFilter: preferredFilter)
         }
     }
 
@@ -811,19 +833,28 @@ struct SearchCatalogView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         typeahead.cancel()
+        searchGeneration &+= 1
+        let gen = searchGeneration
         lastSubmittedQuery = trimmed
         history.record(trimmed)
         isSearching = true
         searchError = nil
         activeFilter = preferredFilter
         do {
-            onlineResults = try await YouTubeMusicClient.shared.searchSongs(query: trimmed)
+            let fetched = try await YouTubeMusicClient.shared.searchSongs(query: trimmed)
+            guard !Task.isCancelled, searchGeneration == gen else { return }
+            onlineResults = fetched
             AppLog.log("Search", "Found \(onlineResults.count) results", level: .debug)
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, searchGeneration == gen else { return }
             searchError = error.localizedDescription
             AppLog.log("Search", "Search failed: \(error.localizedDescription)", level: .error)
         }
-        isSearching = false
+        if searchGeneration == gen {
+            isSearching = false
+        }
     }
 }
 

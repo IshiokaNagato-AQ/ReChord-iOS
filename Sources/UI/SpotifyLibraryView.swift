@@ -681,7 +681,12 @@ struct SpotifyCollectionDetailView: View {
                                 } label: {
                                     HStack(spacing: 12) {
                                         ZStack {
-                                            ArtworkView(image: nil, remoteURL: ref.imageURL, cornerRadius: 8)
+                                            ArtworkView(
+                                                image: nil,
+                                                remoteURL: ref.imageURL,
+                                                cornerRadius: 8,
+                                                resolution: .thumbnail
+                                            )
                                                 .frame(width: 48, height: 48)
                                             if isMatching {
                                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -808,7 +813,12 @@ struct SpotifyCollectionDetailView: View {
 
     private var headerCard: some View {
         VStack(spacing: 12) {
-            ArtworkView(image: nil, remoteURL: headerArtworkURL, cornerRadius: 16)
+            ArtworkView(
+                image: nil,
+                remoteURL: headerArtworkURL,
+                cornerRadius: 16,
+                resolution: .hero
+            )
                 .frame(width: 210, height: 210)
                 .shadow(color: .black.opacity(0.6), radius: 22, y: 12)
                 .padding(.top, 8)

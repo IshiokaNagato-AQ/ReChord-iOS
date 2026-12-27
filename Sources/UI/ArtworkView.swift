@@ -4,55 +4,82 @@
 import SwiftUI
 import UIKit
 
-/// Pure, offline-testable artwork URL upgrader that requests original/maximum-resolution cover art
-/// from Google/YouTube Music, Spotify, and YouTube image CDNs.
+/// Target sizing tier for remote artwork so list rows do not decode unscaled `=s0` hero images (`NEW-04`).
+public enum ArtworkResolutionTier: String, Equatable, Sendable {
+    /// Small rows, Queue items, Mini Player (`40–64 pt`): `=w256-h256-l90-rj`, Spotify `300px`, YT `mqdefault`.
+    case thumbnail
+    /// Medium shelf/grid cards (`120–180 pt`): `=w544-h544-l90-rj`, Spotify `640px`, YT `hqdefault`.
+    case card
+    /// Full-bleed Now Playing and detail hero headers: `=s0`, Spotify `640px`, YT `maxresdefault`.
+    case hero
+}
+
+/// Pure, offline-testable artwork URL resolver that picks CDN sizing appropriate for the display tier.
 public enum ArtworkURLResolver {
     public static func highResURL(from url: URL) -> URL {
+        resolvedURL(from: url, tier: .hero)
+    }
+
+    public static func resolvedURL(from url: URL, tier: ArtworkResolutionTier) -> URL {
         guard let host = url.host?.lowercased() else { return url }
         let raw = url.absoluteString
 
-        // Google / YouTube Music CDN (`lh3.googleusercontent.com`, `yt3.ggpht.com`, etc.):
-        // `=s0` requests the original unscaled image resolution instead of `=w544-h544-l90-rj` or `=w120-h120`.
+        // Google / YouTube Music CDN (`lh3.googleusercontent.com`, `yt3.ggpht.com`, etc.)
         if host.hasSuffix("googleusercontent.com") || host.hasSuffix("ggpht.com") {
+            let targetSuffix: String
+            switch tier {
+            case .thumbnail: targetSuffix = "w256-h256-l90-rj"
+            case .card: targetSuffix = "w544-h544-l90-rj"
+            case .hero: targetSuffix = "s0"
+            }
             if let eqRange = raw.range(of: "=", options: .backwards) {
                 let suffix = String(raw[eqRange.upperBound...])
                 let isSizingParam = suffix.hasPrefix("w") || suffix.hasPrefix("s") || suffix.hasPrefix("h")
-                if isSizingParam, suffix != "s0",
-                   let upgraded = URL(string: String(raw[..<eqRange.lowerBound]) + "=s0") {
+                if isSizingParam, suffix != targetSuffix,
+                   let upgraded = URL(string: String(raw[..<eqRange.lowerBound]) + "=\(targetSuffix)") {
                     return upgraded
                 }
             }
             return url
         }
 
-        // Spotify CDN (`i.scdn.co`, `mosaic.scdn.co`): upgrade 64px (`ab67616d00004851`) and 300px (`ab67616d00001e02`)
-        // album/track covers to Spotify's full 640px original (`ab67616d0000b273`), and playlist mosaics to 640px.
+        // Spotify CDN (`i.scdn.co`, `mosaic.scdn.co`)
         if host == "i.scdn.co" {
+            let targetCode = (tier == .thumbnail) ? "ab67616d00001e02" : "ab67616d0000b273"
             let upgradedString = raw
-                .replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
-                .replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+                .replacingOccurrences(of: "ab67616d00004851", with: targetCode)
+                .replacingOccurrences(of: "ab67616d00001e02", with: targetCode)
+                .replacingOccurrences(of: "ab67616d0000b273", with: targetCode)
             if upgradedString != raw, let upgraded = URL(string: upgradedString) {
                 return upgraded
             }
             return url
         }
         if host == "mosaic.scdn.co" {
+            let targetDim = (tier == .thumbnail) ? "300" : "640"
             let upgradedString = raw
-                .replacingOccurrences(of: "mosaic.scdn.co/60/", with: "mosaic.scdn.co/640/")
-                .replacingOccurrences(of: "mosaic.scdn.co/300/", with: "mosaic.scdn.co/640/")
+                .replacingOccurrences(of: "mosaic.scdn.co/60/", with: "mosaic.scdn.co/\(targetDim)/")
+                .replacingOccurrences(of: "mosaic.scdn.co/300/", with: "mosaic.scdn.co/\(targetDim)/")
+                .replacingOccurrences(of: "mosaic.scdn.co/640/", with: "mosaic.scdn.co/\(targetDim)/")
             if upgradedString != raw, let upgraded = URL(string: upgradedString) {
                 return upgraded
             }
             return url
         }
 
-        // YouTube video thumbnails (`i.ytimg.com`, `img.youtube.com`): request clean `maxresdefault.jpg`
-        // without signed `?sqp=...&rs=...` crop params (ArtworkView automatically falls back to `remoteURL` on 404).
+        // YouTube video thumbnails (`i.ytimg.com`, `img.youtube.com`)
         if host == "i.ytimg.com" || host == "img.youtube.com" {
             let baseWithoutQuery = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
-            for candidate in ["/hqdefault.jpg", "/mqdefault.jpg", "/sddefault.jpg", "/default.jpg"] {
+            let targetFile: String
+            switch tier {
+            case .thumbnail: targetFile = "/mqdefault.jpg"
+            case .card: targetFile = "/hqdefault.jpg"
+            case .hero: targetFile = "/maxresdefault.jpg"
+            }
+            for candidate in ["/maxresdefault.jpg", "/hqdefault.jpg", "/mqdefault.jpg", "/sddefault.jpg", "/default.jpg"] {
                 if baseWithoutQuery.hasSuffix(candidate),
-                   let upgraded = URL(string: baseWithoutQuery.replacingOccurrences(of: candidate, with: "/maxresdefault.jpg")) {
+                   let upgraded = URL(string: baseWithoutQuery.replacingOccurrences(of: candidate, with: targetFile)),
+                   upgraded != url {
                     return upgraded
                 }
             }
@@ -66,13 +93,21 @@ struct ArtworkView: View {
     let image: UIImage?
     let remoteURL: URL?
     let cornerRadius: CGFloat
+    let resolution: ArtworkResolutionTier
 
+    @Environment(\.rechordPalette) private var palette
     @State private var useFallbackURL = false
 
-    init(image: UIImage?, remoteURL: URL? = nil, cornerRadius: CGFloat = 10) {
+    init(
+        image: UIImage?,
+        remoteURL: URL? = nil,
+        cornerRadius: CGFloat = 10,
+        resolution: ArtworkResolutionTier = .card
+    ) {
         self.image = image
         self.remoteURL = remoteURL
         self.cornerRadius = cornerRadius
+        self.resolution = resolution
     }
 
     private var activeRemoteURL: URL? {
@@ -80,7 +115,7 @@ struct ArtworkView: View {
         if useFallbackURL {
             return remoteURL
         }
-        return ArtworkURLResolver.highResURL(from: remoteURL)
+        return ArtworkURLResolver.resolvedURL(from: remoteURL, tier: resolution)
     }
 
     var body: some View {
@@ -128,15 +163,15 @@ struct ArtworkView: View {
         ZStack {
             LinearGradient(
                 colors: [
-                    ReChordTheme.surfaceElevated,
-                    ReChordTheme.surface,
+                    palette.surfaceContainerHigh,
+                    palette.surfaceContainer,
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             Image(systemName: "music.note")
                 .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.32))
+                .foregroundStyle(palette.onSurfaceVariant.opacity(0.45))
         }
     }
 }

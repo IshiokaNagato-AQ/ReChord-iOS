@@ -632,6 +632,33 @@ public struct ReChordThinSlider: View {
         isDragging ? activeHeight : idleHeight
     }
 
+    /// Pure step calculation for VoiceOver increment/decrement actions (`NEW-03`).
+    public static func adjustedValue(
+        current: Double,
+        in range: ClosedRange<Double>,
+        increment: Bool,
+        stepFraction: Double = 0.05
+    ) -> Double {
+        let step = max(0, (range.upperBound - range.lowerBound) * stepFraction)
+        let candidate = increment ? (current + step) : (current - step)
+        return min(range.upperBound, max(range.lowerBound, candidate))
+    }
+
+    /// Commits a VoiceOver adjustment while firing `onEditingChanged(true)` and `onEditingChanged(false)`
+    /// so scrubbing consumers (such as `NowPlayingView`) perform the seek (`NEW-03` / `BUG-31`).
+    public static func applyAccessibilityAdjustment(
+        current: Double,
+        in range: ClosedRange<Double>,
+        increment: Bool,
+        setValue: (Double) -> Void,
+        onEditingChanged: (Bool) -> Void
+    ) {
+        let updated = adjustedValue(current: current, in: range, increment: increment)
+        onEditingChanged(true)
+        setValue(updated)
+        onEditingChanged(false)
+    }
+
     public var body: some View {
         let activeColor = (tint ?? palette.primary).opacity(0.92)
         let trackColor = (tint ?? palette.primary).opacity(0.26)
@@ -675,12 +702,23 @@ public struct ReChordThinSlider: View {
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityValue("\(Int((normalizedFraction * 100).rounded())) percent")
         .accessibilityAdjustableAction { direction in
-            let step = (range.upperBound - range.lowerBound) * 0.05
             switch direction {
             case .increment:
-                value = min(range.upperBound, value + step)
+                Self.applyAccessibilityAdjustment(
+                    current: value,
+                    in: range,
+                    increment: true,
+                    setValue: { value = $0 },
+                    onEditingChanged: onEditingChanged
+                )
             case .decrement:
-                value = max(range.lowerBound, value - step)
+                Self.applyAccessibilityAdjustment(
+                    current: value,
+                    in: range,
+                    increment: false,
+                    setValue: { value = $0 },
+                    onEditingChanged: onEditingChanged
+                )
             @unknown default:
                 break
             }

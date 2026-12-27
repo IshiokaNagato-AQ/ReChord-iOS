@@ -421,7 +421,8 @@ struct QueueView: View {
             ArtworkView(
                 image: libraryStore.artworkImage(for: item.track.artworkFileName),
                 remoteURL: item.track.remoteArtworkURL,
-                cornerRadius: ReChordRadius.queueThumb
+                cornerRadius: ReChordRadius.queueThumb,
+                resolution: .thumbnail
             )
             .frame(width: 48, height: 48)
 
@@ -601,7 +602,8 @@ struct QueueView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    let chosenTracks = selection.selectedQueueIndices.sorted().compactMap { idx -> Track? in
+                    let sortedIndices = selection.selectedQueueIndices.sorted()
+                    let chosenTracks = sortedIndices.compactMap { idx -> Track? in
                         guard playback.queue.activeTracks.indices.contains(idx) else { return nil }
                         return playback.queue.activeTracks[idx]
                     }
@@ -611,6 +613,12 @@ struct QueueView: View {
                         previousUpNext: playback.queue.upNextTracks,
                         previousUserQueuedIds: preferences.userQueuedTrackIds
                     )
+                    // Move selected upcoming tracks to Play Next without leaving duplicates behind.
+                    if let currentIndex = playback.queue.currentIndex {
+                        for idx in sortedIndices.reversed() where idx > currentIndex {
+                            playback.removeFromQueue(at: idx)
+                        }
+                    }
                     for track in chosenTracks.reversed() {
                         preferences.userQueuedTrackIds.insert(track.id)
                         playback.enqueueNext(track)

@@ -258,13 +258,10 @@ struct LibraryView: View {
                                             title: album.title,
                                             shareText: "\(album.title) — \(album.artist)",
                                             onPlay: {
-                                                playback.play(tracks: album.tracks, startingAt: 0)
+                                                playback.playInOrder(tracks: album.tracks, startingAt: 0)
                                             },
                                             onShuffle: {
-                                                if !playback.queue.isShuffled {
-                                                    playback.toggleShuffle()
-                                                }
-                                                playback.play(tracks: album.tracks, startingAt: 0)
+                                                playback.playShuffled(tracks: album.tracks)
                                             },
                                             onPlayNext: {
                                                 TrackQueueActionHelper.playNext(album.tracks, playback: playback)
@@ -553,7 +550,7 @@ struct LocalMusicView: View {
                 HStack(spacing: 12) {
                     Button {
                         if !filteredTracks.isEmpty {
-                            playback.play(tracks: filteredTracks, startingAt: 0)
+                            playback.playInOrder(tracks: filteredTracks, startingAt: 0)
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -570,10 +567,7 @@ struct LocalMusicView: View {
 
                     Button {
                         if !filteredTracks.isEmpty {
-                            if !playback.queue.isShuffled {
-                                playback.toggleShuffle()
-                            }
-                            playback.play(tracks: filteredTracks, startingAt: 0)
+                            playback.playShuffled(tracks: filteredTracks)
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -717,13 +711,10 @@ struct LocalMusicView: View {
                                     title: album.title,
                                     shareText: "\(album.title) — \(album.artist)",
                                     onPlay: {
-                                        playback.play(tracks: album.tracks, startingAt: 0)
+                                        playback.playInOrder(tracks: album.tracks, startingAt: 0)
                                     },
                                     onShuffle: {
-                                        if !playback.queue.isShuffled {
-                                            playback.toggleShuffle()
-                                        }
-                                        playback.play(tracks: album.tracks, startingAt: 0)
+                                        playback.playShuffled(tracks: album.tracks)
                                     },
                                     onPlayNext: {
                                         TrackQueueActionHelper.playNext(album.tracks, playback: playback)
@@ -771,13 +762,10 @@ struct LocalMusicView: View {
                                     title: artist.name,
                                     shareText: artist.name,
                                     onPlay: {
-                                        playback.play(tracks: artist.tracks, startingAt: 0)
+                                        playback.playInOrder(tracks: artist.tracks, startingAt: 0)
                                     },
                                     onShuffle: {
-                                        if !playback.queue.isShuffled {
-                                            playback.toggleShuffle()
-                                        }
-                                        playback.play(tracks: artist.tracks, startingAt: 0)
+                                        playback.playShuffled(tracks: artist.tracks)
                                     },
                                     onPlayNext: {
                                         TrackQueueActionHelper.playNext(artist.tracks, playback: playback)
@@ -1027,7 +1015,12 @@ struct TrackRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkView(image: artwork, remoteURL: track.remoteArtworkURL, cornerRadius: 8)
+            ArtworkView(
+                image: artwork,
+                remoteURL: track.remoteArtworkURL,
+                cornerRadius: 8,
+                resolution: .thumbnail
+            )
                 .frame(width: 48, height: 48)
                 .overlay {
                     if isCurrent {
@@ -1100,7 +1093,7 @@ struct AlbumDetailView: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            playback.play(tracks: album.tracks, startingAt: 0)
+                            playback.playInOrder(tracks: album.tracks, startingAt: 0)
                         } label: {
                             Label("Play", systemImage: "play.fill")
                                 .font(.headline)
@@ -1112,10 +1105,7 @@ struct AlbumDetailView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            if !playback.queue.isShuffled {
-                                playback.toggleShuffle()
-                            }
-                            playback.play(tracks: album.tracks, startingAt: 0)
+                            playback.playShuffled(tracks: album.tracks)
                         } label: {
                             Label("Shuffle", systemImage: "shuffle")
                                 .font(.headline)
@@ -1204,13 +1194,10 @@ struct AlbumDetailView: View {
                     title: album.title,
                     shareText: "\(album.title) — \(album.artist)",
                     onPlay: {
-                        playback.play(tracks: album.tracks, startingAt: 0)
+                        playback.playInOrder(tracks: album.tracks, startingAt: 0)
                     },
                     onShuffle: {
-                        if !playback.queue.isShuffled {
-                            playback.toggleShuffle()
-                        }
-                        playback.play(tracks: album.tracks, startingAt: 0)
+                        playback.playShuffled(tracks: album.tracks)
                     },
                     onPlayNext: {
                         TrackQueueActionHelper.playNext(album.tracks, playback: playback)
@@ -1287,13 +1274,10 @@ struct ArtistDetailView: View {
                     title: artist.name,
                     shareText: artist.name,
                     onPlay: {
-                        playback.play(tracks: artist.tracks, startingAt: 0)
+                        playback.playInOrder(tracks: artist.tracks, startingAt: 0)
                     },
                     onShuffle: {
-                        if !playback.queue.isShuffled {
-                            playback.toggleShuffle()
-                        }
-                        playback.play(tracks: artist.tracks, startingAt: 0)
+                        playback.playShuffled(tracks: artist.tracks)
                     },
                     onPlayNext: {
                         TrackQueueActionHelper.playNext(artist.tracks, playback: playback)

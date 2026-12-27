@@ -22,6 +22,8 @@ struct ExploreCatalogView: View {
     @State private var loadError: String?
     @State private var selectedMood: ExploreMoodItem?
     @State private var showingRadio = false
+    @State private var shelvesLoadTask: Task<Void, Never>?
+    @State private var moodActionTask: Task<Void, Never>?
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 12),
@@ -90,7 +92,7 @@ struct ExploreCatalogView: View {
                                     .foregroundStyle(palette.onSurfaceVariant)
                                     .multilineTextAlignment(.center)
                                 ReChordPillButton("Try Again", style: .primary) {
-                                    Task { await loadExploreShelves() }
+                                    triggerLoadExploreShelves(forceRefresh: true)
                                 }
                                 .frame(maxWidth: 160)
                             }
@@ -110,11 +112,11 @@ struct ExploreCatalogView: View {
                                         shareText: shelf.title,
                                         onPlay: shelf.tracks.isEmpty ? nil : {
                                             QueuePreferencesStore.shared.activeSourceName = shelf.title
-                                            playback.play(tracks: shelf.tracks, startingAt: 0)
+                                            playback.playInOrder(tracks: shelf.tracks, startingAt: 0)
                                         },
                                         onShuffle: shelf.tracks.isEmpty ? nil : {
                                             QueuePreferencesStore.shared.activeSourceName = shelf.title
-                                            playback.play(tracks: shelf.tracks.shuffled(), startingAt: 0)
+                                            playback.playShuffled(tracks: shelf.tracks)
                                         },
                                         onPlayNext: shelf.tracks.isEmpty ? nil : {
                                             TrackQueueActionHelper.playNext(shelf.tracks, playback: playback)
@@ -199,27 +201,45 @@ struct ExploreCatalogView: View {
                 RadioMixesView(playback: playback)
             }
             .refreshable {
-                await loadExploreShelves()
+                await loadExploreShelves(forceRefresh: true)
             }
             .task {
                 if shelves.isEmpty {
-                    await loadExploreShelves()
+                    await loadExploreShelves(forceRefresh: false)
                 }
+            }
+            .onDisappear {
+                shelvesLoadTask?.cancel()
+                shelvesLoadTask = nil
+                moodActionTask?.cancel()
+                moodActionTask = nil
             }
         }
     }
 
-    private func loadExploreShelves() async {
+    private func triggerLoadExploreShelves(forceRefresh: Bool) {
+        shelvesLoadTask?.cancel()
+        shelvesLoadTask = Task {
+            await loadExploreShelves(forceRefresh: forceRefresh)
+        }
+    }
+
+    private func loadExploreShelves(forceRefresh: Bool = false) async {
         isLoadingShelves = true
         loadError = nil
         do {
-            shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
+            let fetched = try await YouTubeMusicClient.shared.fetchHomeShelves(forceRefresh: forceRefresh)
+            guard !Task.isCancelled else { return }
+            shelves = fetched
             if shelves.isEmpty {
                 AppLog.log("Explore", "Explore returned 0 shelves", level: .info)
             } else {
                 AppLog.log("Explore", "Loaded \(shelves.count) shelves", level: .debug)
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
             AppLog.log("Explore", "Failed to load shelves: \(error.localizedDescription)", level: .error)
         }
@@ -234,22 +254,25 @@ struct ExploreCatalogView: View {
     }
 
     private func performMoodAction(_ mood: ExploreMoodItem, mode: MoodCollectionAction) {
-        Task { @MainActor in
+        moodActionTask?.cancel()
+        moodActionTask = Task { @MainActor in
             do {
                 let tracks = try await YouTubeMusicClient.shared.searchSongs(query: mood.searchQuery)
-                guard !tracks.isEmpty else { return }
+                guard !Task.isCancelled, !tracks.isEmpty else { return }
                 switch mode {
                 case .play:
                     QueuePreferencesStore.shared.activeSourceName = mood.title
-                    playback.play(tracks: tracks, startingAt: 0)
+                    playback.playInOrder(tracks: tracks, startingAt: 0)
                 case .shuffle:
                     QueuePreferencesStore.shared.activeSourceName = mood.title
-                    playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                    playback.playShuffled(tracks: tracks)
                 case .playNext:
                     TrackQueueActionHelper.playNext(tracks, playback: playback)
                 case .addToQueue:
                     TrackQueueActionHelper.addToQueue(tracks, playback: playback)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 AppLog.log("Explore", "Failed mood collection action for \(mood.title): \(error.localizedDescription)", level: .error)
             }
@@ -328,6 +351,7 @@ struct MoodPlaylistDetailView: View {
     @State private var tracks: [Track] = []
     @State private var isLoading = false
     @State private var loadError: String?
+    @State private var retryTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
@@ -361,11 +385,11 @@ struct MoodPlaylistDetailView: View {
                     shareText: "\(mood.title) — \(mood.subtitle)",
                     onPlay: tracks.isEmpty ? nil : {
                         QueuePreferencesStore.shared.activeSourceName = mood.title
-                        playback.play(tracks: tracks, startingAt: 0)
+                        playback.playInOrder(tracks: tracks, startingAt: 0)
                     },
                     onShuffle: tracks.isEmpty ? nil : {
                         QueuePreferencesStore.shared.activeSourceName = mood.title
-                        playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                        playback.playShuffled(tracks: tracks)
                     },
                     onPlayNext: tracks.isEmpty ? nil : {
                         TrackQueueActionHelper.playNext(tracks, playback: playback)
@@ -379,12 +403,11 @@ struct MoodPlaylistDetailView: View {
                     HStack(spacing: 12) {
                         ReChordPillButton("Play", systemImage: "play.fill", style: .primary) {
                             QueuePreferencesStore.shared.activeSourceName = mood.title
-                            playback.play(tracks: tracks, startingAt: 0)
+                            playback.playInOrder(tracks: tracks, startingAt: 0)
                         }
                         ReChordPillButton("Shuffle", systemImage: "shuffle", style: .secondary) {
                             QueuePreferencesStore.shared.activeSourceName = mood.title
-                            let shuffled = tracks.shuffled()
-                            playback.play(tracks: shuffled, startingAt: 0)
+                            playback.playShuffled(tracks: tracks)
                         }
                     }
                     .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -406,7 +429,8 @@ struct MoodPlaylistDetailView: View {
                             .foregroundStyle(palette.onSurfaceVariant)
                             .multilineTextAlignment(.center)
                         ReChordPillButton("Retry", style: .primary) {
-                            Task { await loadTracks() }
+                            retryTask?.cancel()
+                            retryTask = Task { await loadTracks() }
                         }
                         .frame(maxWidth: 150)
                     }
@@ -424,7 +448,7 @@ struct MoodPlaylistDetailView: View {
                                     TrackRowView(
                                         track: track,
                                         artwork: nil,
-                                        isCurrent: playback.currentTrack?.youtubeVideoId == track.youtubeVideoId
+                                        isCurrent: isCurrentTrack(track)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -452,11 +476,11 @@ struct MoodPlaylistDetailView: View {
                     shareText: "\(mood.title) — \(mood.subtitle)",
                     onPlay: tracks.isEmpty ? nil : {
                         QueuePreferencesStore.shared.activeSourceName = mood.title
-                        playback.play(tracks: tracks, startingAt: 0)
+                        playback.playInOrder(tracks: tracks, startingAt: 0)
                     },
                     onShuffle: tracks.isEmpty ? nil : {
                         QueuePreferencesStore.shared.activeSourceName = mood.title
-                        playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                        playback.playShuffled(tracks: tracks)
                     },
                     onPlayNext: tracks.isEmpty ? nil : {
                         TrackQueueActionHelper.playNext(tracks, playback: playback)
@@ -472,15 +496,31 @@ struct MoodPlaylistDetailView: View {
                 await loadTracks()
             }
         }
+        .onDisappear {
+            retryTask?.cancel()
+            retryTask = nil
+        }
+    }
+
+    private func isCurrentTrack(_ track: Track) -> Bool {
+        if let videoId = track.youtubeVideoId, !videoId.isEmpty {
+            return playback.currentTrack?.youtubeVideoId == videoId
+        }
+        return playback.currentTrack?.id == track.id
     }
 
     private func loadTracks() async {
         isLoading = true
         loadError = nil
         do {
-            tracks = try await YouTubeMusicClient.shared.searchSongs(query: mood.searchQuery)
+            let fetched = try await YouTubeMusicClient.shared.searchSongs(query: mood.searchQuery)
+            guard !Task.isCancelled else { return }
+            tracks = fetched
             AppLog.log("Explore", "Loaded \(tracks.count) tracks for \(mood.title)", level: .debug)
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
             AppLog.log("Explore", "Failed to load \(mood.title): \(error.localizedDescription)", level: .error)
         }

@@ -16,6 +16,7 @@ struct RadioMixesView: View {
     @State private var shelves: [MusicShelf] = []
     @State private var isLoading = false
     @State private var selectedMood: ExploreMoodItem?
+    @State private var stationActionTask: Task<Void, Never>?
 
     private let stationColumns = [
         GridItem(.flexible(), spacing: 12),
@@ -105,11 +106,11 @@ struct RadioMixesView: View {
                                     shareText: shelf.title,
                                     onPlay: shelf.tracks.isEmpty ? nil : {
                                         QueuePreferencesStore.shared.activeSourceName = shelf.title
-                                        playback.play(tracks: shelf.tracks, startingAt: 0)
+                                        playback.playInOrder(tracks: shelf.tracks, startingAt: 0)
                                     },
                                     onShuffle: shelf.tracks.isEmpty ? nil : {
                                         QueuePreferencesStore.shared.activeSourceName = shelf.title
-                                        playback.play(tracks: shelf.tracks.shuffled(), startingAt: 0)
+                                        playback.playShuffled(tracks: shelf.tracks)
                                     },
                                     onPlayNext: shelf.tracks.isEmpty ? nil : {
                                         TrackQueueActionHelper.playNext(shelf.tracks, playback: playback)
@@ -153,12 +154,16 @@ struct RadioMixesView: View {
             MoodPlaylistDetailView(mood: mood, playback: playback)
         }
         .refreshable {
-            await loadMixes()
+            await loadMixes(forceRefresh: true)
         }
         .task {
             if shelves.isEmpty {
-                await loadMixes()
+                await loadMixes(forceRefresh: false)
             }
+        }
+        .onDisappear {
+            stationActionTask?.cancel()
+            stationActionTask = nil
         }
     }
 
@@ -254,33 +259,40 @@ struct RadioMixesView: View {
     }
 
     private func performStationAction(_ station: RadioStationItem, mode: StationCollectionAction) {
-        Task { @MainActor in
+        stationActionTask?.cancel()
+        stationActionTask = Task { @MainActor in
             do {
                 let tracks = try await YouTubeMusicClient.shared.searchSongs(query: station.searchQuery)
-                guard !tracks.isEmpty else { return }
+                guard !Task.isCancelled, !tracks.isEmpty else { return }
                 switch mode {
                 case .play:
                     QueuePreferencesStore.shared.activeSourceName = station.title
-                    playback.play(tracks: tracks, startingAt: 0)
+                    playback.playInOrder(tracks: tracks, startingAt: 0)
                 case .shuffle:
                     QueuePreferencesStore.shared.activeSourceName = station.title
-                    playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                    playback.playShuffled(tracks: tracks)
                 case .playNext:
                     TrackQueueActionHelper.playNext(tracks, playback: playback)
                 case .addToQueue:
                     TrackQueueActionHelper.addToQueue(tracks, playback: playback)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 AppLog.log("Radio", "Failed station collection action for \(station.title): \(error.localizedDescription)", level: .error)
             }
         }
     }
 
-    private func loadMixes() async {
+    private func loadMixes(forceRefresh: Bool = false) async {
         isLoading = true
         do {
-            shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
+            let fetched = try await YouTubeMusicClient.shared.fetchHomeShelves(forceRefresh: forceRefresh)
+            guard !Task.isCancelled else { return }
+            shelves = fetched
             AppLog.log("Radio", "Loaded \(shelves.count) radio shelves", level: .debug)
+        } catch is CancellationError {
+            return
         } catch {
             AppLog.log("Radio", "Failed to load radio shelves: \(error.localizedDescription)", level: .error)
         }

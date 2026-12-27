@@ -180,10 +180,14 @@ struct AudioSettingsView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ScrollView(.vertical) {
-                            Text(filteredLogEntries.map(\.line).joined(separator: "\n"))
-                                .font(.system(.caption2, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(filteredLogEntries) { entry in
+                                    Text(entry.line)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                            }
                         }
                         .frame(maxHeight: 240)
                     }

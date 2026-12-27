@@ -28,6 +28,7 @@ struct HomeFeedView: View {
     @State private var spotifyDestination: SpotifyFrontDestination?
     @State private var showingRadio = false
     @State private var selectedMood: ExploreMoodItem?
+    @State private var moodActionTask: Task<Void, Never>?
 
     private var featuredTracks: [Track] {
         var picks: [Track] = []
@@ -146,6 +147,10 @@ struct HomeFeedView: View {
             }
             .task(id: "\(spotify.isConnected)-\(activeSource.rawValue)") {
                 await loadActiveContentIfNeeded(for: activeSource)
+            }
+            .onDisappear {
+                moodActionTask?.cancel()
+                moodActionTask = nil
             }
         }
     }
@@ -417,7 +422,8 @@ struct HomeFeedView: View {
                                             ArtworkView(
                                                 image: libraryStore.artworkImage(for: track.artworkFileName),
                                                 remoteURL: track.remoteArtworkURL,
-                                                cornerRadius: ReChordRadius.compactThumb
+                                                cornerRadius: ReChordRadius.compactThumb,
+                                                resolution: .thumbnail
                                             )
                                             .frame(width: 48, height: 48)
                                             .overlay {
@@ -584,11 +590,11 @@ struct HomeFeedView: View {
                     shareText: shelf.title,
                     onPlay: shelf.tracks.isEmpty ? nil : {
                         QueuePreferencesStore.shared.activeSourceName = shelf.title
-                        playback.play(tracks: shelf.tracks, startingAt: 0)
+                        playback.playInOrder(tracks: shelf.tracks, startingAt: 0)
                     },
                     onShuffle: shelf.tracks.isEmpty ? nil : {
                         QueuePreferencesStore.shared.activeSourceName = shelf.title
-                        playback.play(tracks: shelf.tracks.shuffled(), startingAt: 0)
+                        playback.playShuffled(tracks: shelf.tracks)
                     },
                     onPlayNext: shelf.tracks.isEmpty ? nil : {
                         TrackQueueActionHelper.playNext(shelf.tracks, playback: playback)
@@ -630,22 +636,25 @@ struct HomeFeedView: View {
     }
 
     private func performMoodAction(_ mood: ExploreMoodItem, mode: MoodCollectionAction) {
-        Task { @MainActor in
+        moodActionTask?.cancel()
+        moodActionTask = Task { @MainActor in
             do {
                 let tracks = try await YouTubeMusicClient.shared.searchSongs(query: mood.searchQuery)
-                guard !tracks.isEmpty else { return }
+                guard !Task.isCancelled, !tracks.isEmpty else { return }
                 switch mode {
                 case .play:
                     QueuePreferencesStore.shared.activeSourceName = mood.title
-                    playback.play(tracks: tracks, startingAt: 0)
+                    playback.playInOrder(tracks: tracks, startingAt: 0)
                 case .shuffle:
                     QueuePreferencesStore.shared.activeSourceName = mood.title
-                    playback.play(tracks: tracks.shuffled(), startingAt: 0)
+                    playback.playShuffled(tracks: tracks)
                 case .playNext:
                     TrackQueueActionHelper.playNext(tracks, playback: playback)
                 case .addToQueue:
                     TrackQueueActionHelper.addToQueue(tracks, playback: playback)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 AppLog.log("Home", "Failed mood collection action for \(mood.title): \(error.localizedDescription)", level: .error)
             }
@@ -678,21 +687,26 @@ struct HomeFeedView: View {
         case .spotify:
             await spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected, force: true)
         case .youtubeMusic:
-            await loadHome()
+            await loadHome(forceRefresh: true)
         case .mixed:
             async let spRefresh: Void = spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected, force: true)
-            async let ytRefresh: Void = loadHome()
+            async let ytRefresh: Void = loadHome(forceRefresh: true)
             _ = await (spRefresh, ytRefresh)
         }
     }
 
-    private func loadHome() async {
+    private func loadHome(forceRefresh: Bool = false) async {
         isLoading = true
         loadError = nil
         do {
-            shelves = try await YouTubeMusicClient.shared.fetchHomeShelves()
+            let fetched = try await YouTubeMusicClient.shared.fetchHomeShelves(forceRefresh: forceRefresh)
+            guard !Task.isCancelled else { return }
+            shelves = fetched
             AppLog.log("Home", "Loaded \(shelves.count) YouTube Music shelves", level: .debug)
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
             AppLog.log("Home", "Failed to load feed: \(error.localizedDescription)", level: .error)
         }

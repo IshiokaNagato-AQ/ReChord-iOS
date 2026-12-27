@@ -57,7 +57,8 @@ struct MiniPlayerBar: View {
                         ArtworkView(
                             image: libraryStore.artworkImage(for: track.artworkFileName),
                             remoteURL: track.remoteArtworkURL,
-                            cornerRadius: ReChordRadius.rowThumb
+                            cornerRadius: ReChordRadius.rowThumb,
+                            resolution: .thumbnail
                         )
                         .frame(width: 40, height: 40)
 
@@ -196,12 +197,19 @@ struct NowPlayingView: View {
     @State private var fallbackLyricsService = LyricsService()
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
-    @State private var showingAudioSheet = false
+    @State private var audioPipelineTrack: Track?
     @State private var showingQueue: Bool
     @State private var showingLyrics = false
     @State private var isFramedArtwork = false
     @State private var meshPalette: ArtworkMeshPalette = .fallback
     @State private var artworkDragOffset: CGFloat = 0
+
+    private static let paletteSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.timeoutIntervalForRequest = 12
+        return URLSession(configuration: cfg)
+    }()
 
     init(
         libraryStore: LibraryStore,
@@ -263,18 +271,18 @@ struct NowPlayingView: View {
         .animation(disableMotion ? nil : .easeInOut(duration: 0.22), value: showingQueue)
         .animation(disableMotion ? nil : .easeInOut(duration: 0.22), value: showingLyrics)
         .task(id: playback.currentTrack?.id) {
+            isScrubbing = false
+            scrubValue = 0
             await updatePalette(for: playback.currentTrack)
             await activeLyricsService.load(for: playback.currentTrack)
         }
-        .sheet(isPresented: $showingAudioSheet) {
-            if let track = playback.currentTrack {
-                AudioPipelineSheet(
-                    track: track,
-                    streamInfo: playback.activeStreamInfo,
-                    snapshot: playback.audioSnapshot
-                )
-                .presentationDetents([.medium])
-            }
+        .sheet(item: $audioPipelineTrack) { track in
+            AudioPipelineSheet(
+                track: track,
+                streamInfo: playback.activeStreamInfo,
+                snapshot: playback.audioSnapshot
+            )
+            .presentationDetents([.medium])
         }
     }
 
@@ -312,7 +320,7 @@ struct NowPlayingView: View {
                     showingLyrics = true
                 },
                 onOpenAudioPipeline: {
-                    showingAudioSheet = true
+                    audioPipelineTrack = playback.currentTrack
                 },
                 onDismissQueue: {
                     showingQueue = false
@@ -386,7 +394,7 @@ struct NowPlayingView: View {
                         },
                         onOpenAudioPipeline: {
                             playback.refreshAudioSnapshot()
-                            showingAudioSheet = true
+                            audioPipelineTrack = track
                         },
                         onOpenLyrics: { showingLyrics = true },
                         onOpenQueue: { showingQueue = true }
@@ -452,7 +460,8 @@ struct NowPlayingView: View {
                 ArtworkView(
                     image: libraryStore.artworkImage(for: track.artworkFileName),
                     remoteURL: track.remoteArtworkURL,
-                    cornerRadius: 8
+                    cornerRadius: 8,
+                    resolution: .hero
                 )
                 .aspectRatio(1, contentMode: .fit)
                 .frame(maxHeight: max(180, height - 72))
@@ -464,7 +473,8 @@ struct NowPlayingView: View {
                 ArtworkView(
                     image: libraryStore.artworkImage(for: track.artworkFileName),
                     remoteURL: track.remoteArtworkURL,
-                    cornerRadius: 0
+                    cornerRadius: 0,
+                    resolution: .hero
                 )
                 .frame(maxWidth: .infinity)
                 .frame(height: height)
@@ -501,7 +511,8 @@ struct NowPlayingView: View {
                 ArtworkView(
                     image: libraryStore.artworkImage(for: track.artworkFileName),
                     remoteURL: track.remoteArtworkURL,
-                    cornerRadius: isFramedArtwork ? 8 : 0
+                    cornerRadius: isFramedArtwork ? 8 : 0,
+                    resolution: .hero
                 )
                 .frame(width: leftWidth, height: size.height)
                 .clipped()
@@ -578,7 +589,7 @@ struct NowPlayingView: View {
                             showingLyrics = true
                         },
                         onOpenAudioPipeline: {
-                            showingAudioSheet = true
+                            audioPipelineTrack = track
                         },
                         onDismissQueue: {
                             showingQueue = false
@@ -612,7 +623,7 @@ struct NowPlayingView: View {
                                     onToggleArtworkStyle: { isFramedArtwork.toggle() },
                                     onOpenAudioPipeline: {
                                         playback.refreshAudioSnapshot()
-                                        showingAudioSheet = true
+                                        audioPipelineTrack = track
                                     },
                                     onOpenLyrics: { showingLyrics = true },
                                     onOpenQueue: { showingQueue = true }
@@ -670,7 +681,7 @@ struct NowPlayingView: View {
     private func audioSpecButton(for track: Track) -> some View {
         Button {
             playback.refreshAudioSnapshot()
-            showingAudioSheet = true
+            audioPipelineTrack = track
         } label: {
             Text(pipelineSummary(for: track))
                 .font(.caption.weight(.medium))
@@ -798,15 +809,36 @@ struct NowPlayingView: View {
             return
         }
         if let localImage = libraryStore.artworkImage(for: track.artworkFileName) {
-            meshPalette = ArtworkMeshPalette.extract(from: localImage)
+            let extracted = await Task.detached(priority: .utility) {
+                ArtworkMeshPalette.extract(from: localImage)
+            }.value
+            guard !Task.isCancelled else { return }
+            meshPalette = extracted
             return
         }
-        if let remoteURL = track.remoteArtworkURL,
-           let (data, _) = try? await URLSession.shared.data(from: remoteURL),
-           let image = UIImage(data: data) {
-            meshPalette = ArtworkMeshPalette.extract(from: image)
-            return
+        if let rawURL = track.remoteArtworkURL {
+            // Request a compact thumbnail for color extraction rather than decoding a full `=s0` cover.
+            let thumbURL = ArtworkURLResolver.resolvedURL(from: rawURL, tier: .thumbnail)
+            let session = Self.paletteSession
+            do {
+                let (data, _) = try await session.data(from: thumbURL)
+                guard !Task.isCancelled else { return }
+                let extracted = await Task.detached(priority: .utility) { () -> ArtworkMeshPalette? in
+                    guard let image = UIImage(data: data) else { return nil }
+                    return ArtworkMeshPalette.extract(from: image)
+                }.value
+                guard !Task.isCancelled else { return }
+                meshPalette = extracted ?? .fallback
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                meshPalette = .fallback
+                return
+            }
         }
+        guard !Task.isCancelled else { return }
         meshPalette = .fallback
     }
 }
