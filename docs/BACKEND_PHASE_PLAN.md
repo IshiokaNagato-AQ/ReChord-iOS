@@ -99,6 +99,26 @@ Reference: `Technical debt.md` (Sprint 0).
 - **Risks:** Merge conflict with `ui-parity`'s `PlaybackQueue.swift` additions (`previousTracks`, `moveUpNext`, `insert`, `replaceUpNext`); keep existing signatures unchanged.
 - **Commit message:** `fix(queue): B1.4 fix queue clear and shuffle state edge cases`
 
+### B1.5 — Natural End-of-Track Auto-Advance (Online & Local EOF / Background Resolve)
+- **Goal:** Fix playback failing to automatically advance into the next queued track when the current track plays naturally to the end (while manually tapping Next works). Covers foreground + locked/backgrounded iOS sessions, online streams (`AVPlayer` + `OnlineStreamResourceLoader`), and local files (`AVAudioEngine`).
+- **Files to touch:**
+  - `Sources/Audio/PlaybackController.swift`
+  - `Sources/Audio/OnlineStreamResourceLoader.swift`
+  - `Tests/ReChordTests/GaplessBoundaryTests.swift` (and/or `Tests/ReChordTests/OnlineStreamResourceLoaderTests.swift`)
+- **Steps:**
+  1. **Protect async next-track resolution in background/lock-screen (`PlaybackController.swift`):** In `handleOnlineTrackEnded()` and `startOnlineTrack(...)`, wrap the async `resolveAudioStream(videoId:)` transition in `UIApplication.shared.beginBackgroundTask(withName: "ReChordNextTrackResolve")` (ending the task in a `defer` or once `onlinePlayer.play()` starts / fails / expires) so iOS does not suspend the app during the silent gap between tracks when locked or backgrounded.
+  2. **Log and guard online EOF (`PlaybackController.swift`):** Log `AppLog.log("Playback", "Online track ended; nextIdx=\(nextIdx.map(String.init) ?? "nil") queueCount=\(queue.activeTracks.count)", level: .info)` inside `handleOnlineTrackEnded()`. Also verify `onlineEndObserver` is never prematurely cleared before EOF and that `handleOnlineTrackEnded()` properly advances when `nextIdx` exists (and if `nextIdx` is `nil` while AutoPlay is enabled, coordinate with Phase B5 to seed radio when appropriate).
+  3. **Fix `OnlineStreamResourceLoader.swift` EOF chunk edge cases:** Audit the final byte-range chunk near `knownContentLength` (`targetEnd`): clamp `end = min(start + chunkSize - 1, targetEnd)` strictly, handle HTTP `416 Range Not Satisfiable` or `0`-byte final responses after `bytesServed > 0` by calling `finish(state, error: nil)` cleanly instead of failing `AVPlayerItem` right at EOF (which fires `AVPlayerItemFailedToPlayToEndTime` or stalls instead of firing `AVPlayerItemDidPlayToEndTime`).
+  4. **Verify local track auto-advance (`PlaybackController.swift`):** Check `handleEndOfDecodedTrack` / `executeDrainAction` so local-to-local (same rate & rate-change) and local-to-online transitions reliably advance to `nextIdx` when the current track finishes naturally.
+  5. Add offline unit tests for EOF range clamping / `416`-at-EOF clean completion and queue natural auto-advance transitions.
+- **Tests to add:** `testResourceLoaderCompletesCleanlyAtEOFWithout416Failure`, `testQueueAutoAdvanceSelectsNextTrackAtEOF`.
+- **Done when:**
+  - `ReChord Check` passes green.
+  - On iPhone (both screen awake AND screen locked/backgrounded): let an online song AND a local song play all the way to the last second without tapping Next; the next track in Up Next starts playing automatically.
+  - Diagnostics Log (`Playback`) shows `Online track ended; nextIdx=...` followed by `Starting online track ...` and `timeControlStatus=2`.
+- **Risks:** Forgetting to call `UIApplication.shared.endBackgroundTask(taskId)` on all exit paths (always end in expiration handler + completion); treating a genuine mid-song 403/416 before EOF as clean completion (only treat EOF as clean when `nextOffset >= knownContentLength` or `bytesServed > 0` at the end of the file).
+- **Commit message:** `fix(audio): B1.5 fix automatic next-track advance at end of track (EOF & background resolve)`
+
 ---
 
 ## Phase B2 — Mid-Song Stream Re-Resolve on IP Change (403 / Connection Drop)
