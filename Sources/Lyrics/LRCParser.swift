@@ -1,5 +1,7 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
+// TTML parser adapted from dabestakoh/ReChord (GPL-3.0):
+//   - shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/lyrics/TtmlLyrics.kt
 
 import Foundation
 
@@ -352,6 +354,9 @@ public enum LRCParser {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
+        if trimmed.hasSuffix("ms"), let ms = Double(trimmed.dropLast(2)) {
+            return max(0, ms / 1000.0)
+        }
         if trimmed.hasSuffix("s"), let secs = Double(trimmed.dropLast()) {
             return max(0, secs)
         }
@@ -447,32 +452,64 @@ public enum LRCParser {
 private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
     var lines: [LyricsLine] = []
 
+    private final class TTMLNode {
+        enum Kind {
+            case element(role: String, begin: Double?, end: Double?)
+            case text(String)
+        }
+
+        let kind: Kind
+        var children: [TTMLNode] = []
+
+        init(kind: Kind) {
+            self.kind = kind
+        }
+
+        var hasTimedChild: Bool {
+            for child in children {
+                if case let .element(role, begin, _) = child.kind {
+                    if TTMLXMLParserDelegate.skippedRoles.contains(role) { continue }
+                    if begin != nil || child.hasTimedChild {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        func plainText() -> String {
+            switch kind {
+            case .text(let s):
+                return s
+            case .element(let role, _, _):
+                if TTMLXMLParserDelegate.skippedRoles.contains(role) {
+                    return ""
+                }
+                return children.map { $0.plainText() }.joined()
+            }
+        }
+    }
+
+    private enum TTMLPiece {
+        case text(String)
+        case timed(text: String, start: Double, end: Double)
+    }
+
     private struct BackgroundSegment {
         var start: Double?
         var end: Double?
-        var text: String
-        var words: [LyricsWord]
+        var pieces: [TTMLPiece]
     }
+
+    /// Roles that carry alternate renderings (translations / romanizations) rather than sung words.
+    private static let skippedRoles: Set<String> = ["x-translation", "x-roman"]
 
     private var inParagraph = false
     private var paragraphStart: Double?
     private var paragraphEnd: Double?
     private var paragraphIsBG = false
     private var paragraphAgent: String?
-    private var paragraphText = ""
-    private var paragraphWords: [LyricsWord] = []
-
-    private var bgDepth = 0
-    private var activeBGStart: Double?
-    private var activeBGEnd: Double?
-    private var activeBGText = ""
-    private var activeBGWords: [LyricsWord] = []
-    private var completedBGSegments: [BackgroundSegment] = []
-
-    private var currentWordStart: Double?
-    private var currentWordEnd: Double?
-    private var currentWordText = ""
-    private var currentWordIsInBG = false
+    private var elementStack: [TTMLNode] = []
 
     func parser(
         _ parser: XMLParser,
@@ -486,59 +523,29 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
             inParagraph = true
             paragraphStart = LRCParser.parseTTMLTimestamp(attributeDict["begin"])
             paragraphEnd = LRCParser.parseTTMLTimestamp(attributeDict["end"])
-            let role = attributeDict["ttm:role"] ?? attributeDict["role"] ?? ""
-            paragraphIsBG = role.lowercased() == "x-bg"
-            let rawAgent = attributeDict["ttm:agent"] ?? attributeDict["agent"]
-            let trimmedAgent = rawAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
-            paragraphAgent = (trimmedAgent?.isEmpty == false) ? trimmedAgent : nil
-            paragraphText = ""
-            paragraphWords = []
-            bgDepth = 0
-            activeBGStart = nil
-            activeBGEnd = nil
-            activeBGText = ""
-            activeBGWords = []
-            completedBGSegments = []
-            currentWordStart = nil
-            currentWordEnd = nil
-            currentWordText = ""
-            currentWordIsInBG = false
-        } else if local == "span", inParagraph {
-            let role = (attributeDict["ttm:role"] ?? attributeDict["role"] ?? "").lowercased()
-            let begin = LRCParser.parseTTMLTimestamp(attributeDict["begin"])
-            let end = LRCParser.parseTTMLTimestamp(attributeDict["end"])
-
-            if role == "x-bg" && bgDepth == 0 {
-                bgDepth = 1
-                activeBGStart = begin
-                activeBGEnd = end
-                activeBGText = ""
-                activeBGWords = []
+            let role = Self.attributeValue(in: attributeDict, qualified: "ttm:role").lowercased()
+            paragraphIsBG = role == "x-bg"
+            let rawAgent = Self.attributeValue(in: attributeDict, qualified: "ttm:agent")
+            paragraphAgent = rawAgent.isEmpty ? nil : rawAgent
+            elementStack = [TTMLNode(kind: .element(role: role, begin: paragraphStart, end: paragraphEnd))]
+        } else if inParagraph {
+            if local == "br" {
+                appendText(" ")
+                elementStack.append(TTMLNode(kind: .element(role: "", begin: nil, end: nil)))
                 return
             }
-
-            if bgDepth > 0 {
-                bgDepth += 1
-            }
-
-            if let begin {
-                currentWordStart = begin
-                currentWordEnd = end ?? begin
-                currentWordText = ""
-                currentWordIsInBG = (bgDepth > 0)
-            }
+            let role = Self.attributeValue(in: attributeDict, qualified: "ttm:role").lowercased()
+            let begin = LRCParser.parseTTMLTimestamp(attributeDict["begin"])
+            let end = LRCParser.parseTTMLTimestamp(attributeDict["end"])
+            let node = TTMLNode(kind: .element(role: role, begin: begin, end: end))
+            elementStack.last?.children.append(node)
+            elementStack.append(node)
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        guard inParagraph else { return }
-        if currentWordStart != nil {
-            currentWordText += string
-        } else if bgDepth > 0 {
-            activeBGText += string
-        } else {
-            paragraphText += string
-        }
+        guard inParagraph, !string.isEmpty else { return }
+        appendText(string)
     }
 
     func parser(
@@ -547,49 +554,26 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
+        guard inParagraph else { return }
         let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
-        if local == "span", inParagraph {
-            if let start = currentWordStart {
-                let piece = currentWordText
-                let end = max(start, currentWordEnd ?? start)
-                if !piece.isEmpty {
-                    if currentWordIsInBG {
-                        activeBGWords.append(LyricsWord(id: activeBGWords.count, startTime: start, endTime: end, text: piece))
-                        activeBGText += piece
-                    } else {
-                        paragraphWords.append(LyricsWord(id: paragraphWords.count, startTime: start, endTime: end, text: piece))
-                        paragraphText += piece
-                    }
-                }
-                currentWordStart = nil
-                currentWordEnd = nil
-                currentWordText = ""
-                currentWordIsInBG = false
-            }
-
-            if bgDepth > 0 {
-                bgDepth -= 1
-                if bgDepth == 0 {
-                    let (cleanBG, cleanWords) = Self.stripOuterParentheses(text: activeBGText, words: activeBGWords)
-                    if !cleanBG.isEmpty {
-                        completedBGSegments.append(BackgroundSegment(
-                            start: activeBGStart ?? cleanWords.first?.startTime,
-                            end: activeBGEnd ?? cleanWords.last?.endTime,
-                            text: cleanBG,
-                            words: cleanWords
-                        ))
-                    }
-                    activeBGStart = nil
-                    activeBGEnd = nil
-                    activeBGText = ""
-                    activeBGWords = []
-                }
-            }
-        } else if local == "p", inParagraph {
+        if local == "p" {
             inParagraph = false
+            guard let root = elementStack.first else {
+                elementStack.removeAll()
+                return
+            }
+            elementStack.removeAll()
 
-            let rawMainText = paragraphText
-            let rawMainWords = paragraphWords
+            var leadPieces: [TTMLPiece] = []
+            var bgSegments: [BackgroundSegment] = []
+
+            if paragraphIsBG {
+                Self.collectPlain(children: root.children, into: &leadPieces)
+            } else {
+                Self.collect(children: root.children, into: &leadPieces, bgSegments: &bgSegments)
+            }
+
+            let (rawMainText, rawMainWords) = Self.buildTextAndWords(from: leadPieces)
             let (cleanedMain, cleanedWords): (String, [LyricsWord]) = paragraphIsBG
                 ? Self.stripOuterParentheses(text: rawMainText, words: rawMainWords)
                 : (Self.normalizeSpaces(rawMainText), rawMainWords)
@@ -608,20 +592,214 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
                 ))
             }
 
-            for seg in completedBGSegments {
-                let start = seg.start ?? paragraphStart
-                let end = seg.end ?? paragraphEnd
-                lines.append(LyricsLine(
-                    id: lines.count,
-                    startTime: start,
-                    endTime: end,
-                    text: seg.text,
-                    words: seg.words,
-                    isBackground: true,
-                    agent: paragraphAgent
-                ))
+            for seg in bgSegments {
+                let (rawBGText, rawBGWords) = Self.buildTextAndWords(from: seg.pieces)
+                let (cleanBG, cleanBGWords) = Self.stripOuterParentheses(text: rawBGText, words: rawBGWords)
+                if !cleanBG.isEmpty {
+                    let start = seg.start ?? cleanBGWords.first?.startTime ?? paragraphStart
+                    let end = seg.end ?? cleanBGWords.last?.endTime ?? paragraphEnd
+                    lines.append(LyricsLine(
+                        id: lines.count,
+                        startTime: start,
+                        endTime: end,
+                        text: cleanBG,
+                        words: cleanBGWords,
+                        isBackground: true,
+                        agent: paragraphAgent
+                    ))
+                }
+            }
+        } else if elementStack.count > 1 {
+            elementStack.removeLast()
+        }
+    }
+
+    private func appendText(_ string: String) {
+        guard let current = elementStack.last else { return }
+        if let last = current.children.last, case .text(let existing) = last.kind {
+            current.children[current.children.count - 1] = TTMLNode(kind: .text(existing + string))
+        } else {
+            current.children.append(TTMLNode(kind: .text(string)))
+        }
+    }
+
+    private static func attributeValue(in dict: [String: String], qualified: String) -> String {
+        if let exact = dict[qualified]?.trimmingCharacters(in: .whitespacesAndNewlines), !exact.isEmpty {
+            return exact
+        }
+        let local = qualified.components(separatedBy: ":").last ?? qualified
+        if let plain = dict[local]?.trimmingCharacters(in: .whitespacesAndNewlines), !plain.isEmpty {
+            return plain
+        }
+        let suffix = ":\(local)"
+        for (key, value) in dict where key.hasSuffix(suffix) {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
             }
         }
+        return ""
+    }
+
+    private static func collect(
+        children: [TTMLNode],
+        into out: inout [TTMLPiece],
+        bgSegments: inout [BackgroundSegment]
+    ) {
+        for child in children {
+            switch child.kind {
+            case .text(let s):
+                if !s.isEmpty {
+                    out.append(.text(s))
+                }
+            case .element(let role, let begin, let end):
+                if skippedRoles.contains(role) {
+                    continue
+                }
+                if role == "x-bg" {
+                    var bgPieces: [TTMLPiece] = []
+                    if let begin, !child.hasTimedChild {
+                        let raw = child.plainText()
+                        if !raw.isEmpty {
+                            bgPieces.append(.timed(text: raw, start: begin, end: max(begin, end ?? begin)))
+                        }
+                    } else {
+                        collectPlain(children: child.children, into: &bgPieces)
+                    }
+                    if !bgPieces.isEmpty {
+                        bgSegments.append(BackgroundSegment(start: begin, end: end, pieces: bgPieces))
+                    }
+                } else if let begin, !child.hasTimedChild {
+                    let raw = child.plainText()
+                    if !raw.isEmpty {
+                        out.append(.timed(text: raw, start: begin, end: max(begin, end ?? begin)))
+                    }
+                } else {
+                    collect(children: child.children, into: &out, bgSegments: &bgSegments)
+                }
+            }
+        }
+    }
+
+    private static func collectPlain(children: [TTMLNode], into out: inout [TTMLPiece]) {
+        for child in children {
+            switch child.kind {
+            case .text(let s):
+                if !s.isEmpty {
+                    out.append(.text(s))
+                }
+            case .element(let role, let begin, let end):
+                if skippedRoles.contains(role) {
+                    continue
+                }
+                if let begin, !child.hasTimedChild {
+                    let raw = child.plainText()
+                    if !raw.isEmpty {
+                        out.append(.timed(text: raw, start: begin, end: max(begin, end ?? begin)))
+                    }
+                } else {
+                    collectPlain(children: child.children, into: &out)
+                }
+            }
+        }
+    }
+
+    /// Reconstructs display text and word/syllable spans from flattened TTML pieces.
+    /// Whitespace between `<span>` elements (or inside a span edge) inserts a single trailing space
+    /// on the preceding `LyricsWord`, while adjacent syllable spans without separating whitespace
+    /// stay joined seamlessly (e.g. `<span>Dis</span><span>appointed</span> <span>peo</span><span>ple</span>`).
+    private static func buildTextAndWords(from pieces: [TTMLPiece]) -> (String, [LyricsWord]) {
+        let hasTimed = pieces.contains {
+            if case .timed = $0 { return true }
+            return false
+        }
+
+        guard hasTimed else {
+            let combined = pieces.reduce(into: "") { acc, piece in
+                if case .text(let s) = piece { acc += s }
+            }
+            return (normalizeSpaces(combined), [])
+        }
+
+        var words: [LyricsWord] = []
+        var pendingSpace = false
+        var pendingPrefix = ""
+        var pendingPrefixNeedsSpace = false
+
+        func appendSpaceToLastWord() {
+            guard let last = words.last, !last.text.hasSuffix(" ") else { return }
+            words[words.count - 1] = LyricsWord(
+                id: last.id,
+                startTime: last.startTime,
+                endTime: last.endTime,
+                text: last.text + " "
+            )
+        }
+
+        for piece in pieces {
+            switch piece {
+            case .text(let raw):
+                let hasLeadingWS = raw.first?.isWhitespace == true
+                let hasTrailingWS = raw.last?.isWhitespace == true
+                let core = normalizeSpaces(raw)
+                if core.isEmpty {
+                    if !words.isEmpty {
+                        pendingSpace = true
+                    } else if !pendingPrefix.isEmpty {
+                        pendingPrefixNeedsSpace = true
+                    }
+                } else if words.isEmpty {
+                    if !pendingPrefix.isEmpty && (pendingPrefixNeedsSpace || hasLeadingWS) {
+                        pendingPrefix += " "
+                    }
+                    pendingPrefix += core
+                    pendingPrefixNeedsSpace = hasTrailingWS
+                } else {
+                    let sep = (pendingSpace || hasLeadingWS) ? " " : ""
+                    let last = words[words.count - 1]
+                    words[words.count - 1] = LyricsWord(
+                        id: last.id,
+                        startTime: last.startTime,
+                        endTime: last.endTime,
+                        text: last.text + sep + core
+                    )
+                    pendingSpace = hasTrailingWS
+                }
+
+            case .timed(let raw, let start, let end):
+                let hasLeadingWS = raw.first?.isWhitespace == true
+                let hasTrailingWS = raw.last?.isWhitespace == true
+                let core = normalizeSpaces(raw)
+                if core.isEmpty {
+                    if !words.isEmpty {
+                        pendingSpace = true
+                    } else if !pendingPrefix.isEmpty {
+                        pendingPrefixNeedsSpace = true
+                    }
+                    continue
+                }
+
+                if !words.isEmpty && (pendingSpace || hasLeadingWS) {
+                    appendSpaceToLastWord()
+                }
+
+                let wordText: String
+                if !pendingPrefix.isEmpty {
+                    let sep = (pendingPrefixNeedsSpace || hasLeadingWS) ? " " : ""
+                    wordText = pendingPrefix + sep + core
+                    pendingPrefix = ""
+                    pendingPrefixNeedsSpace = false
+                } else {
+                    wordText = core
+                }
+
+                words.append(LyricsWord(id: words.count, startTime: start, endTime: end, text: wordText))
+                pendingSpace = hasTrailingWS
+            }
+        }
+
+        let joined = normalizeSpaces(words.map(\.text).joined())
+        return (joined, words)
     }
 
     private static func normalizeSpaces(_ raw: String) -> String {
@@ -650,6 +828,9 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
             var firstText = updatedWords[firstIdx].text
             if let openPos = firstText.firstIndex(of: openChar) {
                 firstText.remove(at: openPos)
+                while firstText.first?.isWhitespace == true {
+                    firstText.removeFirst()
+                }
                 updatedWords[firstIdx] = LyricsWord(
                     id: updatedWords[firstIdx].id,
                     startTime: updatedWords[firstIdx].startTime,
@@ -663,6 +844,9 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
             var lastText = updatedWords[lastIdx].text
             if let closePos = lastText.lastIndex(of: closeChar) {
                 lastText.remove(at: closePos)
+                while lastText.last?.isWhitespace == true {
+                    lastText.removeLast()
+                }
                 updatedWords[lastIdx] = LyricsWord(
                     id: updatedWords[lastIdx].id,
                     startTime: updatedWords[lastIdx].startTime,
@@ -672,7 +856,7 @@ private final class TTMLXMLParserDelegate: NSObject, XMLParserDelegate {
             }
         }
 
-        let nonEmptyWords = updatedWords.enumerated().compactMap { _, w -> LyricsWord? in
+        let nonEmptyWords = updatedWords.compactMap { w -> LyricsWord? in
             w.text.isEmpty ? nil : w
         }.enumerated().map { idx, w in
             LyricsWord(id: idx, startTime: w.startTime, endTime: w.endTime, text: w.text)

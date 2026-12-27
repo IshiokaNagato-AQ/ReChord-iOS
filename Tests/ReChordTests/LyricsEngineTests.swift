@@ -143,9 +143,51 @@ final class LyricsEngineTests: XCTestCase {
         XCTAssertEqual(doc?.syncMode, .wordSynced)
         XCTAssertEqual(doc?.lines.count, 2)
         XCTAssertEqual(doc?.lines[0].words.count, 2)
+        XCTAssertEqual(doc?.lines[0].words.map(\.text), ["Hold ", "on"])
         XCTAssertEqual(doc?.lines[0].startTime ?? -1, 8.5, accuracy: 0.001)
         XCTAssertEqual(doc?.lines[1].isBackingVocal, true)
         XCTAssertEqual(doc?.lines[1].startTime ?? -1, 11.5, accuracy: 0.001)
+    }
+
+    func testTTMLParserPreservesInterSpanSpacesSyllablesAndSkipsTranslations() {
+        let appleTTML = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="1.000" end="3.500" ttm:agent="v1"><span begin="1.000" end="1.400">You</span> <span begin="1.400" end="1.900">know</span> <span begin="1.900" end="2.100">I</span> <span begin="2.100" end="2.800">want</span> <span begin="2.800" end="3.500">you</span></p>
+              <p begin="4.000" end="7.000" ttm:agent="v1"><span begin="4.000" end="4.400">It&apos;s</span> <span begin="4.400" end="4.800">not</span> <span begin="4.800" end="5.000">a</span> <span begin="5.000" end="5.400">se</span><span begin="5.400" end="5.900">cret</span> <span begin="5.900" end="6.100">I</span> <span begin="6.100" end="6.500">try</span> <span begin="6.500" end="6.700">to</span> <span begin="6.700" end="7.000">hide</span></p>
+              <p begin="7.500" end="11.000" ttm:agent="v1"><span begin="7.500" end="8.000">A</span> <span begin="8.000" end="8.700">chemical</span> <span begin="8.700" end="9.500">reaction</span> <span ttm:role="x-bg">(<span begin="8.500" end="9.000">You</span> <span begin="9.000" end="9.500">know</span> <span begin="9.500" end="10.200">where</span> <span begin="10.200" end="10.600">you</span> <span begin="10.600" end="11.000">are</span>)</span><span ttm:role="x-translation">Una reacción química</span><span ttm:role="x-roman">A kemikaru</span></p>
+            </div>
+          </body>
+        </tt>
+        """
+
+        let doc = LRCParser.parseTTML(appleTTML, provider: "BiniLyrics")
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.count, 4)
+
+        // Line 0: spaces between <span> elements become trailing spaces on preceding LyricsWords
+        XCTAssertEqual(doc?.lines[0].text, "You know I want you")
+        XCTAssertEqual(doc?.lines[0].words.map(\.text), ["You ", "know ", "I ", "want ", "you"])
+        XCTAssertEqual(doc?.lines[0].words.map(\.text).joined(), "You know I want you")
+
+        // Line 1: adjacent syllable spans ("se" + "cret") stay joined without space, XML entity intact
+        XCTAssertEqual(doc?.lines[1].text, "It's not a secret I try to hide")
+        XCTAssertEqual(
+            doc?.lines[1].words.map(\.text),
+            ["It's ", "not ", "a ", "se", "cret ", "I ", "try ", "to ", "hide"]
+        )
+        XCTAssertEqual(doc?.lines[1].words.map(\.text).joined(), "It's not a secret I try to hide")
+
+        // Line 2 + 3: x-translation/x-roman skipped, x-bg split with parens stripped and spaces preserved
+        XCTAssertEqual(doc?.lines[2].text, "A chemical reaction")
+        XCTAssertEqual(doc?.lines[2].words.map(\.text), ["A ", "chemical ", "reaction"])
+        XCTAssertEqual(doc?.lines[2].isBackground, false)
+
+        XCTAssertEqual(doc?.lines[3].text, "You know where you are")
+        XCTAssertEqual(doc?.lines[3].words.map(\.text), ["You ", "know ", "where ", "you ", "are"])
+        XCTAssertEqual(doc?.lines[3].isBackground, true)
     }
 
     // MARK: 3. Romanization & Match Validation (±3s Duration Tolerance)
