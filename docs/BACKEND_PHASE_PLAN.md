@@ -217,18 +217,19 @@ Reference: `Technical debt.md` (Sprint 0).
 ---
 
 ## Phase B6 — Security & Privacy Sprint 1 (WebView/Keychain + `TD-08` URL Scheme)
-Reference: `Technical debt.md` (Sprint 1).
-- **Goal:** Harden WebView/token/Keychain handling and fix `TD-08` (`rechord://` vs `rechord-preview://` URL scheme collision when production and preview apps are installed side by side).
+Reference: `Technical debt.md` (Sprint 1) and `docs/ui-parity-tech-debt-audit.md` (`NEW-01`).
+- **Goal:** Harden WebView/token/Keychain handling (including `YouTubeWebStreamResolver` hidden WebView hardening & cancellation cleanup) and fix `TD-08` (`rechord://` vs `rechord-preview://` URL scheme collision when production and preview apps are installed side by side).
 - **Files to touch:**
   - `project.yml`, `Resources/Info.plist` (or target-specific scheme build setting `RECHORD_URL_SCHEME`)
-  - `Sources/Online/SpotifyOAuth.swift`, `Sources/Backend/KeychainTokenStore.swift`, `Sources/Online/SpotifyWebLoginView.swift`, `Sources/Online/YouTubeAuth.swift`
+  - `Sources/Online/SpotifyOAuth.swift`, `Sources/Backend/KeychainTokenStore.swift`, `Sources/Online/SpotifyWebLoginView.swift`, `Sources/Online/YouTubeAuth.swift`, `Sources/Online/YouTubeWebStreamResolver.swift`
   - `Tests/ReChordTests/SpotifyAccountTests.swift`
 - **Steps:**
-  1. Read Sprint 1 & `TD-08` in `Technical debt.md`.
+  1. Read Sprint 1 & `TD-08` in `Technical debt.md` and `NEW-01` in `docs/ui-parity-tech-debt-audit.md`.
   2. Parameterize the URL scheme in `project.yml` (`RECHORD_URL_SCHEME`: `rechord` for `ReChord`, `rechord-preview` for `ReChordPreview`) and reference `$(RECHORD_URL_SCHEME)` in `Resources/Info.plist` and OAuth redirect URI resolution.
   3. Apply Keychain accessibility attributes (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) and verify no WebView persists cookies outside non-persistent stores or leaks tokens to `AppLog`.
-  4. Add offline unit tests verifying scheme resolution and Keychain/redaction invariants.
-- **Tests to add:** `testURLSchemeMatchesBundleConfiguration`, `testAppLogRedactsAllAuthSecrets`.
+  4. Harden `YouTubeWebStreamResolver.swift` (`NEW-01`): add `decidePolicyFor` host allowlist (`youtube.com` / `googlevideo.com` / `google.com`), validate `message.frameInfo.securityOrigin` in `YouTubeWebStreamHandler`, restrict `forMainFrameOnly: true` (or allowlisted origins), and wrap `withCheckedThrowingContinuation` in `withTaskCancellationHandler` so cancelled track loads immediately tear down the hidden `WKWebView` instead of lingering 18s in `window`.
+  5. Add offline unit tests verifying scheme resolution, Keychain/redaction invariants, and `YouTubeWebStreamResolver` origin/cancellation guards.
+- **Tests to add:** `testURLSchemeMatchesBundleConfiguration`, `testAppLogRedactsAllAuthSecrets`, `testYouTubeWebStreamResolverRejectsUntrustedOrigin`.
 - **Done when:**
   - `ReChord Check` and `ReChord Preview IPA` pass green.
   - On iPhone: `ReChord` (`rechord://`) and `ReChord Preview` (`rechord-preview://`) can coexist without OAuth callback hijacking.
