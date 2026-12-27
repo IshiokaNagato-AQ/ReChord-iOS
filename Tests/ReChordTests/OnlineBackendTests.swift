@@ -318,4 +318,26 @@ final class OnlineBackendTests: XCTestCase {
         let discovery = YouTubeMusicClient.applyRadioMode(tracks, mode: "discovery")
         XCTAssertEqual(discovery.map(\.title), ["A1", "B1", "C1", "A2"])
     }
+
+    // MARK: - B6 & NEW-01: WebView Origin Allowlists & SpotifyImportService Validation
+
+    func testYouTubeWebStreamResolverAndAuthRejectUntrustedOrigins() throws {
+        XCTAssertTrue(YouTubeWebStreamSupport.isAllowedWebViewURL(try XCTUnwrap(URL(string: "https://m.youtube.com/watch?v=abc12345678"))))
+        XCTAssertTrue(YouTubeWebStreamSupport.isAllowedWebViewURL(try XCTUnwrap(URL(string: "https://rr1.googlevideo.com/videoplayback"))))
+        XCTAssertFalse(YouTubeWebStreamSupport.isAllowedWebViewURL(try XCTUnwrap(URL(string: "https://evil.example.com/phish"))))
+        XCTAssertFalse(YouTubeWebStreamSupport.isAllowedWebViewURL(try XCTUnwrap(URL(string: "http://m.youtube.com/watch?v=abc"))))
+
+        XCTAssertTrue(YouTubeWebStreamSupport.isTrustedMessageOrigin(host: "m.youtube.com"))
+        XCTAssertTrue(YouTubeWebStreamSupport.isTrustedMessageOrigin(host: "youtube.com"))
+        XCTAssertFalse(YouTubeWebStreamSupport.isTrustedMessageOrigin(host: "evilyoutube.com"))
+        XCTAssertFalse(YouTubeWebStreamSupport.isTrustedMessageOrigin(host: "evil.example.com"))
+
+        XCTAssertTrue(YouTubeAuthSupport.isAllowedLoginURL(try XCTUnwrap(URL(string: "https://accounts.google.com/signin"))))
+        XCTAssertFalse(YouTubeAuthSupport.isAllowedLoginURL(try XCTUnwrap(URL(string: "https://evil-google.com/signin"))))
+
+        // SpotifyImportService strict host & alphanumeric ID check
+        XCTAssertNotNil(SpotifyImportService.parseSpotifyURL("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"))
+        XCTAssertNil(SpotifyImportService.parseSpotifyURL("https://notspotify.com/track/4cOdK2wGLETKBW3PvgPWqT"))
+        XCTAssertNil(SpotifyImportService.parseSpotifyURL("https://open.spotify.com/track/../../evil"))
+    }
 }

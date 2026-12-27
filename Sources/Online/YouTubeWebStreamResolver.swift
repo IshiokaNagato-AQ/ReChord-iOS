@@ -336,6 +336,43 @@ public enum YouTubeWebStreamSupport {
       }, 300);
     })();
     """#
+
+    private static let allowedWebViewDomains: [String] = [
+        "youtube.com",
+        "googlevideo.com",
+        "google.com",
+        "gstatic.com",
+        "googleusercontent.com",
+        "ggpht.com",
+        "ytimg.com",
+    ]
+
+    /// Allowlists YouTube/Google origins inside the hidden stream resolver WebView (`NEW-01`).
+    public static func isAllowedWebViewURL(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "about" {
+            return true
+        }
+        guard scheme == "https",
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        return allowedWebViewDomains.contains { domain in
+            host == domain || host.hasSuffix(".\(domain)")
+        }
+    }
+
+    /// Only accept `ytStream` script messages originating from YouTube pages (`NEW-01`).
+    public static func isTrustedMessageOrigin(host: String?) -> Bool {
+        guard let host = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        return host == "youtube.com" || host.hasSuffix(".youtube.com")
+    }
 }
 
 @MainActor
@@ -347,7 +384,26 @@ private final class YouTubeWebStreamHandler: NSObject, WKScriptMessageHandler, W
         self.continuation = continuation
     }
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url,
+              YouTubeWebStreamSupport.isAllowedWebViewURL(url)
+        else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame,
+              YouTubeWebStreamSupport.isTrustedMessageOrigin(host: message.frameInfo.securityOrigin.host)
+        else {
+            return
+        }
         guard let body = message.body as? String,
               let signal = YouTubeWebStreamSupport.parseSignal(from: body)
         else {
@@ -434,7 +490,7 @@ final class YouTubeWebStreamResolver {
             WKUserScript(
                 source: YouTubeWebStreamSupport.hookScript,
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
+                forMainFrameOnly: true
             )
         )
         config.userContentController = controller
@@ -465,17 +521,23 @@ final class YouTubeWebStreamResolver {
             webView.removeFromSuperview()
         }
 
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ResolvedAudioStream, Error>) in
-            handler.start(continuation)
-            let timeout = Task { @MainActor [weak handler] in
-                try? await Task.sleep(nanoseconds: 18_000_000_000)
-                guard !Task.isCancelled else { return }
-                AppLog.log("YT-Stream", "MWEB_WEBVIEW timed out after 18s for videoId=\(videoId)")
-                handler?.fail(YouTubeMusicError.noPlayableStream("MWEB_WEBVIEW: timed out waiting for player stream"))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ResolvedAudioStream, Error>) in
+                handler.start(continuation)
+                let timeout = Task { @MainActor [weak handler] in
+                    try? await Task.sleep(nanoseconds: 18_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    AppLog.log("YT-Stream", "MWEB_WEBVIEW timed out after 18s for videoId=\(videoId)")
+                    handler?.fail(YouTubeMusicError.noPlayableStream("MWEB_WEBVIEW: timed out waiting for player stream"))
+                }
+                handler.onFinish = { timeout.cancel() }
+                AppLog.log("YT-Stream", "Starting authenticated MWEB_WEBVIEW resolve for videoId=\(videoId) (\(cookies.count) cookies)")
+                webView.load(URLRequest(url: watchURL))
             }
-            handler.onFinish = { timeout.cancel() }
-            AppLog.log("YT-Stream", "Starting authenticated MWEB_WEBVIEW resolve for videoId=\(videoId) (\(cookies.count) cookies)")
-            webView.load(URLRequest(url: watchURL))
+        } onCancel: {
+            Task { @MainActor [weak handler] in
+                handler?.fail(CancellationError())
+            }
         }
     }
 }

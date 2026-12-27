@@ -33,11 +33,20 @@ public final class AuthStore {
     }
 
     public func login(email: String, password: String) async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
         errorMessage = nil
         let normalized = LocalAuthRules.normalizeEmail(email)
-        guard let account = accounts.first(where: { $0.email == normalized }),
-              LocalAuthRules.verifyPassword(password, account: account)
-        else {
+        guard let account = accounts.first(where: { $0.email == normalized }) else {
+            errorMessage = "Wrong email or password."
+            return
+        }
+        // Run 20,000-round key derivation off `@MainActor` (`BUG-22`).
+        let verified = await Task.detached(priority: .userInitiated) {
+            LocalAuthRules.verifyPassword(password, account: account)
+        }.value
+        guard verified else {
             errorMessage = "Wrong email or password."
             return
         }
@@ -45,6 +54,9 @@ public final class AuthStore {
     }
 
     public func register(email: String, password: String, displayName: String) async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
         errorMessage = nil
         let normalized = LocalAuthRules.normalizeEmail(email)
         if let problem = LocalAuthRules.validateRegistration(email: normalized, password: password) {
@@ -57,7 +69,9 @@ public final class AuthStore {
         }
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = trimmedName.isEmpty ? String(normalized.split(separator: "@").first ?? "") : String(trimmedName.prefix(60))
-        let account = LocalAuthRules.makeAccount(email: normalized, password: password, displayName: name)
+        let account = await Task.detached(priority: .userInitiated) {
+            LocalAuthRules.makeAccount(email: normalized, password: password, displayName: name)
+        }.value
         accounts.append(account)
         LocalAccountStore.saveAccounts(accounts)
         signIn(account)
