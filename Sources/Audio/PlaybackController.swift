@@ -23,11 +23,22 @@ public final class PlaybackController {
     public private(set) var audioSnapshot: AudioSessionSnapshot
     public private(set) var activeStreamInfo: ResolvedAudioStream?
     public private(set) var playbackError: String?
+    public private(set) var autoAddedTrackIds: Set<UUID> = []
+
+    /// Fired on `@MainActor` whenever `currentTrack` transitions (including while locked/backgrounded
+    /// when SwiftUI `.onChange` is suspended).
+    @ObservationIgnored public var onCurrentTrackChanged: ((Track?) -> Void)?
 
     public var currentTrack: Track? { queue.currentTrack }
 
     private let libraryStore: LibraryStore
     private let youtubeClient: YouTubeMusicClient
+    private let userDefaults: UserDefaults
+    private let audioDiskCache: AudioDiskCache
+    private let radioFetcher: (@Sendable (_ videoId: String, _ mode: String, _ seedArtist: String?) async throws -> [Track])?
+    private let streamResolver: (@Sendable (_ videoId: String) async throws -> ResolvedAudioStream)?
+    private let radioRetryDelayNanoseconds: UInt64
+    private var lastNotifiedTrackId: UUID?
 
     // Local CoreAudio gapless engine
     private let engine = AVAudioEngine()
@@ -43,7 +54,9 @@ public final class PlaybackController {
     @ObservationIgnored private nonisolated(unsafe) var onlineFailObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var onlineResourceLoader: OnlineStreamResourceLoader?
     private var onlineResolveTask: Task<Void, Never>?
+    private var radioFetchTask: Task<Void, Never>?
     private var localStartTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var transitionBackgroundGuard: PlaybackBackgroundTaskGuard?
     private var pendingOnlineSeekTarget: Double?
     private let remoteArtworkCache: NSCache<NSURL, UIImage> = {
         let cache = NSCache<NSURL, UIImage>()
@@ -97,9 +110,22 @@ public final class PlaybackController {
     @ObservationIgnored private nonisolated(unsafe) var mediaServicesResetObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
 
-    public init(libraryStore: LibraryStore, youtubeClient: YouTubeMusicClient = .shared) {
+    public init(
+        libraryStore: LibraryStore,
+        youtubeClient: YouTubeMusicClient = .shared,
+        userDefaults: UserDefaults = .standard,
+        audioDiskCache: AudioDiskCache = .shared,
+        radioFetcher: (@Sendable (_ videoId: String, _ mode: String, _ seedArtist: String?) async throws -> [Track])? = nil,
+        streamResolver: (@Sendable (_ videoId: String) async throws -> ResolvedAudioStream)? = nil,
+        radioRetryDelayNanoseconds: UInt64 = 250_000_000
+    ) {
         self.libraryStore = libraryStore
         self.youtubeClient = youtubeClient
+        self.userDefaults = userDefaults
+        self.audioDiskCache = audioDiskCache
+        self.radioFetcher = radioFetcher
+        self.streamResolver = streamResolver
+        self.radioRetryDelayNanoseconds = radioRetryDelayNanoseconds
         self.audioSnapshot = AudioSessionSnapshot.captureCurrent()
         engine.attach(playerNode)
         onlinePlayer.automaticallyWaitsToMinimizeStalling = true
@@ -111,6 +137,7 @@ public final class PlaybackController {
 
     deinit {
         progressTimer?.invalidate()
+        transitionBackgroundGuard?.end()
         for observer in [routeObserver, interruptionObserver, engineConfigObserver, mediaServicesResetObserver, onlineEndObserver, onlineFailObserver].compactMap({ $0 }) {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -137,6 +164,72 @@ public final class PlaybackController {
         return raw == "discovery" ? "discovery" : "familiar"
     }
 
+    /// Filters and deduplicates radio recommendations against all `videoId`s already in the queue.
+    public nonisolated static func filterRadioCandidates(
+        _ candidates: [Track],
+        excludingVideoIds: Set<String>,
+        limit: Int = 15
+    ) -> [Track] {
+        guard limit > 0 else { return [] }
+        var seen = excludingVideoIds
+        var result: [Track] = []
+        result.reserveCapacity(min(limit, candidates.count))
+        for track in candidates {
+            guard let videoId = track.youtubeVideoId, !videoId.isEmpty else { continue }
+            if seen.insert(videoId).inserted {
+                result.append(track)
+                if result.count >= limit {
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    private var isAutoplayEnabledSetting: Bool {
+        Self.isAutoplayEnabled(defaults: userDefaults)
+    }
+
+    private var currentAutoplayModeSetting: String {
+        Self.currentAutoplayMode(defaults: userDefaults)
+    }
+
+    private func activeQueueVideoIds(including extraVideoId: String? = nil) -> Set<String> {
+        var ids = Set(queue.activeTracks.compactMap(\.youtubeVideoId))
+        if let extraVideoId, !extraVideoId.isEmpty {
+            ids.insert(extraVideoId)
+        }
+        return ids
+    }
+
+    private func notifyCurrentTrackIfChanged() {
+        let current = currentTrack
+        let currentId = current?.id
+        guard currentId != lastNotifiedTrackId else { return }
+        lastNotifiedTrackId = currentId
+        onCurrentTrackChanged?(current)
+    }
+
+    private func beginTransitionBackgroundGuard(name: String) {
+        let previous = transitionBackgroundGuard
+        transitionBackgroundGuard = PlaybackBackgroundTaskGuard(name: name)
+        previous?.end()
+    }
+
+    private func endTransitionBackgroundGuard() {
+        transitionBackgroundGuard?.end()
+        transitionBackgroundGuard = nil
+    }
+
+    // Internal test hooks for deterministic offline verification.
+    func awaitPendingRadioTaskForTesting() async {
+        await radioFetchTask?.value
+    }
+
+    func awaitPendingResolveTaskForTesting() async {
+        await onlineResolveTask?.value
+    }
+
     /// Returns true when playback is parked at or within 0.25 s of track EOF (`BUG-02`).
     public nonisolated static func isAtEndOfTrack(currentTimeSeconds: Double, durationSeconds: Double) -> Bool {
         durationSeconds > 0 && currentTimeSeconds >= max(0, durationSeconds - 0.25)
@@ -145,6 +238,9 @@ public final class PlaybackController {
     // MARK: - Public Transport API
 
     public func play(tracks: [Track], startingAt index: Int = 0) {
+        autoAddedTrackIds.removeAll()
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
         queue.setQueue(tracks, startAt: index)
         startCurrentTrack(seekSeconds: 0)
     }
@@ -152,6 +248,9 @@ public final class PlaybackController {
     /// Plays `tracks` in random shuffled order (picking a random first track rather than pinning index 0).
     public func playShuffled(tracks: [Track]) {
         guard !tracks.isEmpty else { return }
+        autoAddedTrackIds.removeAll()
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
         queue.setShuffledQueue(tracks)
         startCurrentTrack(seekSeconds: 0)
     }
@@ -159,12 +258,16 @@ public final class PlaybackController {
     /// Plays `tracks` in order with shuffle explicitly disabled.
     public func playInOrder(tracks: [Track], startingAt index: Int = 0) {
         guard !tracks.isEmpty else { return }
+        autoAddedTrackIds.removeAll()
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
         queue.setOrderedQueue(tracks, startAt: index)
         startCurrentTrack(seekSeconds: 0)
     }
 
     /// Stops playback and empties the entire queue (`BUG-24`).
     public func clearQueue() {
+        autoAddedTrackIds.removeAll()
         stop()
         queue.clear()
         durationSeconds = 0
@@ -174,27 +277,51 @@ public final class PlaybackController {
     /// Plays a single online track and populates Up Next with YouTube Music Radio recommendations
     /// when AutoPlay is enabled.
     public func playOnlineTrackWithRadio(_ track: Track) {
+        autoAddedTrackIds.removeAll()
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
         queue.setQueue([track], startAt: 0)
         startCurrentTrack(seekSeconds: 0)
-        guard let videoId = track.youtubeVideoId else { return }
-        guard Self.isAutoplayEnabled() else {
-            AppLog.log("YT-Radio", "AutoPlay=false mode=\(Self.currentAutoplayMode()) count=0", level: .info)
+        guard track.youtubeVideoId != nil else { return }
+        guard isAutoplayEnabledSetting else {
+            AppLog.log("YT-Radio", "AutoPlay=false mode=\(currentAutoplayModeSetting) count=0", level: .info)
             return
         }
         let expectedGen = generation
-        let mode = Self.currentAutoplayMode()
-        Task { [weak self] in
-            guard let self else { return }
-            if let radio = try? await self.youtubeClient.fetchUpNextRadio(videoId: videoId, mode: mode),
-               self.generation == expectedGen,
-               !radio.isEmpty {
-                let filtered = radio.filter { $0.youtubeVideoId != videoId }
-                AppLog.log("YT-Radio", "AutoPlay=true mode=\(mode) count=\(filtered.count)", level: .info)
-                for rec in filtered.prefix(15) {
-                    self.queue.append(rec)
-                }
-            }
+        let mode = currentAutoplayModeSetting
+        seedUpcomingRadioInBackground(from: track, mode: mode, expectedGen: expectedGen)
+    }
+
+    /// Applies live AutoPlay ON/OFF changes from the Queue UI.
+    /// - Turning OFF immediately removes queued auto-added radio tracks.
+    /// - Turning ON seeds Up Next if an online track is playing with no upcoming tracks.
+    public func handleAutoplayEnabledChanged(_ enabled: Bool) {
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
+        if !enabled {
+            let removed = removeUpcomingAutoAddedTracks()
+            AppLog.log("YT-Radio", "AutoPlay toggled OFF; removed \(removed) auto-added tracks", level: .info)
+            return
         }
+        guard let current = currentTrack, current.youtubeVideoId != nil else { return }
+        guard queue.upNextTracks.isEmpty else { return }
+        let expectedGen = generation
+        let mode = currentAutoplayModeSetting
+        seedUpcomingRadioInBackground(from: current, mode: mode, expectedGen: expectedGen)
+    }
+
+    /// Applies live Familiar/Discovery AutoPlay mode changes from the Queue UI by refreshing
+    /// upcoming auto-added radio tracks (or seeding them if Up Next is empty).
+    public func handleAutoplayModeChanged(_ mode: String) {
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
+        let normalized = mode.lowercased() == "discovery" ? "discovery" : "familiar"
+        guard isAutoplayEnabledSetting, let current = currentTrack, current.youtubeVideoId != nil else { return }
+        let removed = removeUpcomingAutoAddedTracks()
+        guard removed > 0 || queue.upNextTracks.isEmpty else { return }
+        let expectedGen = generation
+        AppLog.log("YT-Radio", "AutoPlay mode changed to \(normalized); refreshing \(removed) queued tracks", level: .info)
+        seedUpcomingRadioInBackground(from: current, mode: normalized, expectedGen: expectedGen)
     }
 
     public func playTrackAtQueueIndex(_ index: Int) {
@@ -277,12 +404,16 @@ public final class PlaybackController {
     }
 
     public func nextTrack() {
-        guard let nextIdx = queue.nextTrackIndex(forAutoAdvance: false) else {
-            stop()
+        if let nextIdx = queue.nextTrackIndex(forAutoAdvance: false) {
+            queue.select(index: nextIdx)
+            startCurrentTrack(seekSeconds: 0)
             return
         }
-        queue.select(index: nextIdx)
-        startCurrentTrack(seekSeconds: 0)
+        if isAutoplayEnabledSetting, let seedTrack = currentTrack, seedTrack.youtubeVideoId != nil {
+            seedAndAdvanceAutoplay(from: seedTrack, reason: "Next", stopOnEmpty: true)
+            return
+        }
+        stop()
     }
 
     public func previousTrack() {
@@ -324,8 +455,11 @@ public final class PlaybackController {
         generation &+= 1
         onlineResolveTask?.cancel()
         onlineResolveTask = nil
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
         localStartTask?.cancel()
         localStartTask = nil
+        endTransitionBackgroundGuard()
         pendingOnlineSeekTarget = nil
         wasPlayingBeforeInterruption = false
         teardownOnlinePlayer()
@@ -342,6 +476,10 @@ public final class PlaybackController {
         activeStreamInfo = nil
         isPlaying = false
         currentTimeSeconds = 0
+        if lastNotifiedTrackId != nil {
+            lastNotifiedTrackId = nil
+            onCurrentTrackChanged?(nil)
+        }
         updateNowPlayingInfo()
     }
 
@@ -357,6 +495,7 @@ public final class PlaybackController {
 
     public func enqueueNext(_ track: Track) {
         let wasEmpty = currentTrack == nil
+        autoAddedTrackIds.remove(track.id)
         queue.enqueueNext(track)
         invalidatePreloadedLocalNext()
         if wasEmpty {
@@ -366,6 +505,9 @@ public final class PlaybackController {
 
     public func removeFromQueue(at index: Int) {
         let removingCurrent = (queue.currentIndex == index)
+        if queue.activeTracks.indices.contains(index) {
+            autoAddedTrackIds.remove(queue.activeTracks[index].id)
+        }
         queue.remove(at: index)
         invalidatePreloadedLocalNext()
         if removingCurrent {
@@ -375,6 +517,26 @@ public final class PlaybackController {
                 stop()
             }
         }
+    }
+
+    @discardableResult
+    private func removeUpcomingAutoAddedTracks() -> Int {
+        guard let currentIdx = queue.currentIndex, !autoAddedTrackIds.isEmpty else { return 0 }
+        let start = currentIdx + 1
+        guard start < queue.activeTracks.count else { return 0 }
+        var removedCount = 0
+        for idx in stride(from: queue.activeTracks.count - 1, through: start, by: -1) {
+            let trackId = queue.activeTracks[idx].id
+            if autoAddedTrackIds.contains(trackId) {
+                autoAddedTrackIds.remove(trackId)
+                queue.remove(at: idx)
+                removedCount += 1
+            }
+        }
+        if removedCount > 0 {
+            invalidatePreloadedLocalNext()
+        }
+        return removedCount
     }
 
     private func invalidatePreloadedLocalNext() {
@@ -400,10 +562,15 @@ public final class PlaybackController {
             return
         }
 
+        autoAddedTrackIds.remove(track.id)
+        notifyCurrentTrackIfChanged()
+
         generation &+= 1
         let activeGeneration = generation
         onlineResolveTask?.cancel()
         onlineResolveTask = nil
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
         localStartTask?.cancel()
         localStartTask = nil
         pendingOnlineSeekTarget = nil
@@ -458,18 +625,19 @@ public final class PlaybackController {
         durationSeconds = track.durationSeconds
         updateNowPlayingInfo()
 
+        // Acquire background execution guard synchronously before any async hop so iOS
+        // cannot suspend the app between tracks while the screen is locked.
+        beginTransitionBackgroundGuard(name: "ReChordNextTrackResolve")
+
         onlineResolveTask = Task { [weak self] in
             guard let self else { return }
-            // Protect next-track resolution when the screen is locked or app is backgrounded (`B1.5`).
-            let bgGuard = PlaybackBackgroundTaskGuard(name: "ReChordNextTrackResolve")
-            defer { bgGuard.end() }
 
             AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
             do {
                 // B8.3: Cache-first full-track lookup so fully cached songs replay instantly
                 // with zero network calls (including in airplane mode).
                 let stream: ResolvedAudioStream
-                if let cachedEntry = await AudioDiskCache.shared.latestFullyCachedEntry(videoId: videoId) {
+                if let cachedEntry = await self.audioDiskCache.latestFullyCachedEntry(videoId: videoId) {
                     guard self.generation == expectedGen, !Task.isCancelled else { return }
                     AppLog.log(
                         "Cache",
@@ -486,7 +654,11 @@ public final class PlaybackController {
                         "Cache miss (full track) videoId=\(videoId) itag=0 bytes=0",
                         level: .info
                     )
-                    stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
+                    if let customResolver = self.streamResolver {
+                        stream = try await customResolver(videoId)
+                    } else {
+                        stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
+                    }
                 }
                 guard self.generation == expectedGen, !Task.isCancelled else { return }
 
@@ -507,12 +679,16 @@ public final class PlaybackController {
                     asset = AVURLAsset(url: stream.url, options: options)
                 } else {
                     let client = self.youtubeClient
+                    let customResolver = self.streamResolver
                     let loader = OnlineStreamResourceLoader(
                         stream: stream,
                         videoId: videoId,
-                        diskCache: .shared,
+                        diskCache: self.audioDiskCache,
                         onReResolve: {
-                            try await client.resolveAudioStream(videoId: videoId)
+                            if let customResolver {
+                                return try await customResolver(videoId)
+                            }
+                            return try await client.resolveAudioStream(videoId: videoId)
                         }
                     )
                     self.onlineResourceLoader = loader
@@ -526,8 +702,11 @@ public final class PlaybackController {
                     object: item,
                     queue: .main
                 ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
+                    MainActor.assumeIsolated {
                         guard let self, self.generation == expectedGen else { return }
+                        // Acquire background guard synchronously before leaving the EOF callback
+                        // to eliminate the iOS background suspension window at track end.
+                        self.beginTransitionBackgroundGuard(name: "ReChordEOFTransition")
                         self.handleOnlineTrackEnded()
                     }
                 }
@@ -541,10 +720,12 @@ public final class PlaybackController {
                 }
 
                 if autoPlay {
-                    // isLoadingStream / isPlaying flip in the timeControlStatus observer once audio truly plays
+                    // isLoadingStream / isPlaying flip in the timeControlStatus observer once audio truly plays;
+                    // transitionBackgroundGuard remains held until `.playing` or failure/stop.
                     self.onlinePlayer.play()
                 } else {
                     self.isLoadingStream = false
+                    self.endTransitionBackgroundGuard()
                 }
                 self.refreshAudioSnapshot()
                 self.updateNowPlayingInfo()
@@ -555,11 +736,12 @@ public final class PlaybackController {
                 self.isLoadingStream = false
                 self.isPlaying = false
                 self.playbackError = error.localizedDescription
+                self.endTransitionBackgroundGuard()
             }
         }
     }
 
-    private func handleOnlineTrackEnded() {
+    func handleOnlineTrackEnded() {
         let currentIdx = queue.currentIndex
         let nextIdx = queue.nextTrackIndex(forAutoAdvance: true)
         AppLog.log(
@@ -575,41 +757,133 @@ public final class PlaybackController {
         }
 
         // If Up Next is empty at EOF and AutoPlay is enabled, seed radio from the finished track (`B1.5`).
-        if Self.isAutoplayEnabled(), let finishedVideoId = currentTrack?.youtubeVideoId {
-            let expectedGen = generation
-            let mode = Self.currentAutoplayMode()
-            isLoadingStream = true
-            isPlaying = false
-            onlineResolveTask?.cancel()
-            onlineResolveTask = Task { [weak self] in
-                guard let self else { return }
-                let bgGuard = PlaybackBackgroundTaskGuard(name: "ReChordEOFAutoPlay")
-                defer { bgGuard.end() }
-                let radio = (try? await self.youtubeClient.fetchUpNextRadio(videoId: finishedVideoId, mode: mode)) ?? []
-                guard self.generation == expectedGen, !Task.isCancelled else { return }
-                let filtered = radio.filter { $0.youtubeVideoId != finishedVideoId }
-                AppLog.log("YT-Radio", "EOF AutoPlay=true mode=\(mode) count=\(filtered.count)", level: .info)
-                guard !filtered.isEmpty else {
-                    self.isLoadingStream = false
-                    self.isPlaying = false
-                    self.currentTimeSeconds = self.durationSeconds
-                    self.updateNowPlayingInfo()
-                    return
-                }
-                let nextIndex = self.queue.activeTracks.count
-                for rec in filtered.prefix(15) {
-                    self.queue.append(rec)
-                }
-                if self.queue.select(index: nextIndex) != nil {
-                    self.startCurrentTrack(seekSeconds: 0, autoPlay: true)
-                }
-            }
+        if isAutoplayEnabledSetting, let finishedTrack = currentTrack, finishedTrack.youtubeVideoId != nil {
+            seedAndAdvanceAutoplay(from: finishedTrack, reason: "EOF", stopOnEmpty: false)
             return
         }
 
         isPlaying = false
         currentTimeSeconds = durationSeconds
+        endTransitionBackgroundGuard()
         updateNowPlayingInfo()
+    }
+
+    private func fetchRadioWithRetry(
+        videoId: String,
+        mode: String,
+        seedArtist: String?,
+        expectedGen: UInt64
+    ) async -> [Track] {
+        let fetcher: @Sendable (String, String, String?) async throws -> [Track] = radioFetcher ?? { [youtubeClient] vid, m, artist in
+            try await youtubeClient.fetchUpNextRadio(videoId: vid, mode: m, seedArtist: artist)
+        }
+        for attempt in 1...2 {
+            do {
+                return try await fetcher(videoId, mode, seedArtist)
+            } catch is CancellationError {
+                return []
+            } catch {
+                guard generation == expectedGen, !Task.isCancelled else { return [] }
+                if attempt == 1 {
+                    AppLog.log(
+                        "YT-Radio",
+                        "Radio fetch attempt 1 failed for videoId=\(videoId) mode=\(mode): \(error.localizedDescription); retrying once",
+                        level: .warning
+                    )
+                    if radioRetryDelayNanoseconds > 0 {
+                        try? await Task.sleep(nanoseconds: radioRetryDelayNanoseconds)
+                    }
+                    guard generation == expectedGen, !Task.isCancelled else { return [] }
+                } else {
+                    AppLog.log(
+                        "YT-Radio",
+                        "Radio fetch failed after retry for videoId=\(videoId) mode=\(mode): \(error.localizedDescription)",
+                        level: .error
+                    )
+                }
+            }
+        }
+        return []
+    }
+
+    private func seedUpcomingRadioInBackground(from seedTrack: Track, mode: String, expectedGen: UInt64) {
+        guard let videoId = seedTrack.youtubeVideoId else { return }
+        let seedArtist = seedTrack.artist
+        radioFetchTask?.cancel()
+        radioFetchTask = Task { [weak self] in
+            guard let self else { return }
+            let radio = await self.fetchRadioWithRetry(
+                videoId: videoId,
+                mode: mode,
+                seedArtist: seedArtist,
+                expectedGen: expectedGen
+            )
+            guard self.generation == expectedGen, !Task.isCancelled, self.isAutoplayEnabledSetting else { return }
+            let excluded = self.activeQueueVideoIds(including: videoId)
+            let filtered = Self.filterRadioCandidates(radio, excludingVideoIds: excluded, limit: 15)
+            AppLog.log("YT-Radio", "AutoPlay=true mode=\(mode) count=\(filtered.count)", level: .info)
+            for rec in filtered {
+                self.autoAddedTrackIds.insert(rec.id)
+                self.queue.append(rec)
+            }
+        }
+    }
+
+    private func seedAndAdvanceAutoplay(from seedTrack: Track, reason: String, stopOnEmpty: Bool) {
+        guard let seedVideoId = seedTrack.youtubeVideoId else {
+            if stopOnEmpty { stop() }
+            return
+        }
+        let expectedGen = generation
+        let mode = currentAutoplayModeSetting
+        let seedArtist = seedTrack.artist
+        beginTransitionBackgroundGuard(name: "ReChord\(reason)AutoPlay")
+        isLoadingStream = true
+        isPlaying = false
+        radioFetchTask?.cancel()
+        radioFetchTask = nil
+        onlineResolveTask?.cancel()
+        onlineResolveTask = Task { [weak self] in
+            guard let self else { return }
+            let radio = await self.fetchRadioWithRetry(
+                videoId: seedVideoId,
+                mode: mode,
+                seedArtist: seedArtist,
+                expectedGen: expectedGen
+            )
+            guard self.generation == expectedGen, !Task.isCancelled else { return }
+            guard self.isAutoplayEnabledSetting else {
+                self.isLoadingStream = false
+                self.endTransitionBackgroundGuard()
+                return
+            }
+            let excluded = self.activeQueueVideoIds(including: seedVideoId)
+            let filtered = Self.filterRadioCandidates(radio, excludingVideoIds: excluded, limit: 15)
+            AppLog.log("YT-Radio", "\(reason) AutoPlay=true mode=\(mode) count=\(filtered.count)", level: .info)
+            guard !filtered.isEmpty else {
+                if stopOnEmpty {
+                    self.stop()
+                } else {
+                    self.isLoadingStream = false
+                    self.isPlaying = false
+                    self.currentTimeSeconds = self.durationSeconds
+                    self.endTransitionBackgroundGuard()
+                    self.updateNowPlayingInfo()
+                }
+                return
+            }
+            let nextIndex = self.queue.activeTracks.count
+            for rec in filtered {
+                self.autoAddedTrackIds.insert(rec.id)
+                self.queue.append(rec)
+            }
+            if self.queue.select(index: nextIndex) != nil {
+                self.startCurrentTrack(seekSeconds: 0, autoPlay: true)
+            } else {
+                self.isLoadingStream = false
+                self.endTransitionBackgroundGuard()
+            }
+        }
     }
 
     private func clearOnlineObservers() {
@@ -685,6 +959,7 @@ public final class PlaybackController {
                 case .playing:
                     self.isLoadingStream = false
                     self.isPlaying = true
+                    self.endTransitionBackgroundGuard()
                     self.updateNowPlayingInfo()
                 case .waitingToPlayAtSpecifiedRate:
                     self.isLoadingStream = true
@@ -707,6 +982,7 @@ public final class PlaybackController {
         isLoadingStream = false
         isPlaying = false
         playbackError = message
+        endTransitionBackgroundGuard()
         updateNowPlayingInfo()
     }
 
@@ -810,6 +1086,7 @@ public final class PlaybackController {
                 } else {
                     self.isPlaying = false
                 }
+                self.endTransitionBackgroundGuard()
 
                 self.refreshAudioSnapshot()
                 self.updateNowPlayingInfo()
@@ -818,6 +1095,7 @@ public final class PlaybackController {
                 guard self.generation == expectedGen, !Task.isCancelled else { return }
                 self.playbackError = error.localizedDescription
                 self.isPlaying = false
+                self.endTransitionBackgroundGuard()
             }
         }
     }
@@ -1062,6 +1340,7 @@ public final class PlaybackController {
             pendingBoundaries.removeFirst()
             let resolvedIdx = queue.activeTracks.firstIndex(where: { $0.id == nextBoundary.trackId }) ?? nextBoundary.trackIndex
             queue.select(index: resolvedIdx)
+            notifyCurrentTrackIfChanged()
             scheduledTrackStartSampleTime = nextBoundary.boundarySampleTime
             seekBaseSeconds = 0
             currentTrackSampleRate = nextBoundary.sampleRate

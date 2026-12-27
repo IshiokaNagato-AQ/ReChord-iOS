@@ -70,7 +70,8 @@ public struct QueueSectionPlan: Equatable, Sendable {
         queue: PlaybackQueue,
         userQueuedIds: Set<UUID>,
         autoplayEnabled: Bool,
-        contextTitle: String? = nil
+        contextTitle: String? = nil,
+        autoAddedTrackIds: Set<UUID>? = nil
     ) -> QueueSectionPlan {
         let resolvedContext: String = {
             if let title = contextTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
@@ -118,10 +119,15 @@ public struct QueueSectionPlan: Equatable, Sendable {
         let currentAlbum = queue.currentTrack?.album.lowercased() ?? ""
 
         for entry in remaining {
-            let isLikelyAutoPlay = autoplayEnabled
-                && currentIsOnline
-                && entry.track.isOnline
-                && (currentAlbum.isEmpty || entry.track.album.lowercased() != currentAlbum)
+            let isLikelyAutoPlay: Bool
+            if let autoAddedTrackIds {
+                isLikelyAutoPlay = autoplayEnabled && autoAddedTrackIds.contains(entry.track.id)
+            } else {
+                isLikelyAutoPlay = autoplayEnabled
+                    && currentIsOnline
+                    && entry.track.isOnline
+                    && (currentAlbum.isEmpty || entry.track.album.lowercased() != currentAlbum)
+            }
 
             if isLikelyAutoPlay {
                 autoPlayItems.append(

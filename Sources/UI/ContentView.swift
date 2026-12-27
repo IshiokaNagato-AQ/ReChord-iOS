@@ -61,6 +61,19 @@ final class AppModel {
         self.spotifyQueue = SpotifyQueueCoordinator()
         self.lyricsService = LyricsService()
         self.historyStore = ListeningHistoryStore()
+
+        // Wire track transitions directly on PlaybackController so Spotify lookahead
+        // and listening history continue running while locked or backgrounded.
+        self.playback.onCurrentTrackChanged = { [weak self] track in
+            guard let self else { return }
+            if let track {
+                self.historyStore.recordPlay(track)
+            }
+            self.spotifyQueue.handleCurrentTrackChanged(
+                track,
+                sink: PlaybackControllerSink(playback: self.playback)
+            )
+        }
     }
 }
 
@@ -174,15 +187,6 @@ struct ContentView: View {
             }
         }
         .tint(palette.primary)
-        .onChange(of: model.playback.currentTrack?.id) { _, _ in
-            if let track = model.playback.currentTrack {
-                model.historyStore.recordPlay(track)
-            }
-            model.spotifyQueue.handleCurrentTrackChanged(
-                model.playback.currentTrack,
-                sink: PlaybackControllerSink(playback: model.playback)
-            )
-        }
         .onChange(of: model.spotify.isConnected) { _, isConnected in
             if !isConnected {
                 model.spotifyFrontStore.resetSessionCache()

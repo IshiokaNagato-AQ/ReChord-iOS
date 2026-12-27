@@ -58,7 +58,8 @@ struct QueueView: View {
             queue: playback.queue,
             userQueuedIds: preferences.userQueuedTrackIds,
             autoplayEnabled: preferences.autoplayEnabled,
-            contextTitle: preferences.activeSourceName
+            contextTitle: preferences.activeSourceName,
+            autoAddedTrackIds: playback.autoAddedTrackIds
         )
     }
 
@@ -170,6 +171,7 @@ struct QueueView: View {
                             preferences.autoplayMode = mode
                         }
                     }
+                    playback.handleAutoplayModeChanged(mode.rawValue)
                 } label: {
                     Text(mode.displayName)
                         .font(.system(size: 12, weight: .semibold))
@@ -763,6 +765,7 @@ struct QueueView: View {
                         isActive: preferences.autoplayEnabled
                     ) {
                         preferences.toggleAutoplay()
+                        playback.handleAutoplayEnabledChanged(preferences.autoplayEnabled)
                     }
                 }
                 .padding(4)

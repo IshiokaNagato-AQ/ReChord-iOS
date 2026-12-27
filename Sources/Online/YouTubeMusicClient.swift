@@ -390,7 +390,13 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     /// Fetches YouTube Music Radio / Up Next recommendations for a given `videoId`,
     /// adapting result ordering for `"familiar"` vs `"discovery"` mode (`B5`).
-    public func fetchUpNextRadio(videoId: String, mode: String = "familiar") async throws -> [Track] {
+    /// Falls back from `RDAMVM<id>` to `RD<id>` when the audio-only radio returns empty
+    /// (e.g. for regular YouTube video matches from B4).
+    public func fetchUpNextRadio(
+        videoId: String,
+        mode: String = "familiar",
+        seedArtist: String? = nil
+    ) async throws -> [Track] {
         let normalizedMode = mode.lowercased() == "discovery" ? "discovery" : "familiar"
         let backend = backendSnapshot()
         if let baseURL = backend.baseURL {
@@ -401,18 +407,34 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                 path: "/api/ytmusic/radio",
                 queryItems: [URLQueryItem(name: "videoId", value: videoId)]
             )
-            return Self.applyRadioMode(response.tracks, mode: normalizedMode)
+            return Self.applyRadioMode(response.tracks, mode: normalizedMode, seedArtist: seedArtist)
         }
 
-        let body: [String: Any] = [
+        let primaryBody: [String: Any] = [
             "context": webRemixContext(),
             "videoId": videoId,
             "playlistId": "RDAMVM\(videoId)",
             "isAudioOnly": true,
         ]
-        let data = try await postWebRemix(endpoint: "next", body: body)
-        let parsed = Self.parseUpNextResponse(data: data, excludingVideoId: videoId)
-        return Self.applyRadioMode(parsed, mode: normalizedMode)
+        let primaryData = try await postWebRemix(endpoint: "next", body: primaryBody)
+        var parsed = Self.parseUpNextResponse(data: primaryData, excludingVideoId: videoId)
+
+        if parsed.isEmpty {
+            let fallbackBody: [String: Any] = [
+                "context": webRemixContext(),
+                "videoId": videoId,
+                "playlistId": "RD\(videoId)",
+            ]
+            let fallbackData = try await postWebRemix(endpoint: "next", body: fallbackBody)
+            parsed = Self.parseUpNextResponse(data: fallbackData, excludingVideoId: videoId)
+            AppLog.log(
+                "YT-Radio",
+                "RDAMVM empty for videoId=\(videoId); RD fallback count=\(parsed.count)",
+                level: .info
+            )
+        }
+
+        return Self.applyRadioMode(parsed, mode: normalizedMode, seedArtist: seedArtist)
     }
 
     /// Reorders radio tracks for `"discovery"` mode by interleaving distinct artists first so
@@ -1357,6 +1379,12 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     private static func collectPlaylistPanelRenderers(from node: Any, into tracks: inout [Track], seenIds: inout Set<String>) {
         if let dict = node as? [String: Any] {
+            if let wrapper = dict["playlistPanelVideoWrapperRenderer"] as? [String: Any] {
+                if let primary = wrapper["primaryRenderer"] {
+                    collectPlaylistPanelRenderers(from: primary, into: &tracks, seenIds: &seenIds)
+                }
+                return
+            }
             if let renderer = dict["playlistPanelVideoRenderer"] as? [String: Any],
                let videoId = renderer["videoId"] as? String,
                !videoId.isEmpty,
