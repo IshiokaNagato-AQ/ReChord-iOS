@@ -1,8 +1,9 @@
 // ReChord for iOS/iPadOS — GNU GPL-3.0
 // See LICENSE and NOTICE for full license text and upstream credits.
-// Chunked range streaming & write-through disk caching adapted from MuwMx/YumaPlayer (GNU GPL-3.0):
+// Chunked range streaming & cache-first disk read/write-through adapted from MuwMx/YumaPlayer (GNU GPL-3.0):
 //   - app/src/main/kotlin/re/muwmix/yuma/playback/engine/ChunkedDataSource.kt
 //   - app/src/main/kotlin/re/muwmix/yuma/playback/engine/MusicServiceDataSourceFactories.kt
+//   - app/src/main/kotlin/re/muwmix/yuma/playback/resolvers/DiskCacheDataSpecProbe.kt
 
 import AVFoundation
 import Foundation
@@ -66,17 +67,16 @@ private final class LiveStreamLoadingRequest: StreamLoadingRequest {
     }
 }
 
-/// Bridges `AVURLAsset` range requests through `URLSession` using bounded byte-range chunks
-/// (never open-ended `bytes=0-`), matching YumaPlayer's `ChunkedDataSource` so `googlevideo.com`
-/// receives both the exact client headers and bounded `Range: bytes=start-end` requests.
-///
-/// Supports write-through persistence into `AudioDiskCache` without blocking `AVPlayer` delivery
-/// or weakening `delegateQueue` confinement (`BUG-01`) or B2 mid-song stream re-resolve.
+/// Bridges `AVURLAsset` range requests through `AudioDiskCache` (cache-first read-through) and
+/// `URLSession` using bounded byte-range chunks (never open-ended `bytes=0-`), matching YumaPlayer's
+/// `ChunkedDataSource` + `CacheDataSource` so `googlevideo.com` receives exact client headers and
+/// bounded `Range: bytes=start-end` requests while cached tracks play with zero network calls.
 ///
 /// All mutable state and `AVAssetResourceLoadingRequest` callbacks are confined strictly to
 /// `delegateQueue` so `invalidate()` never races with `AVAssetResourceLoader` or `URLSession`.
 final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private static let customSchemePrefix = "rechord-stream-"
+    private static let cachedOnlySyntheticHost = "cache.rechord.local"
     private static let defaultChunkBytes: Int64 = 1024 * 1024      // 1 MB
     private static let smallChunkBytes: Int64 = 512 * 1024         // 512 KB (ANDROID_VR / TVHTML5_SIMPLY)
     static let maxReResolveAttempts = 2
@@ -129,6 +129,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     // All mutable properties below are accessed exclusively on `delegateQueue`.
     private var stream: ResolvedAudioStream
+    private var isSyntheticCacheOnlyStream: Bool
     private let videoId: String?
     private let diskCache: AudioDiskCache?
     private let onReResolve: (@Sendable () async throws -> ResolvedAudioStream)?
@@ -147,6 +148,30 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private var reResolveTask: Task<Void, Never>?
     private var session: URLSession!
 
+    /// Constructs a synthetic `ResolvedAudioStream` backed by a fully cached `AudioDiskCache` entry
+    /// so `PlaybackController` can start playback immediately with zero network calls (including in airplane mode).
+    static func makeCachedStream(for entry: AudioDiskCacheEntryIndex, fallbackDuration: Double? = nil) -> ResolvedAudioStream {
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = cachedOnlySyntheticHost
+        comps.path = "/videoplayback"
+        comps.queryItems = [
+            URLQueryItem(name: "itag", value: String(entry.itag)),
+            URLQueryItem(name: "clen", value: String(entry.totalLength)),
+        ]
+        let url = comps.url ?? URL(string: "https://\(cachedOnlySyntheticHost)/videoplayback")!
+        return ResolvedAudioStream(
+            url: url,
+            headers: [:],
+            mimeType: entry.mimeType,
+            bitrateKbps: entry.bitrateKbps,
+            sampleRateHz: entry.sampleRateHz,
+            clientName: entry.clientName ?? "DISK_CACHE",
+            isHLS: false,
+            durationSeconds: entry.durationSeconds ?? fallbackDuration
+        )
+    }
+
     init(
         stream: ResolvedAudioStream,
         videoId: String? = nil,
@@ -155,6 +180,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         sessionConfiguration: URLSessionConfiguration? = nil
     ) {
         self.stream = stream
+        self.isSyntheticCacheOnlyStream = (stream.url.host?.lowercased() == Self.cachedOnlySyntheticHost)
         self.videoId = videoId
         self.diskCache = diskCache
         self.onReResolve = onReResolve
@@ -382,7 +408,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         state?.currentTask = nil
     }
 
-    // MARK: - Write-Through Disk Cache Helpers (runs on `delegateQueue`)
+    // MARK: - Disk Cache Helpers (runs on `delegateQueue`)
 
     private func activeCacheKey() -> String? {
         guard !stream.isHLS,
@@ -464,7 +490,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         )
     }
 
-    // MARK: - Chunk Scheduling (runs on `delegateQueue`)
+    // MARK: - Chunk Scheduling (Cache-First Read-Through -> Network, runs on `delegateQueue`)
 
     private func startNextChunk(for state: ChunkedRequestState) {
         guard !isInvalidated, !state.loadingRequest.isCancelled, !state.loadingRequest.isFinished else {
@@ -486,6 +512,76 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
         guard end >= start else {
             finish(state, error: nil)
+            return
+        }
+
+        let requestedChunkBytes = end - start + 1
+
+        // B8.3: Cache-first read-through — serve directly from disk if this byte range is fully cached.
+        if let diskCache,
+           let videoId, !videoId.isEmpty,
+           let cacheKey = activeCacheKey(),
+           let total = knownContentLength, total > 0 {
+            let readEndExclusive = min(end + 1, total)
+            if readEndExclusive > start,
+               let cachedData = diskCache.readSync(key: cacheKey, range: start..<readEndExclusive) {
+                refreshPinnedCacheKey()
+                if state.loadingRequest.hasContentInformationRequest {
+                    let utType = resolvedUTType()
+                    state.loadingRequest.populateContentInformation(
+                        contentType: utType,
+                        contentLength: total,
+                        byteRangeSupported: true
+                    )
+                }
+
+                let payload = Self.clampedPayload(cachedData, nextOffset: state.nextOffset, targetEnd: state.targetEnd)
+                let deliveredCount = Int64(payload.count)
+                AppLog.log(
+                    "Cache",
+                    "Cache hit videoId=\(videoId) itag=\(currentItag) bytes=\(deliveredCount)",
+                    level: .info
+                )
+
+                if state.loadingRequest.hasDataRequest, !payload.isEmpty {
+                    state.bytesReceivedInCurrentChunk = deliveredCount
+                    state.bytesDelivered += deliveredCount
+                    bytesServedTotal += deliveredCount
+                    state.nextOffset += deliveredCount
+                    state.loadingRequest.respond(with: payload)
+                }
+
+                if state.loadingRequest.hasDataRequest,
+                   let targetEnd = state.targetEnd,
+                   state.nextOffset <= targetEnd,
+                   state.nextOffset < total {
+                    // Dispatch next cached chunk asynchronously on `delegateQueue` so cancellation /
+                    // `invalidate()` interleaves cleanly without deep recursion.
+                    delegateQueue.async { [weak self] in
+                        self?.startNextChunk(for: state)
+                    }
+                    return
+                }
+
+                finish(state, error: nil)
+                return
+            } else {
+                AppLog.log(
+                    "Cache",
+                    "Cache miss videoId=\(videoId) itag=\(currentItag) bytes=\(requestedChunkBytes)",
+                    level: .info
+                )
+            }
+        }
+
+        // If started in synthetic cache-only mode and the cached entry was evicted or corrupted,
+        // recover seamlessly via `onReResolve` (or fail cleanly when offline).
+        if isSyntheticCacheOnlyStream {
+            if !isInvalidated, onReResolve != nil, reResolveAttempts < Self.maxReResolveAttempts {
+                enqueueForMidSongReResolve(state, reason: "cache-fallback")
+            } else {
+                finish(state, error: URLError(.cannotLoadFromNetwork))
+            }
             return
         }
 
@@ -564,6 +660,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                     let previousItag = self.currentItag
                     let refreshedItag = AudioDiskCache.parseItag(from: refreshed.url) ?? 0
                     self.stream = refreshed
+                    self.isSyntheticCacheOnlyStream = (refreshed.url.host?.lowercased() == Self.cachedOnlySyntheticHost)
                     self.currentItag = refreshedItag
                     if let clen = Self.parseClen(from: refreshed.url), clen > 0 {
                         self.knownContentLength = clen

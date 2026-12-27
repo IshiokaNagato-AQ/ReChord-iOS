@@ -474,4 +474,326 @@ final class OnlineStreamResourceLoaderTests: XCTestCase {
         XCTAssertEqual(entry141.ranges, [try XCTUnwrap(CachedByteRange(start: 512 * 1024, end: Int64(len140)))])
         XCTAssertFalse(entry141.isFullyCached)
     }
+
+    // MARK: - B8.3: Cache-First Read-Through (Zero Network Calls on Fully Cached Tracks)
+
+    func testCacheFirstReadThroughServesFullyCachedTrackWithZeroNetworkCalls() throws {
+        let totalLength = 2048
+        let payload = makeValidMP4Payload(length: totalLength, fillByte: 0x6D)
+        let cache = AudioDiskCache(directory: tempCacheDir, userDefaults: defaults)
+        let key = try XCTUnwrap(AudioDiskCache.makeKey(videoId: "vidCached1", itag: 140, totalLength: Int64(totalLength)))
+        XCTAssertTrue(
+            cache.writeSync(
+                key: key,
+                videoId: "vidCached1",
+                itag: 140,
+                totalLength: Int64(totalLength),
+                range: 0..<Int64(totalLength),
+                data: payload,
+                metadata: AudioCacheStreamMetadata(mimeType: "audio/mp4; codecs=\"mp4a.40.2\"", durationSeconds: 180)
+            )
+        )
+
+        MockStreamURLProtocol.reset { _ in
+            XCTFail("Network must not be called when serving a fully cached track")
+            throw URLError(.notConnectedToInternet)
+        }
+
+        let entry = try XCTUnwrap(cache.latestFullyCachedEntrySync(videoId: "vidCached1"))
+        let cachedStream = OnlineStreamResourceLoader.makeCachedStream(for: entry)
+        let loader = OnlineStreamResourceLoader(
+            stream: cachedStream,
+            videoId: "vidCached1",
+            diskCache: cache,
+            sessionConfiguration: makeMockSessionConfig()
+        )
+        let proxied = OnlineStreamResourceLoader.proxiedURL(for: cachedStream.url)
+
+        // Probe request (0..<2 with contentInformationRequest)
+        let probeExp = expectation(description: "probe completes from cache")
+        let probeReq = MockStreamLoadingRequest(url: proxied, requestedOffset: 0, requestedLength: 2) {
+            probeExp.fulfill()
+        }
+        loader.submitLoadingRequestForTesting(probeReq)
+        wait(for: [probeExp], timeout: 5)
+        XCTAssertNil(probeReq.finishError)
+        XCTAssertEqual(probeReq.contentLength, Int64(totalLength))
+        XCTAssertTrue(probeReq.byteRangeSupported)
+        XCTAssertEqual(probeReq.receivedData, payload.subdata(in: 0..<2))
+
+        // Full playback request (0..<totalLength)
+        let fullExp = expectation(description: "full stream completes from cache")
+        let fullReq = MockStreamLoadingRequest(
+            url: proxied,
+            requestedOffset: 0,
+            requestedLength: totalLength,
+            requestsAllDataToEndOfResource: true
+        ) {
+            fullExp.fulfill()
+        }
+        loader.submitLoadingRequestForTesting(fullReq)
+        wait(for: [fullExp], timeout: 5)
+        XCTAssertNil(fullReq.finishError)
+        XCTAssertEqual(fullReq.receivedData, payload)
+        XCTAssertEqual(MockStreamURLProtocol.requestCount, 0)
+
+        loader.invalidate()
+        loader.drainDelegateQueueForTesting()
+
+        AppLog.shared.waitForIOQueueSync()
+        let cacheLines = AppLog.shared.currentLines().filter { $0.contains("[Cache]") && $0.contains("videoId=vidCached1") }
+        XCTAssertFalse(cacheLines.isEmpty, "Expected Cache hit log lines for vidCached1")
+        XCTAssertTrue(cacheLines.contains { $0.contains("Cache hit") && $0.contains("itag=140") && $0.contains("bytes=2048") })
+        XCTAssertTrue(cacheLines.allSatisfy { !$0.contains("http://") && !$0.contains("https://") && !$0.contains("?") })
+    }
+
+    func testCacheFirstReadThroughMultiChunkCachedStreamZeroNetworkCalls() throws {
+        let totalLength = 1_200_000
+        let payload = makeValidMP4Payload(length: totalLength, fillByte: 0x42)
+        let cache = AudioDiskCache(directory: tempCacheDir, userDefaults: defaults)
+        let key = try XCTUnwrap(AudioDiskCache.makeKey(videoId: "vidCachedMulti", itag: 140, totalLength: Int64(totalLength)))
+        XCTAssertTrue(
+            cache.writeSync(
+                key: key,
+                videoId: "vidCachedMulti",
+                itag: 140,
+                totalLength: Int64(totalLength),
+                range: 0..<Int64(totalLength),
+                data: payload,
+                metadata: AudioCacheStreamMetadata(mimeType: "audio/mp4; codecs=\"mp4a.40.2\"", durationSeconds: 200)
+            )
+        )
+
+        MockStreamURLProtocol.reset { _ in
+            XCTFail("Network must not be called for multi-chunk cached track")
+            throw URLError(.notConnectedToInternet)
+        }
+
+        let entry = try XCTUnwrap(cache.latestFullyCachedEntrySync(videoId: "vidCachedMulti"))
+        let cachedStream = OnlineStreamResourceLoader.makeCachedStream(for: entry)
+        let loader = OnlineStreamResourceLoader(
+            stream: cachedStream,
+            videoId: "vidCachedMulti",
+            diskCache: cache,
+            sessionConfiguration: makeMockSessionConfig()
+        )
+        let proxied = OnlineStreamResourceLoader.proxiedURL(for: cachedStream.url)
+
+        let exp = expectation(description: "multi-chunk cached read finishes")
+        let req = MockStreamLoadingRequest(
+            url: proxied,
+            requestedOffset: 0,
+            requestedLength: totalLength,
+            requestsAllDataToEndOfResource: true
+        ) {
+            exp.fulfill()
+        }
+        loader.submitLoadingRequestForTesting(req)
+        wait(for: [exp], timeout: 10)
+        XCTAssertNil(req.finishError)
+        XCTAssertEqual(req.receivedData, payload)
+        XCTAssertEqual(MockStreamURLProtocol.requestCount, 0)
+
+        loader.invalidate()
+        loader.drainDelegateQueueForTesting()
+    }
+
+    func testCacheFirstReadThroughPartialHitFetchesOnlyUncachedTailAndCompletesCache() throws {
+        // ANDROID_VR uses 512 KB chunks; pre-cache [0, 512 KB) and fetch [512 KB, 700_000) from network.
+        let totalLength = 700_000
+        let firstChunk = 512 * 1024
+        let payload = makeValidMP4Payload(length: totalLength, fillByte: 0x29)
+        let stream = makeStream(urlString: "https://rr1---sn.googlevideo.com/videoplayback?c=ANDROID_VR&itag=140&clen=\(totalLength)")
+        let cache = AudioDiskCache(directory: tempCacheDir, userDefaults: defaults)
+        let key = try XCTUnwrap(AudioDiskCache.makeKey(videoId: "vidPartial", itag: 140, totalLength: Int64(totalLength)))
+        XCTAssertTrue(
+            cache.writeSync(
+                key: key,
+                videoId: "vidPartial",
+                itag: 140,
+                totalLength: Int64(totalLength),
+                range: 0..<Int64(firstChunk),
+                data: payload.subdata(in: 0..<firstChunk),
+                metadata: AudioCacheStreamMetadata(mimeType: stream.mimeType)
+            )
+        )
+
+        MockStreamURLProtocol.reset { request in
+            let (start, end) = Self.parseRangeHeader(request.value(forHTTPHeaderField: "Range")) ?? (0, totalLength - 1)
+            let clampedEnd = min(end, totalLength - 1)
+            let slice = payload.subdata(in: start..<(clampedEnd + 1))
+            let headers = [
+                "Content-Type": "audio/mp4",
+                "Content-Range": "bytes \(start)-\(clampedEnd)/\(totalLength)",
+                "Content-Length": "\(slice.count)",
+            ]
+            let response = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers)!
+            return (response, slice)
+        }
+
+        let loader = OnlineStreamResourceLoader(
+            stream: stream,
+            videoId: "vidPartial",
+            diskCache: cache,
+            sessionConfiguration: makeMockSessionConfig()
+        )
+        let proxied = OnlineStreamResourceLoader.proxiedURL(for: stream.url)
+
+        // First play: chunk 0 served from disk, chunk 1 fetched via 1 HTTP Range call
+        let exp1 = expectation(description: "mixed hit+miss finishes")
+        let req1 = MockStreamLoadingRequest(url: proxied, requestedOffset: 0, requestedLength: totalLength) {
+            exp1.fulfill()
+        }
+        loader.submitLoadingRequestForTesting(req1)
+        wait(for: [exp1], timeout: 10)
+        XCTAssertNil(req1.finishError)
+        XCTAssertEqual(req1.receivedData, payload)
+        XCTAssertEqual(MockStreamURLProtocol.requestCount, 1)
+        XCTAssertEqual(MockStreamURLProtocol.requests.first?.value(forHTTPHeaderField: "Range"), "bytes=\(firstChunk)-\(totalLength - 1)")
+
+        // Wait for write-through commit, then replay -> 0 additional network requests!
+        loader.drainDelegateQueueForTesting()
+        XCTAssertTrue(cache.entrySync(forKey: key)?.isFullyCached ?? false)
+
+        let exp2 = expectation(description: "replay finishes from cache")
+        let req2 = MockStreamLoadingRequest(url: proxied, requestedOffset: 0, requestedLength: totalLength) {
+            exp2.fulfill()
+        }
+        loader.submitLoadingRequestForTesting(req2)
+        wait(for: [exp2], timeout: 10)
+        XCTAssertNil(req2.finishError)
+        XCTAssertEqual(req2.receivedData, payload)
+        XCTAssertEqual(MockStreamURLProtocol.requestCount, 1, "Replay after full write-through must make 0 additional network calls")
+
+        loader.invalidate()
+        loader.drainDelegateQueueForTesting()
+
+        AppLog.shared.waitForIOQueueSync()
+        let partialLines = AppLog.shared.currentLines().filter { $0.contains("[Cache]") && $0.contains("videoId=vidPartial") }
+        XCTAssertTrue(partialLines.contains { $0.contains("Cache hit") && $0.contains("itag=140") })
+        XCTAssertTrue(partialLines.contains { $0.contains("Cache miss") && $0.contains("itag=140") })
+        XCTAssertTrue(partialLines.allSatisfy { !$0.contains("http://") && !$0.contains("https://") && !$0.contains("?") })
+    }
+
+    func testCacheFirstReadThroughFallsBackToNetworkWhenOnDiskEntryIsCorrupt() throws {
+        let totalLength = 2048
+        let payload = makeValidMP4Payload(length: totalLength, fillByte: 0x7E)
+        let stream = makeStream(urlString: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&clen=\(totalLength)")
+        let cache = AudioDiskCache(directory: tempCacheDir, userDefaults: defaults)
+        let key = try XCTUnwrap(AudioDiskCache.makeKey(videoId: "vidCorruptFallback", itag: 140, totalLength: Int64(totalLength)))
+        XCTAssertTrue(
+            cache.writeSync(
+                key: key,
+                videoId: "vidCorruptFallback",
+                itag: 140,
+                totalLength: Int64(totalLength),
+                range: 0..<Int64(totalLength),
+                data: payload,
+                metadata: AudioCacheStreamMetadata(mimeType: stream.mimeType)
+            )
+        )
+
+        // Corrupt the `ftyp` magic bytes on disk
+        let binURL = tempCacheDir.appendingPathComponent("\(key).bin")
+        let handle = try FileHandle(forWritingTo: binURL)
+        try handle.seek(toOffset: 4)
+        try handle.write(contentsOf: Data("BAD!".utf8))
+        try handle.close()
+
+        MockStreamURLProtocol.reset { request in
+            let (start, end) = Self.parseRangeHeader(request.value(forHTTPHeaderField: "Range")) ?? (0, totalLength - 1)
+            let clampedEnd = min(end, totalLength - 1)
+            let slice = payload.subdata(in: start..<(clampedEnd + 1))
+            let headers = [
+                "Content-Type": "audio/mp4",
+                "Content-Range": "bytes \(start)-\(clampedEnd)/\(totalLength)",
+                "Content-Length": "\(slice.count)",
+            ]
+            let response = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers)!
+            return (response, slice)
+        }
+
+        let loader = OnlineStreamResourceLoader(
+            stream: stream,
+            videoId: "vidCorruptFallback",
+            diskCache: cache,
+            sessionConfiguration: makeMockSessionConfig()
+        )
+        let proxied = OnlineStreamResourceLoader.proxiedURL(for: stream.url)
+
+        let exp = expectation(description: "corrupt cache falls back to network")
+        let req = MockStreamLoadingRequest(url: proxied, requestedOffset: 0, requestedLength: totalLength) {
+            exp.fulfill()
+        }
+        loader.submitLoadingRequestForTesting(req)
+        wait(for: [exp], timeout: 5)
+        XCTAssertNil(req.finishError)
+        XCTAssertEqual(req.receivedData, payload)
+        XCTAssertEqual(MockStreamURLProtocol.requestCount, 1)
+
+        loader.invalidate()
+        loader.drainDelegateQueueForTesting()
+
+        // Clean bytes were re-cached and now read back validly
+        XCTAssertEqual(cache.readSync(key: key, range: 0..<Int64(totalLength)), payload)
+    }
+
+    func testSyntheticCachedStreamFallsBackViaOnReResolveIfPurged() throws {
+        let totalLength = 2048
+        let payload = makeValidMP4Payload(length: totalLength, fillByte: 0x55)
+        let cache = AudioDiskCache(directory: tempCacheDir, userDefaults: defaults)
+        let key = try XCTUnwrap(AudioDiskCache.makeKey(videoId: "vidPurged", itag: 140, totalLength: Int64(totalLength)))
+        XCTAssertTrue(
+            cache.writeSync(
+                key: key,
+                videoId: "vidPurged",
+                itag: 140,
+                totalLength: Int64(totalLength),
+                range: 0..<Int64(totalLength),
+                data: payload,
+                metadata: AudioCacheStreamMetadata(mimeType: "audio/mp4; codecs=\"mp4a.40.2\"")
+            )
+        )
+        let entry = try XCTUnwrap(cache.latestFullyCachedEntrySync(videoId: "vidPurged"))
+        let cachedStream = OnlineStreamResourceLoader.makeCachedStream(for: entry)
+        let networkStream = makeStream(urlString: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&clen=\(totalLength)")
+
+        // Simulate OS purging the cached entry right before AVPlayer starts reading
+        cache.removeEntrySync(key: key)
+
+        MockStreamURLProtocol.reset { request in
+            let (start, end) = Self.parseRangeHeader(request.value(forHTTPHeaderField: "Range")) ?? (0, totalLength - 1)
+            let clampedEnd = min(end, totalLength - 1)
+            let slice = payload.subdata(in: start..<(clampedEnd + 1))
+            let headers = [
+                "Content-Type": "audio/mp4",
+                "Content-Range": "bytes \(start)-\(clampedEnd)/\(totalLength)",
+                "Content-Length": "\(slice.count)",
+            ]
+            let response = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers)!
+            return (response, slice)
+        }
+
+        let loader = OnlineStreamResourceLoader(
+            stream: cachedStream,
+            videoId: "vidPurged",
+            diskCache: cache,
+            onReResolve: { networkStream },
+            sessionConfiguration: makeMockSessionConfig()
+        )
+        let proxied = OnlineStreamResourceLoader.proxiedURL(for: cachedStream.url)
+
+        let exp = expectation(description: "purged cached stream recovers via onReResolve")
+        let req = MockStreamLoadingRequest(url: proxied, requestedOffset: 0, requestedLength: totalLength) {
+            exp.fulfill()
+        }
+        loader.submitLoadingRequestForTesting(req)
+        wait(for: [exp], timeout: 5)
+        XCTAssertNil(req.finishError)
+        XCTAssertEqual(req.receivedData, payload)
+        XCTAssertEqual(MockStreamURLProtocol.requestCount, 1)
+
+        loader.invalidate()
+        loader.drainDelegateQueueForTesting()
+    }
 }

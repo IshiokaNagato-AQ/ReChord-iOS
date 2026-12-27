@@ -466,7 +466,28 @@ public final class PlaybackController {
 
             AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
             do {
-                let stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
+                // B8.3: Cache-first full-track lookup so fully cached songs replay instantly
+                // with zero network calls (including in airplane mode).
+                let stream: ResolvedAudioStream
+                if let cachedEntry = await AudioDiskCache.shared.latestFullyCachedEntry(videoId: videoId) {
+                    guard self.generation == expectedGen, !Task.isCancelled else { return }
+                    AppLog.log(
+                        "Cache",
+                        "Cache hit (full track) videoId=\(videoId) itag=\(cachedEntry.itag) bytes=\(cachedEntry.totalLength)",
+                        level: .info
+                    )
+                    stream = OnlineStreamResourceLoader.makeCachedStream(
+                        for: cachedEntry,
+                        fallbackDuration: track.durationSeconds > 0 ? track.durationSeconds : nil
+                    )
+                } else {
+                    AppLog.log(
+                        "Cache",
+                        "Cache miss (full track) videoId=\(videoId) itag=0 bytes=0",
+                        level: .info
+                    )
+                    stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
+                }
                 guard self.generation == expectedGen, !Task.isCancelled else { return }
 
                 AppLog.log("Playback", "Stream ready: \(stream.mimeType) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")")
