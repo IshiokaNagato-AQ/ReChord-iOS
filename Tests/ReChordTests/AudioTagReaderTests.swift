@@ -241,4 +241,42 @@ final class AudioTagReaderTests: XCTestCase {
     private func syncSafeUInt32(_ v: UInt32) -> [UInt8] {
         [UInt8((v >> 21) & 0x7F), UInt8((v >> 14) & 0x7F), UInt8((v >> 7) & 0x7F), UInt8(v & 0x7F)]
     }
+
+    // MARK: - BUG-15: ID3v2.3 Extended Header Off-by-4 & MP4 Data Slice Safety
+
+    func testID3v23ExtendedHeaderSkipsFourSizeBytesPlusPayload() {
+        var frames = Data()
+        appendID3TextFrame(&frames, id: "TIT2", text: "Extended Header Title")
+
+        // ID3v2.3 extended header: 4-byte size (6) + 6-byte body (total 10 bytes)
+        var extHeader = Data()
+        extHeader.append(contentsOf: bigEndianUInt32(6))
+        extHeader.append(contentsOf: [UInt8](repeating: 0, count: 6))
+
+        let tagBody = extHeader + frames
+        var mp3 = Data("ID3".utf8)
+        mp3.append(contentsOf: [3, 0, 0x40]) // v2.3 with extended header flag 0x40
+        mp3.append(contentsOf: syncSafeUInt32(UInt32(tagBody.count)))
+        mp3.append(tagBody)
+
+        let parsed = AudioTagReader.parseMP3(data: mp3)
+        XCTAssertEqual(parsed?.title, "Extended Header Title")
+    }
+
+    func testMP4ReplayGainParserHandlesNonZeroStartIndexSlice() {
+        var box = Data([0, 0, 0, 0]) // prefix padding so slice has startIndex > 0
+        box.append(contentsOf: "replaygain_track_gain".utf8)
+        let value = Data("-5.25 dB".utf8)
+        let dataBoxSize = UInt32(16 + value.count)
+        box.append(contentsOf: bigEndianUInt32(dataBoxSize))
+        box.append(contentsOf: "data".utf8)
+        box.append(contentsOf: [UInt8](repeating: 0, count: 8))
+        box.append(value)
+
+        let slice = box.dropFirst(4)
+        XCTAssertGreaterThan(slice.startIndex, 0)
+        let rg = AudioTagReader.parseMP4ReplayGain(data: slice)
+        XCTAssertNotNil(rg)
+        XCTAssertEqual(rg?.trackGainDb ?? 0, -5.25, accuracy: 0.01)
+    }
 }

@@ -252,3 +252,50 @@ test('errors from upstream return their status code and JSON error', async () =>
     await ctx.close();
   }
 });
+
+test('security hardening: rejects missing jwtSecret, query media tokens, invalid radio videoId, and auth floods', async () => {
+  assert.throws(() => createServer({}), /jwtSecret/i);
+
+  const ctx = await startTestServer({ authRateLimitMax: 3 });
+  try {
+    const reg = await api(ctx.base, '/api/auth/register', {
+      method: 'POST',
+      body: { email: 'sec@example.com', password: 'password123' },
+    });
+    assert.equal(reg.status, 201);
+    const token = reg.data.token;
+
+    // Invalid radio videoId must return 400 (BUG-35)
+    const badRadio = await api(ctx.base, '/api/ytmusic/radio?videoId=bad/id!', { token });
+    assert.equal(badRadio.status, 400);
+
+    // Query-string ?token= must NOT authenticate stream proxy (BUG-35)
+    const resolved = await api(ctx.base, '/api/ytmusic/resolve', {
+      method: 'POST',
+      token,
+      body: { videoId: 'vidHOME001' },
+    });
+    const mediaToken = resolved.data.stream.headers.Authorization.replace('Bearer ', '');
+    const queryTokenRes = await fetch(`${resolved.data.stream.url}?token=${encodeURIComponent(mediaToken)}`);
+    assert.equal(queryTokenRes.status, 401);
+
+    // Per-IP auth rate limiting (BUG-34): 2nd & 3rd attempts allowed, 4th returns 429
+    const login2 = await api(ctx.base, '/api/auth/login', {
+      method: 'POST',
+      body: { email: 'missing@example.com', password: 'password123' },
+    });
+    assert.equal(login2.status, 401);
+    const login3 = await api(ctx.base, '/api/auth/login', {
+      method: 'POST',
+      body: { email: 'missing@example.com', password: 'password123' },
+    });
+    assert.equal(login3.status, 401);
+    const login4 = await api(ctx.base, '/api/auth/login', {
+      method: 'POST',
+      body: { email: 'missing@example.com', password: 'password123' },
+    });
+    assert.equal(login4.status, 429);
+  } finally {
+    await ctx.close();
+  }
+});

@@ -20,13 +20,15 @@ export function parseSpotifyURL(raw) {
   } catch {
     return null;
   }
+  const protocol = (url.protocol || '').toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'http:') return null;
   const host = (url.hostname || '').toLowerCase();
-  if (!host.includes('spotify.com')) return null;
+  if (host !== 'spotify.com' && !host.endsWith('.spotify.com')) return null;
   const segments = url.pathname.split('/').filter((seg) => seg && !seg.startsWith('intl-'));
   const kindIdx = segments.findIndex((seg) => seg === 'track' || seg === 'album' || seg === 'playlist');
   if (kindIdx === -1 || kindIdx + 1 >= segments.length) return null;
   const id = segments[kindIdx + 1];
-  if (!id) return null;
+  if (!id || !/^[A-Za-z0-9]+$/.test(id)) return null;
   return { kind: segments[kindIdx], id };
 }
 

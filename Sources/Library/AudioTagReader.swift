@@ -266,8 +266,9 @@ public enum AudioTagReader {
             if versionMajor == 3 || versionMajor == 4 {
                 var pos = 10
                 if (flags & 0x40) != 0, pos + 4 <= audioStart {
+                    // ID3v2.3 extended header size excludes the 4-byte size field itself; ID3v2.4 includes it (`BUG-15`).
                     let extSize = versionMajor == 4 ? readSyncSafeUInt32(bytes, at: pos) : readUInt32BE(bytes, at: pos)
-                    pos += max(4, extSize)
+                    pos += (versionMajor == 3) ? (4 + extSize) : max(4, extSize)
                 }
 
                 while pos + 10 <= audioStart {
@@ -497,22 +498,22 @@ public enum AudioTagReader {
         else {
             return nil
         }
-        // Look for the following "data" box within 64 bytes after the name string.
+        // Look for the following "data" box within 64 bytes after the name string (`BUG-15`: slice-safe endIndex).
         let searchStart = range.upperBound
-        let searchEnd = min(data.count, searchStart + 64)
+        let searchEnd = min(data.endIndex, searchStart + 64)
         guard searchStart < searchEnd else { return nil }
         let dataMarker = Data("data".utf8)
         guard let dataTagRange = data.range(of: dataMarker, in: searchStart..<searchEnd),
-              dataTagRange.lowerBound >= 4
+              dataTagRange.lowerBound >= data.startIndex + 4
         else {
             return nil
         }
         let boxStart = dataTagRange.lowerBound - 4
-        let bytes = [UInt8](data[boxStart..<min(data.count, boxStart + 256)])
+        let bytes = [UInt8](data[boxStart..<min(data.endIndex, boxStart + 256)])
         guard bytes.count >= 16 else { return nil }
         let boxSize = readUInt32BE(bytes, at: 0)
         // Standard "data" atom header is 16 bytes (size:4, 'data':4, type:4, locale:4).
-        guard boxSize > 16, boxStart + boxSize <= data.count else { return nil }
+        guard boxSize > 16, boxStart + boxSize <= data.endIndex else { return nil }
         let payloadStart = boxStart + 16
         let payloadEnd = boxStart + boxSize
         return String(data: data[payloadStart..<payloadEnd], encoding: .utf8)?

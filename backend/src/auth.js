@@ -1,22 +1,28 @@
 // ReChord backend — GNU GPL-3.0
 
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 
+const scryptAsync = promisify(crypto.scrypt);
 const SCRYPT_KEYLEN = 64;
 
-export function hashPassword(password) {
+// Precomputed dummy scrypt hash used when login email does not exist (mitigates timing enumeration, BUG-34).
+export const DUMMY_PASSWORD_HASH =
+  'scrypt$000102030405060708090a0b0c0d0e0f$' + '00'.repeat(SCRYPT_KEYLEN);
+
+export async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
+  const hash = await scryptAsync(password, salt, SCRYPT_KEYLEN);
   return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
-export function verifyPassword(password, stored) {
+export async function verifyPassword(password, stored) {
   const parts = String(stored || '').split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const salt = Buffer.from(parts[1], 'hex');
   const expected = Buffer.from(parts[2], 'hex');
   if (expected.length !== SCRYPT_KEYLEN) return false;
-  const actual = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
+  const actual = await scryptAsync(password, salt, SCRYPT_KEYLEN);
   return crypto.timingSafeEqual(actual, expected);
 }
 

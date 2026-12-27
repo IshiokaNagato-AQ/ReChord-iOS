@@ -162,4 +162,30 @@ final class PlaybackQueueAndLibraryTests: XCTestCase {
         XCTAssertFalse(PlaybackController.isAutoplayEnabled(defaults: defaults))
         XCTAssertEqual(PlaybackController.currentAutoplayMode(defaults: defaults), "discovery")
     }
+
+    // MARK: - B7 / BUG-16: LibraryStore Sanitizers, Corrupt JSON Backup & Supported Extensions
+
+    @MainActor
+    func testLibraryStoreBacksUpCorruptIndexAndSanitizesArtworkPaths() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord-lib-corrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let corruptURL = tempDir.appendingPathComponent("library.json")
+        try Data("{not valid json".utf8).write(to: corruptURL)
+
+        let store = LibraryStore(storageRoot: tempDir)
+        XCTAssertTrue(store.tracks.isEmpty)
+        XCTAssertNotNil(store.lastError)
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        XCTAssertTrue(files.contains(where: { $0.hasPrefix("library.json.corrupt.") }))
+
+        XCTAssertEqual(LibraryStore.sanitizedArtworkFileName("../../evil.img"), "evil.img")
+        XCTAssertNil(LibraryStore.sanitizedArtworkFileName(".."))
+        XCTAssertTrue(AudioFileFormat.supportedExtensions.contains("wav"))
+        XCTAssertTrue(AudioFileFormat.supportedExtensions.contains("aiff"))
+        XCTAssertTrue(AudioFileFormat.supportedExtensions.contains("aac"))
+    }
 }
