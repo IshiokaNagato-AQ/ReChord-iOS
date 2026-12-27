@@ -528,10 +528,16 @@ final class LyricsEngineTests: XCTestCase {
             "https://i.scdn.co/image/ab67616d0000b273abcdef123456"
         )
 
-        let ytThumb = URL(string: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")!
+        let ytThumb = URL(string: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCghqEJQEGHgg6AJIWg&rs=abc")!
         XCTAssertEqual(
             ArtworkURLResolver.highResURL(from: ytThumb).absoluteString,
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+        )
+
+        let spotifyMosaic = URL(string: "https://mosaic.scdn.co/60/ab67616d00001e02aaaa")!
+        XCTAssertEqual(
+            ArtworkURLResolver.highResURL(from: spotifyMosaic).absoluteString,
+            "https://mosaic.scdn.co/640/ab67616d00001e02aaaa"
         )
 
         let custom = URL(string: "https://example.com/cover.png")!

@@ -25,8 +25,8 @@ public enum ArtworkURLResolver {
             return url
         }
 
-        // Spotify CDN (`i.scdn.co`): upgrade 64px (`ab67616d00004851`) and 300px (`ab67616d00001e02`)
-        // album/track covers to Spotify's full 640px original (`ab67616d0000b273`).
+        // Spotify CDN (`i.scdn.co`, `mosaic.scdn.co`): upgrade 64px (`ab67616d00004851`) and 300px (`ab67616d00001e02`)
+        // album/track covers to Spotify's full 640px original (`ab67616d0000b273`), and playlist mosaics to 640px.
         if host == "i.scdn.co" {
             let upgradedString = raw
                 .replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
@@ -36,13 +36,23 @@ public enum ArtworkURLResolver {
             }
             return url
         }
+        if host == "mosaic.scdn.co" {
+            let upgradedString = raw
+                .replacingOccurrences(of: "mosaic.scdn.co/60/", with: "mosaic.scdn.co/640/")
+                .replacingOccurrences(of: "mosaic.scdn.co/300/", with: "mosaic.scdn.co/640/")
+            if upgradedString != raw, let upgraded = URL(string: upgradedString) {
+                return upgraded
+            }
+            return url
+        }
 
-        // YouTube video thumbnails (`i.ytimg.com`, `img.youtube.com`): request `maxresdefault.jpg`
-        // (ArtworkView automatically falls back to the original URL if `maxresdefault.jpg` 404s).
+        // YouTube video thumbnails (`i.ytimg.com`, `img.youtube.com`): request clean `maxresdefault.jpg`
+        // without signed `?sqp=...&rs=...` crop params (ArtworkView automatically falls back to `remoteURL` on 404).
         if host == "i.ytimg.com" || host == "img.youtube.com" {
+            let baseWithoutQuery = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
             for candidate in ["/hqdefault.jpg", "/mqdefault.jpg", "/sddefault.jpg", "/default.jpg"] {
-                if raw.contains(candidate),
-                   let upgraded = URL(string: raw.replacingOccurrences(of: candidate, with: "/maxresdefault.jpg")) {
+                if baseWithoutQuery.hasSuffix(candidate),
+                   let upgraded = URL(string: baseWithoutQuery.replacingOccurrences(of: candidate, with: "/maxresdefault.jpg")) {
                     return upgraded
                 }
             }
