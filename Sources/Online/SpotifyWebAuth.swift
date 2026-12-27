@@ -49,11 +49,23 @@ enum SpotifyWebCookieStore {
     }
 
     static func save(_ cookie: String) {
-        SecItemDelete(baseQuery as CFDictionary)
-        var item = baseQuery
-        item[kSecValueData as String] = Data(cookie.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(item as CFDictionary, nil)
+        let data = Data(cookie.utf8)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(baseQuery as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = baseQuery
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let addStatus = SecItemAdd(item as CFDictionary, nil)
+            if addStatus != errSecSuccess {
+                AppLog.log("Spotify-Auth", "Keychain sp_dc add failed (status=\(addStatus))", level: .error)
+            }
+        } else if status != errSecSuccess {
+            AppLog.log("Spotify-Auth", "Keychain sp_dc update failed (status=\(status))", level: .error)
+        }
     }
 
     static func read() -> String? {
@@ -86,14 +98,38 @@ public enum SpotifyWebSupport {
     public static let webPlayerURL = URL(string: "https://open.spotify.com/")!
     public static let loginURL = URL(string: "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F")!
 
-    /// Allows HTTPS pages and standard browser subframe schemes (`about:`, subframe `blob:`/`data:`)
-    /// while blocking custom app schemes (`spotify://`, `itms-apps://`, etc.) and insecure `http://`.
+    /// Allowlist of HTTPS domains permitted during Spotify login and SSO/captcha flows (`BUG-18`).
+    private static let allowedAuthDomains: [String] = [
+        "spotify.com",
+        "scdn.co",
+        "spotifycdn.com",
+        "google.com",
+        "gstatic.com",
+        "googleapis.com",
+        "googleusercontent.com",
+        "recaptcha.net",
+        "cloudflare.com",
+        "apple.com",
+        "facebook.com",
+        "fbcdn.net",
+        "arkoselabs.com",
+        "hcaptcha.com",
+    ]
+
+    /// Allows allowlisted HTTPS auth/SSO pages and standard browser subframe schemes (`about:`, subframe `blob:`/`data:`)
+    /// while blocking custom app schemes (`spotify://`, `itms-apps://`, etc.), insecure `http://`, and untrusted hosts.
     public static func isAllowedWebViewNavigation(url: URL, isMainFrame: Bool) -> Bool {
         guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return false }
         switch scheme {
         case "https":
-            guard let host = url.host, !host.isEmpty else { return false }
-            return true
+            guard let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !host.isEmpty
+            else {
+                return false
+            }
+            return allowedAuthDomains.contains { domain in
+                host == domain || host.hasSuffix(".\(domain)")
+            }
         case "about":
             return true
         case "blob", "data":
@@ -101,6 +137,23 @@ public enum SpotifyWebSupport {
         default:
             return false
         }
+    }
+
+    /// Returns true only for trusted Spotify origins allowed to post harvested web tokens (`BUG-18`).
+    public static func isTrustedTokenOrigin(host: String?) -> Bool {
+        guard let host = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        return host == "open.spotify.com" || host == "accounts.spotify.com"
+    }
+
+    /// Returns true only for secure cookies scoped to `spotify.com` (`BUG-18`).
+    public static func isValidSpotifySessionCookie(_ cookie: HTTPCookie) -> Bool {
+        guard cookie.name == "sp_dc", cookie.isSecure, !cookie.value.isEmpty else { return false }
+        let domain = cookie.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return domain == "spotify.com" || domain == ".spotify.com" || domain.hasSuffix(".spotify.com")
     }
 
     /// Returns true for expected cancellation/interruption errors raised when WebKit redirects
@@ -489,6 +542,11 @@ final class SpotifyHarvestHandler: NSObject, WKScriptMessageHandler, WKNavigatio
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame,
+              SpotifyWebSupport.isTrustedTokenOrigin(host: message.frameInfo.securityOrigin.host)
+        else {
+            return
+        }
         guard let body = message.body as? String,
               let token = SpotifyWebParsers.parseTokenPayload(body)
         else {
@@ -525,8 +583,16 @@ final class SpotifyWebTokenProvider {
     private var inFlightClientTokenTask: Task<String?, Never>?
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 20
+            self.session = URLSession(configuration: cfg)
+        }
     }
 
     func invalidate() {
@@ -574,7 +640,7 @@ final class SpotifyWebTokenProvider {
             WKUserScript(
                 source: SpotifyWebSupport.hookScript,
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
+                forMainFrameOnly: true
             )
         )
         configuration.userContentController = controller
@@ -609,17 +675,23 @@ final class SpotifyWebTokenProvider {
             webView.removeFromSuperview()
         }
 
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SpotifyHarvestedToken, Error>) in
-            handler.start(continuation)
-            let timeout = Task { @MainActor [weak handler] in
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-                guard !Task.isCancelled else { return }
-                AppLog.log("Spotify-Auth", "Hidden token harvest timed out after 20s")
-                handler?.fail(SpotifyAccountError.webLoginTimeout)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SpotifyHarvestedToken, Error>) in
+                handler.start(continuation)
+                let timeout = Task { @MainActor [weak handler] in
+                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    AppLog.log("Spotify-Auth", "Hidden token harvest timed out after 20s")
+                    handler?.fail(SpotifyAccountError.webLoginTimeout)
+                }
+                handler.onFinish = { timeout.cancel() }
+                AppLog.log("Spotify-Auth", "Starting hidden token harvest (\(SpotifyWebSupport.redactedURLSummary(SpotifyWebSupport.webPlayerURL)))")
+                webView.load(URLRequest(url: SpotifyWebSupport.webPlayerURL))
             }
-            handler.onFinish = { timeout.cancel() }
-            AppLog.log("Spotify-Auth", "Starting hidden token harvest (\(SpotifyWebSupport.redactedURLSummary(SpotifyWebSupport.webPlayerURL)))")
-            webView.load(URLRequest(url: SpotifyWebSupport.webPlayerURL))
+        } onCancel: {
+            Task { @MainActor [weak handler] in
+                handler?.fail(SpotifyAccountError.cancelled)
+            }
         }
     }
 

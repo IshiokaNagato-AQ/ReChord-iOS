@@ -134,4 +134,19 @@ final class AppLogTests: XCTestCase {
             XCTAssertTrue(combined.contains("HTTP 206 for bytes=0-1048575 videoId=dQw4w9WgXcQ"))
         }
     }
+
+    func testAppLogRedactsMultiCookieHeadersSecretsAndCustomCallbackSchemes() {
+        let multiCookie = AppLog.redact("Cookie: sp_dc=sec1; LOGIN_INFO=sec2; SIDCC=sec3")
+        XCTAssertFalse(multiCookie.contains("sec1"))
+        XCTAssertFalse(multiCookie.contains("sec2"))
+        XCTAssertFalse(multiCookie.contains("sec3"))
+
+        let secrets = AppLog.redact("client-token: ct999 password=myPass123 code_verifier=verif888 x-goog-visitor-id: CgtVisitor rechord-preview://spotify-callback?code=abc&state=xyz")
+        XCTAssertFalse(secrets.contains("ct999"))
+        XCTAssertFalse(secrets.contains("myPass123"))
+        XCTAssertFalse(secrets.contains("verif888"))
+        XCTAssertFalse(secrets.contains("CgtVisitor"))
+        XCTAssertFalse(secrets.contains("code=abc"))
+        XCTAssertTrue(secrets.contains("[redacted-callback]"))
+    }
 }

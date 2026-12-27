@@ -2,10 +2,12 @@
 
 import http from 'node:http';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { openDatabase, publicUser } from './db.js';
 import {
   hashPassword,
   verifyPassword,
+  DUMMY_PASSWORD_HASH,
   signToken,
   verifyToken,
   normalizeEmail,
@@ -62,22 +64,75 @@ function getBearerToken(req) {
   return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 }
 
+const MAX_STREAM_CACHE_ENTRIES = 500;
+const AUTH_RATE_WINDOW_MS = 60 * 1000;
+const AUTH_RATE_MAX_ATTEMPTS = 30;
+const VIDEO_ID_REGEX = /^[A-Za-z0-9_-]{6,20}$/;
+
+function sanitizeHostHeader(rawHost) {
+  const host = String(rawHost || '').trim();
+  if (/^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host)) {
+    return host;
+  }
+  return 'localhost';
+}
+
 export function createServer(options = {}) {
   const config = {
-    jwtSecret: 'test-secret-test-secret',
+    jwtSecret: '',
     tokenTtlSeconds: 60 * 60 * 24 * 30,
     mediaTokenTtlSeconds: 60 * 60 * 6,
     dbPath: ':memory:',
     publicBaseUrl: '',
+    trustProxy: process.env.TRUST_PROXY === 'true',
+    authRateLimitMax: AUTH_RATE_MAX_ATTEMPTS,
     ...options,
   };
+  if (typeof config.jwtSecret !== 'string' || config.jwtSecret.length < 16) {
+    throw new Error('jwtSecret option must be a string of at least 16 characters.');
+  }
   const db = openDatabase(config.dbPath);
   const ytClient = options.ytClient || new YouTubeMusicClient();
   const spotifyFetch = options.spotifyFetch || ((url) => fetchSpotifyMetadata(url));
   const streamFetch = options.fetchImpl || fetch;
 
-  // videoId -> { stream, expiresAt }
+  // videoId -> { stream, expiresAt } (bounded LRU/FIFO map, BUG-33)
   const streamCache = new Map();
+  // ip -> timestamps[] (sliding-window auth rate limiter, BUG-34)
+  const authRateWindows = new Map();
+
+  function cacheStream(videoId, stream) {
+    const now = Date.now();
+    if (streamCache.has(videoId)) {
+      streamCache.delete(videoId);
+    }
+    streamCache.set(videoId, { stream, expiresAt: now + 60 * 60 * 1000 });
+    if (streamCache.size > MAX_STREAM_CACHE_ENTRIES) {
+      for (const [key, entry] of streamCache.entries()) {
+        if (entry.expiresAt <= now || streamCache.size > MAX_STREAM_CACHE_ENTRIES) {
+          streamCache.delete(key);
+        }
+        if (streamCache.size <= MAX_STREAM_CACHE_ENTRIES) break;
+      }
+    }
+  }
+
+  function enforceAuthRateLimit(req) {
+    const ip = req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    const cutoff = now - AUTH_RATE_WINDOW_MS;
+    const recent = (authRateWindows.get(ip) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= config.authRateLimitMax) {
+      throw new HttpError(429, 'Too many authentication attempts. Please try again later.');
+    }
+    recent.push(now);
+    authRateWindows.set(ip, recent);
+    if (authRateWindows.size > 1000) {
+      for (const [k, list] of authRateWindows.entries()) {
+        if (!list.length || list[list.length - 1] <= cutoff) authRateWindows.delete(k);
+      }
+    }
+  }
 
   function issueUserToken(user) {
     return signToken({ typ: 'user', sub: user.id, email: user.email }, config.jwtSecret, config.tokenTtlSeconds);
@@ -99,6 +154,7 @@ export function createServer(options = {}) {
   }
 
   async function handleRegister(req, res) {
+    enforceAuthRateLimit(req);
     const body = await readJsonBody(req);
     const email = normalizeEmail(body.email);
     const password = body.password;
@@ -110,15 +166,19 @@ export function createServer(options = {}) {
     const displayName =
       (typeof body.displayName === 'string' && body.displayName.trim().slice(0, 60)) ||
       email.split('@')[0];
-    const user = db.createUser({ email, passwordHash: hashPassword(password), displayName });
+    const passwordHash = await hashPassword(password);
+    const user = db.createUser({ email, passwordHash, displayName });
     sendJson(res, 201, { token: issueUserToken(user), user: publicUser(user) });
   }
 
   async function handleLogin(req, res) {
+    enforceAuthRateLimit(req);
     const body = await readJsonBody(req);
     const email = normalizeEmail(body.email);
     const user = db.findUserByEmail(email);
-    if (!user || !verifyPassword(String(body.password || ''), user.password_hash)) {
+    const hashToCheck = user ? user.password_hash : DUMMY_PASSWORD_HASH;
+    const ok = await verifyPassword(String(body.password || ''), hashToCheck);
+    if (!user || !ok) {
       throw new HttpError(401, 'Wrong email or password.');
     }
     sendJson(res, 200, { token: issueUserToken(user), user: publicUser(user) });
@@ -128,11 +188,11 @@ export function createServer(options = {}) {
     requireUser(req);
     const body = await readJsonBody(req);
     const videoId = String(body.videoId || '').trim();
-    if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) {
+    if (!VIDEO_ID_REGEX.test(videoId)) {
       throw new HttpError(400, 'A valid videoId is required.');
     }
     const stream = await ytClient.resolveAudioStream(videoId);
-    streamCache.set(videoId, { stream, expiresAt: Date.now() + 60 * 60 * 1000 });
+    cacheStream(videoId, stream);
 
     if (stream.isHLS) {
       // HLS segments cannot be proxied simply; hand back the manifest URL and its headers.
@@ -150,7 +210,8 @@ export function createServer(options = {}) {
   }
 
   async function handleStream(req, res, videoId) {
-    const token = getBearerToken(req) || new URL(req.url, 'http://localhost').searchParams.get('token') || '';
+    // Authorization: Bearer only — never accept JWTs in query strings (`BUG-35`).
+    const token = getBearerToken(req);
     const payload = verifyToken(token, config.jwtSecret);
     if (!payload || payload.typ !== 'media' || payload.vid !== videoId) {
       throw new HttpError(401, 'Invalid or expired media token.');
@@ -160,43 +221,67 @@ export function createServer(options = {}) {
       const cached = streamCache.get(videoId);
       if (!forceFresh && cached && cached.expiresAt > Date.now()) return cached.stream;
       const stream = await ytClient.resolveAudioStream(videoId);
-      streamCache.set(videoId, { stream, expiresAt: Date.now() + 60 * 60 * 1000 });
+      cacheStream(videoId, stream);
       return stream;
     }
 
+    // Header-only 30s timeout + client-disconnect abort controller so long songs never abort at 30s (`BUG-32`).
+    const abortController = new AbortController();
+    const onDisconnect = () => abortController.abort();
+    req.on('close', onDisconnect);
+    res.on('close', onDisconnect);
+
     let upstream;
     let stream;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      stream = await getStream(attempt > 0);
-      if (stream.isHLS) throw new HttpError(502, 'Only an HLS stream is available for this track.');
-      const headers = { ...stream.headers };
-      if (req.headers.range) headers.Range = req.headers.range;
-      upstream = await streamFetch(stream.url, { headers, signal: AbortSignal.timeout(30000) });
-      if (upstream.ok || upstream.status === 206) break;
-    }
-    if (!upstream || !(upstream.ok || upstream.status === 206) || !upstream.body) {
-      throw new HttpError(502, `Audio source returned HTTP ${upstream ? upstream.status : 'error'}.`);
-    }
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        stream = await getStream(attempt > 0);
+        if (stream.isHLS) throw new HttpError(502, 'Only an HLS stream is available for this track.');
+        const headers = { ...stream.headers };
+        if (req.headers.range) headers.Range = req.headers.range;
+        const headerTimer = setTimeout(() => abortController.abort(), 30000);
+        try {
+          upstream = await streamFetch(stream.url, { headers, signal: abortController.signal });
+        } finally {
+          clearTimeout(headerTimer);
+        }
+        if (upstream.ok || upstream.status === 206) break;
+      }
+      if (!upstream || !(upstream.ok || upstream.status === 206) || !upstream.body) {
+        throw new HttpError(502, `Audio source returned HTTP ${upstream ? upstream.status : 'error'}.`);
+      }
 
-    const outHeaders = {
-      'Content-Type': upstream.headers.get('content-type') || stream.mimeType || 'audio/mp4',
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-store',
-    };
-    for (const name of ['content-length', 'content-range']) {
-      const value = upstream.headers.get(name);
-      if (value) outHeaders[name] = value;
+      const outHeaders = {
+        'Content-Type': upstream.headers.get('content-type') || stream.mimeType || 'audio/mp4',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+      };
+      for (const name of ['content-length', 'content-range']) {
+        const value = upstream.headers.get(name);
+        if (value) outHeaders[name] = value;
+      }
+      res.writeHead(upstream.status, outHeaders);
+      try {
+        await pipeline(Readable.fromWeb(upstream.body), res);
+      } catch (pipeError) {
+        if (!abortController.signal.aborted && pipeError?.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+          throw pipeError;
+        }
+      }
+    } finally {
+      req.off('close', onDisconnect);
+      res.off('close', onDisconnect);
     }
-    res.writeHead(upstream.status, outHeaders);
-    Readable.fromWeb(upstream.body).pipe(res);
   }
 
   async function route(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     const method = req.method || 'GET';
-    const forwardedProto = (req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
-    const baseUrl = config.publicBaseUrl || `${forwardedProto}://${req.headers.host || 'localhost'}`;
+    const rawForwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = config.trustProxy && (rawForwarded === 'https' || rawForwarded === 'http') ? rawForwarded : 'http';
+    const safeHost = sanitizeHostHeader(req.headers.host);
+    const baseUrl = config.publicBaseUrl || `${proto}://${safeHost}`;
 
     if (method === 'GET' && path === '/healthz') {
       sendJson(res, 200, { ok: true });
@@ -228,7 +313,7 @@ export function createServer(options = {}) {
     if (method === 'GET' && path === '/api/ytmusic/radio') {
       requireUser(req);
       const videoId = (url.searchParams.get('videoId') || '').trim();
-      if (!videoId) throw new HttpError(400, 'videoId is required.');
+      if (!VIDEO_ID_REGEX.test(videoId)) throw new HttpError(400, 'A valid videoId is required.');
       sendJson(res, 200, { tracks: await ytClient.fetchUpNextRadio(videoId) });
       return;
     }

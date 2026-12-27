@@ -3,9 +3,14 @@
 
 import Foundation
 
-/// Injectable YouTube Music song-search provider wrapping `YouTubeMusicClient` without modifying it.
+/// Injectable YouTube Music search provider wrapping `YouTubeMusicClient` without modifying it.
 public protocol YouTubeSearchProviding: Sendable {
     func searchSongs(query: String) async throws -> [Track]
+    func searchVideos(query: String) async throws -> [Track]
+}
+
+public extension YouTubeSearchProviding {
+    func searchVideos(query: String) async throws -> [Track] { [] }
 }
 
 public struct LiveYouTubeSearchProvider: YouTubeSearchProviding {
@@ -14,10 +19,14 @@ public struct LiveYouTubeSearchProvider: YouTubeSearchProviding {
     public func searchSongs(query: String) async throws -> [Track] {
         try await YouTubeMusicClient.shared.searchSongs(query: query)
     }
+
+    public func searchVideos(query: String) async throws -> [Track] {
+        try await YouTubeMusicClient.shared.searchVideos(query: query)
+    }
 }
 
 /// Wraps YouTube Music search with persistent `SpotifyMatchCache`, duration-proximity scoring,
-/// and live/remix/sped up/slowed/cover avoidance unless requested by the Spotify title.
+/// live/remix/sped up/slowed/cover avoidance, and a strict second-chance YouTube Video matcher (`B4`).
 public final class SpotifyTrackMatcher: Sendable {
     public static let shared = SpotifyTrackMatcher()
 
@@ -30,6 +39,23 @@ public final class SpotifyTrackMatcher: Sendable {
         "cover",
     ]
 
+    /// Strict reject keywords for second-chance YouTube video search (`B4`) unless present in the Spotify title.
+    public static let secondChanceRejectKeywords: [String] = [
+        "reaction",
+        "tutorial",
+        "full album",
+        "1 hour",
+        "loop",
+        "slowed",
+        "reverb",
+        "nightcore",
+        "karaoke",
+        "instrumental",
+        "live",
+    ]
+
+    public static let secondChanceDurationToleranceSeconds: Double = 3.0
+
     public let cache: SpotifyMatchCache
     private let searchProvider: any YouTubeSearchProviding
 
@@ -41,11 +67,17 @@ public final class SpotifyTrackMatcher: Sendable {
         self.searchProvider = searchProvider
     }
 
-    /// Resolves a Spotify track to a YouTube Music `Track`, checking `SpotifyMatchCache` first.
-    /// Logs unmatchable tracks under `AppLog` category `"Spotify-Match"` (no tokens; host only).
+    /// Resolves a Spotify track to a YouTube Music `Track`, checking `SpotifyMatchCache` first
+    /// (including 24h negative misses) and falling back to strict second-chance YouTube Video search (`B4`).
     public func match(_ reference: SpotifyTrackReference) async -> Track? {
-        if let cached = cache.entry(for: reference.id) {
+        switch cache.lookup(for: reference.id) {
+        case .hit(let cached):
             return cached.makeTrack(fallbackReference: reference)
+        case .negativeHit:
+            AppLog.log("Spotify-Match", "negative cache hit for \"\(reference.title)\" (id=\(reference.id))", level: .debug)
+            return nil
+        case .miss:
+            break
         }
 
         let query = reference.searchQuery
@@ -58,32 +90,36 @@ public final class SpotifyTrackMatcher: Sendable {
             let candidates = try await searchProvider.searchSongs(query: query)
             guard !Task.isCancelled else { return nil }
 
-            guard let best = Self.pickBestCandidate(for: reference, from: candidates),
-                  let videoId = best.youtubeVideoId, !videoId.isEmpty
-            else {
-                AppLog.log(
-                    "Spotify-Match",
-                    "No match for \"\(reference.title)\" — \"\(reference.artist)\" (host=music.youtube.com, candidates=\(candidates.count))",
-                    level: .info
-                )
-                return nil
+            if let best = Self.pickBestCandidate(for: reference, from: candidates),
+               let videoId = best.youtubeVideoId, !videoId.isEmpty {
+                let resolvedTrack = Self.buildResolvedTrack(from: best, videoId: videoId, reference: reference)
+                cache.store(spotifyTrackId: reference.id, track: resolvedTrack)
+                return resolvedTrack
             }
 
-            let resolvedTrack = Track(
-                relativePath: "ytm://\(videoId)",
-                fileName: "\(videoId).m4a",
-                format: best.format,
-                title: best.title.isEmpty ? reference.title : best.title,
-                artist: best.artist.isEmpty ? reference.artist : best.artist,
-                album: best.album.isEmpty ? (reference.album ?? "YouTube Music") : best.album,
-                durationSeconds: best.durationSeconds > 0 ? best.durationSeconds : reference.durationSeconds,
-                sampleRateHz: best.sampleRateHz,
-                bitrateKbps: best.bitrateKbps,
-                artworkURLString: best.artworkURLString ?? reference.imageURLString,
-                youtubeVideoId: videoId
+            // B4: Second-chance regular YouTube Video search with strict ±3 s duration, title/artist, and keyword filters.
+            let videoCandidates = try await searchProvider.searchVideos(query: query)
+            guard !Task.isCancelled else { return nil }
+
+            if let fallback = Self.pickStrictSecondChanceCandidate(for: reference, from: videoCandidates),
+               let videoId = fallback.youtubeVideoId, !videoId.isEmpty {
+                let resolvedTrack = Self.buildResolvedTrack(from: fallback, videoId: videoId, reference: reference)
+                cache.store(spotifyTrackId: reference.id, track: resolvedTrack)
+                AppLog.log(
+                    "Spotify-Match",
+                    "second-chance video match for \"\(reference.title)\" — \"\(reference.artist)\" (videoId=\(videoId))",
+                    level: .info
+                )
+                return resolvedTrack
+            }
+
+            cache.storeNegative(spotifyTrackId: reference.id)
+            AppLog.log(
+                "Spotify-Match",
+                "No match for \"\(reference.title)\" — \"\(reference.artist)\" (host=music.youtube.com, songs=\(candidates.count), videos=\(videoCandidates.count))",
+                level: .info
             )
-            cache.store(spotifyTrackId: reference.id, track: resolvedTrack)
-            return resolvedTrack
+            return nil
         } catch {
             guard !Task.isCancelled else { return nil }
             AppLog.log(
@@ -93,6 +129,83 @@ public final class SpotifyTrackMatcher: Sendable {
             )
             return nil
         }
+    }
+
+    private static func buildResolvedTrack(
+        from best: Track,
+        videoId: String,
+        reference: SpotifyTrackReference
+    ) -> Track {
+        Track(
+            relativePath: "ytm://\(videoId)",
+            fileName: "\(videoId).m4a",
+            format: best.format,
+            title: best.title.isEmpty ? reference.title : best.title,
+            artist: best.artist.isEmpty ? reference.artist : best.artist,
+            album: best.album.isEmpty ? (reference.album ?? "YouTube Music") : best.album,
+            durationSeconds: best.durationSeconds > 0 ? best.durationSeconds : reference.durationSeconds,
+            sampleRateHz: best.sampleRateHz,
+            bitrateKbps: best.bitrateKbps,
+            artworkURLString: best.artworkURLString ?? reference.imageURLString,
+            youtubeVideoId: videoId
+        )
+    }
+
+    /// Strict validator for second-chance YouTube Video results (`B4`):
+    /// - Duration within ±3.0 s when both durations are known
+    /// - Rejects reaction/tutorial/loop/slowed/reverb/nightcore/karaoke/instrumental/live unless in Spotify title
+    /// - Requires strong title token overlap AND artist/channel match
+    public static func pickStrictSecondChanceCandidate(
+        for reference: SpotifyTrackReference,
+        from candidates: [Track]
+    ) -> Track? {
+        let refTitle = normalize(reference.title)
+        let refTitleTokens = tokens(refTitle)
+        let refArtist = normalize(reference.artist)
+        let primaryArtist = primaryArtistToken(from: reference.artist)
+        let refArtistTokens = tokens(refArtist)
+        guard !refTitleTokens.isEmpty else { return nil }
+
+        let accepted = candidates.filter { candidate in
+            guard let vid = candidate.youtubeVideoId, !vid.isEmpty else { return false }
+
+            // 1. Strict ±3.0 s duration window when both durations are known
+            if reference.durationSeconds > 0, candidate.durationSeconds > 0 {
+                if abs(candidate.durationSeconds - reference.durationSeconds) > secondChanceDurationToleranceSeconds {
+                    return false
+                }
+            }
+
+            // 2. Reject unwanted video variants unless requested by Spotify title
+            for keyword in secondChanceRejectKeywords {
+                if containsVariantKeyword(keyword, in: candidate.title),
+                   !containsVariantKeyword(keyword, in: reference.title) {
+                    return false
+                }
+            }
+
+            // 3. Strong title token overlap (>= 60% of Spotify title tokens, or substring match)
+            let candTitle = normalize(candidate.title)
+            let candTitleTokens = tokens(candTitle)
+            let titleOverlap = refTitleTokens.intersection(candTitleTokens).count
+            let titleRatio = Double(titleOverlap) / Double(refTitleTokens.count)
+            let titleOK = candTitle.contains(refTitle) || titleRatio >= 0.6
+            guard titleOK else { return false }
+
+            // 4. Artist / channel match (when Spotify reference specifies an artist)
+            if !refArtist.isEmpty {
+                let candArtist = normalize(candidate.artist)
+                let candArtistTokens = tokens(candArtist)
+                let artistOK = (!primaryArtist.isEmpty && (candArtist.contains(primaryArtist) || candTitle.contains(primaryArtist)))
+                    || !refArtistTokens.intersection(candArtistTokens).isEmpty
+                    || !refArtistTokens.intersection(candTitleTokens).isEmpty
+                guard artistOK else { return false }
+            }
+
+            return true
+        }
+
+        return pickBestCandidate(for: reference, from: accepted)
     }
 
     // MARK: - Pure Candidate Ranking (Unit Tested)

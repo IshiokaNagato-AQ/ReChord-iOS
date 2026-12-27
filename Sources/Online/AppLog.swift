@@ -111,6 +111,8 @@ public final class AppLog: @unchecked Sendable {
     private var storage: [AppLogEntry] = []
     private var pendingDiskLines: [String] = []
     private var scheduledFlushWorkItem: DispatchWorkItem?
+    private var clearGeneration: UInt64 = 0
+    private var publishGeneration: UInt64 = 0
 
     private let formatter: DateFormatter = {
         let df = DateFormatter()
@@ -187,12 +189,16 @@ public final class AppLog: @unchecked Sendable {
             pendingDiskLines.append(line)
         }
         shouldFlushImmediately = pendingDiskLines.count >= batchFlushCount
+        publishGeneration &+= 1
+        let gen = publishGeneration
         snapshotEntries = storage
         snapshotLines = storage.map(\.line)
         lock.unlock()
 
+        #if DEBUG
         print(entry.line)
-        publishToMainActor(entries: snapshotLines, structured: snapshotEntries)
+        #endif
+        publishToMainActor(entries: snapshotLines, structured: snapshotEntries, generation: gen)
 
         if logFileURL != nil {
             scheduleDiskFlush(immediate: shouldFlushImmediately)
@@ -202,6 +208,9 @@ public final class AppLog: @unchecked Sendable {
     /// Clears both in-memory entries and the persisted log file on disk.
     public func clear() {
         lock.lock()
+        clearGeneration &+= 1
+        publishGeneration &+= 1
+        let gen = publishGeneration
         storage.removeAll()
         pendingDiskLines.removeAll()
         scheduledFlushWorkItem?.cancel()
@@ -209,7 +218,7 @@ public final class AppLog: @unchecked Sendable {
         let fileURL = logFileURL
         lock.unlock()
 
-        publishToMainActor(entries: [], structured: [])
+        publishToMainActor(entries: [], structured: [], generation: gen)
 
         if let fileURL {
             ioQueue.async {
@@ -273,20 +282,33 @@ public final class AppLog: @unchecked Sendable {
         pattern: #"https?://[^\s"'<>)\]]+"#,
         options: [.caseInsensitive]
     )
+    private static let customSchemeCallbackRegex = try! NSRegularExpression(
+        pattern: #"(?i)\brechord(?:-preview)?://[^\s"'<>)\]]+"#,
+        options: []
+    )
     private static let queryStringRegex = try! NSRegularExpression(
         pattern: #"\?[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]+"#,
+        options: []
+    )
+    private static let fragmentRegex = try! NSRegularExpression(
+        pattern: #"#[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]+"#,
         options: []
     )
     private static let emailRegex = try! NSRegularExpression(
         pattern: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#,
         options: []
     )
+    /// Redacts entire `Cookie:` / `Set-Cookie:` header lines so multi-cookie headers never leak trailing cookies (`BUG-23`).
+    private static let fullCookieHeaderRegex = try! NSRegularExpression(
+        pattern: #"(?i)\b((?:set-)?cookie\s*:\s*)[^\r\n]+"#,
+        options: []
+    )
     private static let cookieRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(sp_dc|sp_key|sapisid|__secure-3papisid|__secure-1papisid|__secure-3psid|__secure-1psid|hsid|ssid|apisid|sid|cookie|set-cookie)\s*([:=])\s*[^\s;,"'\]]+"#,
+        pattern: #"(?i)\b(sp_dc|sp_key|sapisid|__secure-3papisid|__secure-1papisid|__secure-3psid|__secure-1psid|__secure-3psidts|__secure-1psidts|login_info|sidcc|hsid|ssid|apisid|sid)\s*([:=])\s*[^\s;,"'\]]+"#,
         options: []
     )
     private static let authHeaderRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(authorization\s*:\s*(?:bearer|sapisidhash|basic)\s+|bearer\s+|sapisidhash\s+|access_token\s*[:=]\s*|refresh_token\s*[:=]\s*|client_token\s*[:=]\s*|id_token\s*[:=]\s*|token\s*[:=]\s*)[^\s;,"'&\]]+"#,
+        pattern: #"(?i)\b(authorization\s*:\s*(?:bearer|sapisidhash|basic)\s+|bearer\s+|sapisidhash\s+|client-token\s*:\s*|x-goog-visitor-id\s*:\s*|access_token\s*[:=]\s*|refresh_token\s*[:=]\s*|client_token\s*[:=]\s*|client_secret\s*[:=]\s*|code_verifier\s*[:=]\s*|id_token\s*[:=]\s*|password\s*[:=]\s*|code\s*=\s*|token\s*[:=]\s*)[^\s;,"'&\]]+"#,
         options: []
     )
     private static let jwtRegex = try! NSRegularExpression(
@@ -326,8 +348,20 @@ public final class AppLog: @unchecked Sendable {
             result.replaceSubrange(range, with: replacement + trailingPunctuation)
         }
 
-        // 2. Strip any remaining bare query strings (e.g. /v1/me/tracks?limit=50&access_token=xyz).
+        // 1b. Redact custom OAuth callback URLs (`rechord://...`, `rechord-preview://...`).
+        result = customSchemeCallbackRegex.stringByReplacingMatches(
+            in: result,
+            range: NSRange(result.startIndex..., in: result),
+            withTemplate: "[redacted-callback]"
+        )
+
+        // 2. Strip any remaining bare query strings and URL fragments.
         result = queryStringRegex.stringByReplacingMatches(
+            in: result,
+            range: NSRange(result.startIndex..., in: result),
+            withTemplate: ""
+        )
+        result = fragmentRegex.stringByReplacingMatches(
             in: result,
             range: NSRange(result.startIndex..., in: result),
             withTemplate: ""
@@ -340,7 +374,12 @@ public final class AppLog: @unchecked Sendable {
             withTemplate: "[redacted-email]"
         )
 
-        // 4. Redact cookie key=value / Cookie: headers.
+        // 4. Redact full Cookie: / Set-Cookie: header values and standalone cookie key=value pairs.
+        result = fullCookieHeaderRegex.stringByReplacingMatches(
+            in: result,
+            range: NSRange(result.startIndex..., in: result),
+            withTemplate: "$1[redacted]"
+        )
         result = cookieRegex.stringByReplacingMatches(
             in: result,
             range: NSRange(result.startIndex..., in: result),
@@ -375,6 +414,10 @@ public final class AppLog: @unchecked Sendable {
 
     private func loadPersistedLogsAsync() {
         guard let fileURL = logFileURL else { return }
+        lock.lock()
+        let loadClearGen = clearGeneration
+        lock.unlock()
+
         ioQueue.async { [weak self] in
             guard let self else { return }
             guard let data = try? Data(contentsOf: fileURL),
@@ -394,18 +437,26 @@ public final class AppLog: @unchecked Sendable {
 
             let snapshotEntries: [AppLogEntry]
             let snapshotLines: [String]
+            let gen: UInt64
 
             self.lock.lock()
+            // Do not resurrect logs if `clear()` was called while disk load was in flight (`BUG-23`).
+            guard self.clearGeneration == loadClearGen else {
+                self.lock.unlock()
+                return
+            }
             var merged = loadedEntries + self.storage
             if merged.count > self.maxEntries {
                 merged.removeFirst(merged.count - self.maxEntries)
             }
             self.storage = merged
+            self.publishGeneration &+= 1
+            gen = self.publishGeneration
             snapshotEntries = merged
             snapshotLines = merged.map(\.line)
             self.lock.unlock()
 
-            self.publishToMainActor(entries: snapshotLines, structured: snapshotEntries)
+            self.publishToMainActor(entries: snapshotLines, structured: snapshotEntries, generation: gen)
         }
     }
 
@@ -458,7 +509,11 @@ public final class AppLog: @unchecked Sendable {
         try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
         if !fm.fileExists(atPath: fileURL.path) {
-            fm.createFile(atPath: fileURL.path, contents: nil)
+            fm.createFile(
+                atPath: fileURL.path,
+                contents: nil,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            )
         }
 
         if let handle = try? FileHandle(forWritingTo: fileURL) {
@@ -508,10 +563,15 @@ public final class AppLog: @unchecked Sendable {
         return suffix
     }
 
-    private func publishToMainActor(entries: [String], structured: [AppLogEntry]) {
+    private func publishToMainActor(entries: [String], structured: [AppLogEntry], generation: UInt64) {
         Task { @MainActor [weak self] in
-            self?.entries = entries
-            self?.structuredEntries = structured
+            guard let self else { return }
+            self.lock.lock()
+            let isLatest = (generation == self.publishGeneration)
+            self.lock.unlock()
+            guard isLatest else { return }
+            self.entries = entries
+            self.structuredEntries = structured
         }
     }
 }

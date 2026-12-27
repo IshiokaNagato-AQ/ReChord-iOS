@@ -6,4 +6,4 @@
 #include "Version.xcconfig"
 
 SPOTIFY_CLIENT_ID =
-SPOTIFY_REDIRECT_URI = rechord://spotify-callback
+SPOTIFY_REDIRECT_URI = $(RECHORD_URL_SCHEME)://spotify-callback

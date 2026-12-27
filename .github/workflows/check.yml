@@ -6,6 +6,7 @@ on:
       - main
       - develop
       - ui-parity
+      - backend-fixes
       - 'feat/**'
       - 'feature/**'
       - 'fix/**'

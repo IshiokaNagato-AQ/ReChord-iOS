@@ -67,6 +67,7 @@ public final class SpotifyQueueCoordinator {
     private var nextCursorToMatch: Int = 0
     private var sessionTrackIds: Set<UUID> = []
     private var prematchTask: Task<Void, Never>?
+    private var prematchingSessionId: UUID?
 
     public init(
         matcher: SpotifyTrackMatcher = .shared,
@@ -97,6 +98,7 @@ public final class SpotifyQueueCoordinator {
 
         prematchTask?.cancel()
         prematchTask = nil
+        prematchingSessionId = nil
 
         let sessionId = UUID()
         activeSessionId = sessionId
@@ -156,7 +158,9 @@ public final class SpotifyQueueCoordinator {
         sink.play(tracks: [firstTrack], startingAt: 0)
 
         // Pre-match the next 2 tracks in exact order while the current track plays.
-        await prematchAheadIfNeeded(for: sessionId, sink: sink)
+        // Serialized through `prematchTask` so a synchronous `handleCurrentTrackChanged`
+        // triggered by `sink.play` cannot race with or cancel this session's prematch pass.
+        await runSerializedPrematch(for: sessionId, sink: sink)
     }
 
     /// Explicit user-triggered "Start radio" action for a Spotify track.
@@ -166,6 +170,7 @@ public final class SpotifyQueueCoordinator {
     ) async {
         prematchTask?.cancel()
         prematchTask = nil
+        prematchingSessionId = nil
         activeSessionId = nil
         sessionReferences = []
         sessionTrackIds.removeAll()
@@ -194,22 +199,59 @@ public final class SpotifyQueueCoordinator {
         _ currentTrack: Track?,
         sink: any SpotifyPlaybackSink
     ) {
+        // Do not tear down a session that is still matching its initial track before `sink.play` runs (`B1.5`).
+        guard !isStartingPlayback else { return }
         guard let sessionId = activeSessionId else { return }
         guard let currentTrack, sessionTrackIds.contains(currentTrack.id) else {
             // User switched to a non-Spotify track or stopped playback; end the Spotify session.
             prematchTask?.cancel()
             prematchTask = nil
+            prematchingSessionId = nil
             activeSessionId = nil
             sessionReferences = []
             sessionTrackIds.removeAll()
             return
         }
 
+        // If a prematch pass is already running for this exact session, let it finish cleanly
+        // rather than cancelling it mid-flight (B1.5 race fix).
+        if prematchingSessionId == sessionId, prematchTask != nil {
+            return
+        }
+
         prematchTask?.cancel()
+        prematchingSessionId = sessionId
         prematchTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.prematchingSessionId == sessionId {
+                    self.prematchingSessionId = nil
+                    self.prematchTask = nil
+                }
+            }
             await self.prematchAheadIfNeeded(for: sessionId, sink: sink)
         }
+    }
+
+    private func runSerializedPrematch(for sessionId: UUID, sink: any SpotifyPlaybackSink) async {
+        if prematchingSessionId == sessionId, let existing = prematchTask {
+            await existing.value
+            return
+        }
+        prematchTask?.cancel()
+        prematchingSessionId = sessionId
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.prematchingSessionId == sessionId {
+                    self.prematchingSessionId = nil
+                    self.prematchTask = nil
+                }
+            }
+            await self.prematchAheadIfNeeded(for: sessionId, sink: sink)
+        }
+        prematchTask = task
+        await task.value
     }
 
     /// Pre-matches until at least `prematchLookahead` (2) tracks are queued ahead of the current track.
@@ -232,6 +274,11 @@ public final class SpotifyQueueCoordinator {
                 unavailableTrackIds.remove(ref.id)
                 sessionTrackIds.insert(matched.id)
                 appendPreservingOrder(matched, to: sink)
+                AppLog.log(
+                    "Spotify-Match",
+                    "Pre-matched & queued \"\(ref.title)\" (ahead=\(remainingQueuedAhead(in: sink)))",
+                    level: .debug
+                )
             } else {
                 guard activeSessionId == targetSession, !Task.isCancelled else { return }
                 unavailableTrackIds.insert(ref.id)

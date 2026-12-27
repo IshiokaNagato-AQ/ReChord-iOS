@@ -129,7 +129,13 @@ public struct SpotifyAuthConfig: Sendable {
 public enum SpotifyPKCE {
     public static func codeVerifier() -> String {
         var bytes = [UInt8](repeating: 0, count: 64)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for i in bytes.indices {
+                bytes[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+        }
         return base64URL(Data(bytes))
     }
 
@@ -164,7 +170,10 @@ public enum SpotifyPKCE {
 
     /// Returns the authorization code when the state matches, otherwise nil.
     public static func authorizationCode(from callbackURL: URL, expectedState: String) -> String? {
-        guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
+        guard !expectedState.isEmpty,
+              let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "rechord" || scheme == "rechord-preview",
               let items = components.queryItems
         else {
             return nil
@@ -176,6 +185,18 @@ public enum SpotifyPKCE {
         let code = items.first(where: { $0.name == "code" })?.value
         guard state == expectedState, let code, !code.isEmpty else { return nil }
         return code
+    }
+
+    /// Strict allowlist for Spotify Web API endpoints before attaching Bearer / Client-Token headers (`BUG-19`).
+    public static func validatedSpotifyAPIURL(_ pathOrURL: String) -> URL? {
+        let text = pathOrURL.hasPrefix("http") ? pathOrURL : "https://api.spotify.com" + pathOrURL
+        guard let url = URL(string: text),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "api.spotify.com"
+        else {
+            return nil
+        }
+        return url
     }
 }
 
@@ -382,11 +403,22 @@ enum SpotifyTokenStore {
 
     static func save(_ tokens: SpotifyTokens) {
         guard let data = try? JSONEncoder().encode(tokens) else { return }
-        SecItemDelete(baseQuery as CFDictionary)
-        var item = baseQuery
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(item as CFDictionary, nil)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(baseQuery as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = baseQuery
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let addStatus = SecItemAdd(item as CFDictionary, nil)
+            if addStatus != errSecSuccess {
+                AppLog.log("Spotify-Auth", "Keychain token add failed (status=\(addStatus))", level: .error)
+            }
+        } else if status != errSecSuccess {
+            AppLog.log("Spotify-Auth", "Keychain token update failed (status=\(status))", level: .error)
+        }
     }
 
     static func read() -> SpotifyTokens? {
@@ -414,7 +446,10 @@ final class SpotifyAuthSession: NSObject, ASWebAuthenticationPresentationContext
     private var continuation: CheckedContinuation<URL, Error>?
 
     func authorize(url: URL, callbackScheme: String) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+        guard continuation == nil else {
+            throw SpotifyAccountError.cancelled
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             let session = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { [weak self] callbackURL, error in
                 Task { @MainActor in
@@ -476,9 +511,17 @@ public final class SpotifyAccountStore {
     private var method: Method?
     private let accountNameKey = "rechord.spotify.accountName"
 
-    public init(config: SpotifyAuthConfig = .fromBundle(), session: URLSession = .shared) {
+    public init(config: SpotifyAuthConfig = .fromBundle(), session: URLSession? = nil) {
         self.config = config
-        self.session = session
+        if let session {
+            self.session = session
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 20
+            self.session = URLSession(configuration: cfg)
+        }
         let saved = SpotifyTokenStore.read()
         let savedCookie = SpotifyWebCookieStore.read()
         self.tokens = saved
@@ -686,7 +729,9 @@ public final class SpotifyAccountStore {
                 try await SpotifyWebLibrary.playlistTracks(id: id, headers: headers)
             }
         }
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let sanitizedId = id.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        guard !sanitizedId.isEmpty else { throw SpotifyAccountError.invalidResponse }
+        let encoded = sanitizedId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sanitizedId
         do {
             let data = try await get("/v1/playlists/\(encoded)/items?limit=100")
             return SpotifyAPIParsers.tracks(from: data)
@@ -715,8 +760,7 @@ public final class SpotifyAccountStore {
 
     private func webGet(_ path: String, allowRetry: Bool = true) async throws -> Data {
         let headers = try await webAuthorizedHeaders()
-        let text = path.hasPrefix("http") ? path : "https://api.spotify.com" + path
-        guard let url = URL(string: text) else { throw SpotifyAccountError.invalidResponse }
+        guard let url = SpotifyPKCE.validatedSpotifyAPIURL(path) else { throw SpotifyAccountError.invalidResponse }
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         for (name, value) in headers {
@@ -760,9 +804,9 @@ public final class SpotifyAccountStore {
         return collected
     }
 
-    private func validAccessToken() async throws -> String {
+    private func validAccessToken(forceRefresh: Bool = false) async throws -> String {
         guard let current = tokens else { throw SpotifyAccountError.notConnected }
-        if current.expiresAt > Date().addingTimeInterval(30) {
+        if !forceRefresh, current.expiresAt > Date().addingTimeInterval(30) {
             return current.accessToken
         }
         guard !current.refreshToken.isEmpty else { throw SpotifyAccountError.notConnected }
@@ -772,15 +816,20 @@ public final class SpotifyAccountStore {
         return refreshed.accessToken
     }
 
-    private func get(_ pathOrURL: String) async throws -> Data {
+    private func get(_ pathOrURL: String, allowRefreshRetry: Bool = true) async throws -> Data {
         let token = try await validAccessToken()
-        let text = pathOrURL.hasPrefix("http") ? pathOrURL : "https://api.spotify.com" + pathOrURL
-        guard let url = URL(string: text) else { throw SpotifyAccountError.invalidResponse }
+        guard let url = SpotifyPKCE.validatedSpotifyAPIURL(pathOrURL) else { throw SpotifyAccountError.invalidResponse }
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw SpotifyAccountError.invalidResponse }
+        if http.statusCode == 401, allowRefreshRetry {
+            // Attempt one forced refresh before invalidating the OAuth session (`BUG-23`).
+            if (try? await validAccessToken(forceRefresh: true)) != nil {
+                return try await get(pathOrURL, allowRefreshRetry: false)
+            }
+        }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 {
                 // The token was revoked or expired; ask the user to connect again.

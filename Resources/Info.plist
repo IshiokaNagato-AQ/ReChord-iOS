@@ -27,7 +27,7 @@
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER).spotify</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>rechord</string>
+				<string>$(RECHORD_URL_SCHEME)</string>
 			</array>
 		</dict>
 	</array>

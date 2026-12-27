@@ -44,7 +44,7 @@ public enum AudioFileFormat: String, Codable, Hashable, Sendable, CaseIterable {
         }
     }
 
-    public static let supportedExtensions: Set<String> = ["flac", "mp3", "m4a"]
+    public static let supportedExtensions: Set<String> = ["flac", "mp3", "m4a", "mp4", "aac", "wav", "aif", "aiff"]
 }
 
 public struct ReplayGainTags: Codable, Hashable, Sendable {

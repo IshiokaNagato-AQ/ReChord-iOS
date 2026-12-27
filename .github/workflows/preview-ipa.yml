@@ -6,6 +6,7 @@ on:
     branches:
       - develop
       - ui-parity
+      - backend-fixes
   workflow_dispatch:
 
 concurrency:

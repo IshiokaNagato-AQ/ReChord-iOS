@@ -114,4 +114,32 @@ final class SpotifyAccountTests: XCTestCase {
             "Player command failed"
         )
     }
+
+    // MARK: - B6 Security & TD-08 URL Scheme Tests
+
+    func testSpotifyAPIURLValidationBlocksExfiltrationHostsAndHTTP() {
+        XCTAssertEqual(
+            SpotifyPKCE.validatedSpotifyAPIURL("/v1/me/tracks")?.absoluteString,
+            "https://api.spotify.com/v1/me/tracks"
+        )
+        XCTAssertEqual(
+            SpotifyPKCE.validatedSpotifyAPIURL("https://api.spotify.com/v1/me/tracks?offset=50")?.absoluteString,
+            "https://api.spotify.com/v1/me/tracks?offset=50"
+        )
+        XCTAssertNil(SpotifyPKCE.validatedSpotifyAPIURL("http://api.spotify.com/v1/me/tracks"))
+        XCTAssertNil(SpotifyPKCE.validatedSpotifyAPIURL("https://evil.example.com/v1/me/tracks"))
+        XCTAssertNil(SpotifyPKCE.validatedSpotifyAPIURL("https://api.spotify.com.evil.tld/v1/me/tracks"))
+    }
+
+    func testURLSchemeMatchesProductionAndPreviewCallbacksAndRejectsEmptyState() throws {
+        let previewCB = try XCTUnwrap(URL(string: "rechord-preview://spotify-callback?code=prev123&state=st1"))
+        XCTAssertEqual(SpotifyPKCE.authorizationCode(from: previewCB, expectedState: "st1"), "prev123")
+        XCTAssertNil(SpotifyPKCE.authorizationCode(from: previewCB, expectedState: ""))
+
+        let rogueCB = try XCTUnwrap(URL(string: "evil://spotify-callback?code=prev123&state=st1"))
+        XCTAssertNil(SpotifyPKCE.authorizationCode(from: rogueCB, expectedState: "st1"))
+
+        let previewConfig = SpotifyAuthConfig(clientID: "cid", redirectURI: "rechord-preview://spotify-callback")
+        XCTAssertEqual(previewConfig.callbackScheme, "rechord-preview")
+    }
 }

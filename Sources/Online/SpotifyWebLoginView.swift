@@ -53,7 +53,7 @@ struct SpotifyWebLoginView: UIViewRepresentable {
             guard !finished else { return }
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                 guard !self.finished else { return }
-                guard let cookie = cookies.first(where: { $0.name == "sp_dc" }), !cookie.value.isEmpty else {
+                guard let cookie = cookies.first(where: { SpotifyWebSupport.isValidSpotifySessionCookie($0) }) else {
                     return
                 }
                 self.finished = true

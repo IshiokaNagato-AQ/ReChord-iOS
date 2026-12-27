@@ -74,8 +74,10 @@ public enum SpotifyImportService {
     public static func parseSpotifyURL(_ raw: String) -> ParsedSpotifyLink? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
               let host = url.host?.lowercased(),
-              host.contains("spotify.com")
+              host == "spotify.com" || host.hasSuffix(".spotify.com")
         else {
             return nil
         }
@@ -86,7 +88,7 @@ public enum SpotifyImportService {
             return nil
         }
         let id = segments[kindIdx + 1]
-        guard !id.isEmpty else { return nil }
+        guard !id.isEmpty, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
         return ParsedSpotifyLink(kind: segments[kindIdx], id: id)
     }
 

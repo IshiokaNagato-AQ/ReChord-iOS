@@ -69,6 +69,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     public static let shared = YouTubeMusicClient()
 
     private let session: URLSession
+    private let backendLock = NSLock()
     private var backendBaseURL: URL?
     private var backendToken: String?
     private let visitorLock = NSLock()
@@ -79,12 +80,22 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     private var stsFetchedAt: Date?
 
     /// True when requests are routed through the ReChord account backend.
-    public var isUsingBackend: Bool { backendBaseURL != nil }
+    public var isUsingBackend: Bool {
+        backendSnapshot().baseURL != nil
+    }
 
     /// Routes music requests through the ReChord backend. Pass `nil` to go direct.
     public func configureBackend(baseURL: URL?, token: String?) {
+        backendLock.lock()
         backendBaseURL = baseURL
         backendToken = token
+        backendLock.unlock()
+    }
+
+    private func backendSnapshot() -> (baseURL: URL?, token: String?) {
+        backendLock.lock()
+        defer { backendLock.unlock() }
+        return (backendBaseURL, backendToken)
     }
 
     public struct StreamClientIdentity: Sendable {
@@ -261,8 +272,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         ),
     ]
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    public init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 15
+            self.session = URLSession(configuration: cfg)
+        }
     }
 
     // MARK: - Search, Home, Radio
@@ -272,9 +291,11 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        if let baseURL = backendBaseURL {
+        let backend = backendSnapshot()
+        if let baseURL = backend.baseURL {
             let response: BackendTracksResponse = try await backendRequest(
                 baseURL: baseURL,
+                token: backend.token,
                 method: "GET",
                 path: "/api/ytmusic/search",
                 queryItems: [URLQueryItem(name: "q", value: trimmed)]
@@ -301,11 +322,49 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         return Self.parseSearchResponse(data: broadData)
     }
 
+    /// Searches YouTube Music Videos (`EgWKAQIQAWoKEAMQBBAJEAoQBQ%3D%3D` = Videos) for second-chance
+    /// Spotify matching (`B4`), falling back to unfiltered search if empty.
+    public func searchVideos(query: String) async throws -> [Track] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let backend = backendSnapshot()
+        if let baseURL = backend.baseURL {
+            let response: BackendTracksResponse = try await backendRequest(
+                baseURL: baseURL,
+                token: backend.token,
+                method: "GET",
+                path: "/api/ytmusic/search",
+                queryItems: [URLQueryItem(name: "q", value: trimmed)]
+            )
+            return response.tracks
+        }
+
+        let body: [String: Any] = [
+            "context": webRemixContext(),
+            "query": trimmed,
+            "params": "EgWKAQIQAWoKEAMQBBAJEAoQBQ%3D%3D",
+        ]
+        let data = try await postWebRemix(endpoint: "search", body: body)
+        let videos = Self.parseSearchResponse(data: data)
+        if !videos.isEmpty {
+            return videos
+        }
+        let broadBody: [String: Any] = [
+            "context": webRemixContext(),
+            "query": trimmed,
+        ]
+        let broadData = try await postWebRemix(endpoint: "search", body: broadBody)
+        return Self.parseSearchResponse(data: broadData)
+    }
+
     /// Loads YouTube Music Home shelves (`FEmusic_home`), falling back to Explore (`FEmusic_explore`).
     public func fetchHomeShelves() async throws -> [MusicShelf] {
-        if let baseURL = backendBaseURL {
+        let backend = backendSnapshot()
+        if let baseURL = backend.baseURL {
             let response: BackendShelvesResponse = try await backendRequest(
                 baseURL: baseURL,
+                token: backend.token,
                 method: "GET",
                 path: "/api/ytmusic/home"
             )
@@ -329,16 +388,20 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         return Self.parseHomeResponse(data: exploreData)
     }
 
-    /// Fetches YouTube Music Radio / Up Next recommendations for a given `videoId`.
-    public func fetchUpNextRadio(videoId: String) async throws -> [Track] {
-        if let baseURL = backendBaseURL {
+    /// Fetches YouTube Music Radio / Up Next recommendations for a given `videoId`,
+    /// adapting result ordering for `"familiar"` vs `"discovery"` mode (`B5`).
+    public func fetchUpNextRadio(videoId: String, mode: String = "familiar") async throws -> [Track] {
+        let normalizedMode = mode.lowercased() == "discovery" ? "discovery" : "familiar"
+        let backend = backendSnapshot()
+        if let baseURL = backend.baseURL {
             let response: BackendTracksResponse = try await backendRequest(
                 baseURL: baseURL,
+                token: backend.token,
                 method: "GET",
                 path: "/api/ytmusic/radio",
                 queryItems: [URLQueryItem(name: "videoId", value: videoId)]
             )
-            return response.tracks
+            return Self.applyRadioMode(response.tracks, mode: normalizedMode)
         }
 
         let body: [String: Any] = [
@@ -348,7 +411,34 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             "isAudioOnly": true,
         ]
         let data = try await postWebRemix(endpoint: "next", body: body)
-        return Self.parseUpNextResponse(data: data, excludingVideoId: videoId)
+        let parsed = Self.parseUpNextResponse(data: data, excludingVideoId: videoId)
+        return Self.applyRadioMode(parsed, mode: normalizedMode)
+    }
+
+    /// Reorders radio tracks for `"discovery"` mode by interleaving distinct artists first so
+    /// repeated tracks by the same artist don't dominate Up Next (`B5`).
+    public static func applyRadioMode(_ tracks: [Track], mode: String, seedArtist: String? = nil) -> [Track] {
+        guard mode.lowercased() == "discovery", tracks.count > 1 else {
+            return tracks
+        }
+        let normalizedSeed = seedArtist?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var primaryPass: [Track] = []
+        var deferred: [Track] = []
+        var seenArtists: Set<String> = []
+        if let normalizedSeed, !normalizedSeed.isEmpty {
+            seenArtists.insert(normalizedSeed)
+        }
+
+        for track in tracks {
+            let artistKey = track.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !artistKey.isEmpty && !seenArtists.contains(artistKey) {
+                seenArtists.insert(artistKey)
+                primaryPass.append(track)
+            } else {
+                deferred.append(track)
+            }
+        }
+        return primaryPass + deferred
     }
 
     // MARK: - Stream Resolution (iOS-Native AAC/M4A or HLS)
@@ -488,19 +578,43 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         }
     }
 
+    /// Detects bot-check / `LOGIN_REQUIRED` playability failures that warrant a one-time `visitorData` refresh (`B3`).
+    public static func isBotCheckResponse(status: String?, reason: String?) -> Bool {
+        let combined = "\(status ?? "") \(reason ?? "")".lowercased()
+        if combined.contains("not a bot") || combined.contains("confirm you're not a bot") || combined.contains("confirm you\u{2019}re not a bot") {
+            return true
+        }
+        if combined.contains("login_required") && !combined.contains("confirm your age") && !combined.contains("inappropriate") {
+            return true
+        }
+        return false
+    }
+
+    /// Clears the cached anonymous `visitorData` so the next request fetches a fresh token (`B3`).
+    public func invalidateVisitorData() {
+        visitorLock.lock()
+        cachedVisitorData = nil
+        visitorDataFetchedAt = nil
+        visitorLock.unlock()
+    }
+
     /// Resolves a direct iOS-playable audio stream (`audio/mp4` AAC or HLS) for `videoId`.
     /// Every candidate is probed from this device before being accepted.
     public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
+        try Task.checkCancellation()
         var lastReason = "no client succeeded"
+        let backend = backendSnapshot()
         let ytCreds = YouTubeAuthStore.currentCredentials()
         let ytAuthSummary = ytCreds?.authSchemeSummary ?? "off"
-        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backendBaseURL != nil), ytAuth=\(ytAuthSummary), loginInfo=\(ytCreds?.hasLoginInfo ?? false))")
+        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backend.baseURL != nil), ytAuth=\(ytAuthSummary), loginInfo=\(ytCreds?.hasLoginInfo ?? false))")
 
         // 1) Backend (if configured), only trusted if this device can actually fetch the URL.
-        if let baseURL = backendBaseURL {
+        if let baseURL = backend.baseURL {
             do {
+                try Task.checkCancellation()
                 let response: BackendStreamResponse = try await backendRequest(
                     baseURL: baseURL,
+                    token: backend.token,
                     method: "POST",
                     path: "/api/ytmusic/resolve",
                     body: ["videoId": videoId]
@@ -526,6 +640,10 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     lastReason = "backend: invalid stream URL"
                     AppLog.log("YT-Stream", lastReason)
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled && Task.isCancelled {
+                throw CancellationError()
             } catch {
                 lastReason = "backend: \(error.localizedDescription)"
                 AppLog.log("YT-Stream", "\(lastReason), falling back to on-device resolve")
@@ -533,49 +651,79 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         }
 
         // 2) On-device client chain (with fresh YouTube visitorData so VISIONOS & native clients pass bot checks)
-        let visitorData = await fetchVisitorDataIfNeeded()
+        var visitorData = await fetchVisitorDataIfNeeded()
         var signatureTimestamp: Int?
         var triedAuthenticatedWebView = false
+        var didRefreshVisitorDataForBotCheck = false
+
         for (index, client) in Self.streamClients.enumerated() {
+            try Task.checkCancellation()
             if client.requiresAuth && ytCreds == nil {
                 continue
             }
             if client.requiresSTS && signatureTimestamp == nil {
                 signatureTimestamp = await fetchSignatureTimestampIfNeeded(videoId: videoId)
+                try Task.checkCancellation()
             }
-            do {
-                let data = try await postPlayer(
-                    videoId: videoId,
-                    client: client,
-                    visitorData: visitorData,
-                    signatureTimestamp: signatureTimestamp
-                )
-                let candidates = Self.parsePlayerCandidates(data: data, client: client)
-                if !candidates.isEmpty {
-                    for stream in candidates {
-                        let host = stream.url.host ?? "-"
-                        AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) candidate → \(stream.mimeType) \(stream.bitrateKbps ?? 0)kbps \(stream.sampleRateHz ?? 0)Hz hls=\(stream.isHLS) host=\(host)")
-                        if await probeStream(stream) {
-                            AppLog.log("YT-Stream", "Selected \(client.clientName) \(client.clientVersion) (hls=\(stream.isHLS))")
-                            return stream
+
+            var attempt = 0
+            while attempt < 2 {
+                attempt += 1
+                try Task.checkCancellation()
+                do {
+                    let data = try await postPlayer(
+                        videoId: videoId,
+                        client: client,
+                        visitorData: visitorData,
+                        signatureTimestamp: signatureTimestamp
+                    )
+                    let candidates = Self.parsePlayerCandidates(data: data, client: client)
+                    if !candidates.isEmpty {
+                        for stream in candidates {
+                            try Task.checkCancellation()
+                            let host = stream.url.host ?? "-"
+                            AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) candidate → \(stream.mimeType) \(stream.bitrateKbps ?? 0)kbps \(stream.sampleRateHz ?? 0)Hz hls=\(stream.isHLS) host=\(host)")
+                            if await probeStream(stream) {
+                                AppLog.log("YT-Stream", "Selected \(client.clientName) \(client.clientVersion) (hls=\(stream.isHLS))")
+                                return stream
+                            }
+                            lastReason = "\(client.clientName): URL rejected by googlevideo"
                         }
-                        lastReason = "\(client.clientName): URL rejected by googlevideo"
+                        break
+                    } else if let status = Self.extractPlayabilityReason(data: data) {
+                        lastReason = "\(client.clientName): \(status)"
+                        AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) unplayable: \(status)")
+                        // B3: On VISIONOS bot check, refresh visitorData and retry VISIONOS once.
+                        if client.clientName == "VISIONOS",
+                           !didRefreshVisitorDataForBotCheck,
+                           Self.isBotCheckResponse(status: status, reason: status) {
+                            didRefreshVisitorDataForBotCheck = true
+                            invalidateVisitorData()
+                            AppLog.log("YT-Stream", "VISIONOS bot check detected; refreshing visitorData and retrying once", level: .info)
+                            visitorData = await fetchVisitorDataIfNeeded(forceRefresh: true)
+                            continue
+                        }
+                        break
+                    } else {
+                        AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) returned no iOS-compatible stream")
+                        break
                     }
-                } else if let status = Self.extractPlayabilityReason(data: data) {
-                    lastReason = "\(client.clientName): \(status)"
-                    AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) unplayable: \(status)")
-                } else {
-                    AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) returned no iOS-compatible stream")
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let urlErr as URLError where urlErr.code == .cancelled && Task.isCancelled {
+                    throw CancellationError()
+                } catch {
+                    lastReason = "\(client.clientName): \(error.localizedDescription)"
+                    AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) error: \(error.localizedDescription)")
+                    break
                 }
-            } catch {
-                lastReason = "\(client.clientName): \(error.localizedDescription)"
-                AppLog.log("YT-Stream", "\(client.clientName) \(client.clientVersion) error: \(error.localizedDescription)")
             }
 
             // If VISIONOS (index 0) failed and we have a verified YouTube session (`LOGIN_INFO`),
             // try the authenticated hidden WebView right after WEB (index 1) so age-restricted tracks
             // don't waste seconds grinding through unauthenticated mobile clients first.
             if index == 1, !triedAuthenticatedWebView, let creds = ytCreds, creds.hasLoginInfo {
+                try Task.checkCancellation()
                 triedAuthenticatedWebView = true
                 if let resolved = await tryAuthenticatedWebView(videoId: videoId, credentials: creds, lastReason: &lastReason) {
                     return resolved
@@ -584,6 +732,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         }
 
         // 3) Fallback authenticated hidden-WebView attempt if not yet tried.
+        try Task.checkCancellation()
         if !triedAuthenticatedWebView, let creds = ytCreds, creds.hasLoginInfo {
             if let resolved = await tryAuthenticatedWebView(videoId: videoId, credentials: creds, lastReason: &lastReason) {
                 return resolved
@@ -641,9 +790,11 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     /// Imports public Spotify metadata through the backend when configured, otherwise reads the embed page directly.
     public func importSpotify(url: String) async throws -> SpotifyImportResult {
-        if let baseURL = backendBaseURL {
+        let backend = backendSnapshot()
+        if let baseURL = backend.baseURL {
             let response: BackendSpotifyResult = try await backendRequest(
                 baseURL: baseURL,
+                token: backend.token,
                 method: "POST",
                 path: "/api/spotify/import",
                 body: ["url": url]
@@ -663,6 +814,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     private func backendRequest<T: Decodable>(
         baseURL: URL,
+        token: String?,
         method: String,
         path: String,
         queryItems: [URLQueryItem] = [],
@@ -670,7 +822,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
     ) async throws -> T {
         try await BackendClient.request(
             baseURL: baseURL,
-            token: backendToken,
+            token: token,
             method: method,
             path: path,
             queryItems: queryItems,
@@ -719,13 +871,13 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     /// Fetches and caches an unauthenticated YouTube `visitorData` token from `/youtubei/v1/visitor_id`.
     /// Required by `VISIONOS` (and helpful for other clients) to avoid `Sign in to confirm you're not a bot`.
-    private func fetchVisitorDataIfNeeded() async -> String? {
+    private func fetchVisitorDataIfNeeded(forceRefresh: Bool = false) async -> String? {
         visitorLock.lock()
         let existing = cachedVisitorData
         let fetchedAt = visitorDataFetchedAt
         visitorLock.unlock()
 
-        if let existing, let fetchedAt, Date().timeIntervalSince(fetchedAt) < 6 * 3600 {
+        if !forceRefresh, let existing, let fetchedAt, Date().timeIntervalSince(fetchedAt) < 6 * 3600 {
             return existing
         }
 
@@ -752,7 +904,7 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             cachedVisitorData = vd
             visitorDataFetchedAt = Date()
             visitorLock.unlock()
-            AppLog.log("YT-Stream", "Fetched visitorData (\(vd.prefix(12))...)")
+            AppLog.log("YT-Stream", "Fetched visitorData")
             return vd
         } catch {
             AppLog.log("YT-Stream", "visitorData fetch error: \(error.localizedDescription)")

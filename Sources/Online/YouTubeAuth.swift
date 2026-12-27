@@ -11,6 +11,29 @@ import WebKit
 
 /// Pure helpers for filtering and validating YouTube login cookies (unit tested).
 public enum YouTubeAuthSupport {
+    /// Allowlist of HTTPS domains permitted inside the YouTube sign-in WebView (`BUG-17`).
+    private static let allowedLoginDomains: [String] = [
+        "youtube.com",
+        "google.com",
+        "gstatic.com",
+        "googleusercontent.com",
+        "googleapis.com",
+        "ggpht.com",
+        "recaptcha.net",
+    ]
+
+    public static func isAllowedLoginURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        return allowedLoginDomains.contains { domain in
+            host == domain || host.hasSuffix(".\(domain)")
+        }
+    }
+
     /// Returns true only for cookies scoped to `youtube.com` or its subdomains (never `google.com`).
     public static func isYouTubeCookieDomain(_ domain: String) -> Bool {
         let normalized = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -63,14 +86,17 @@ public enum YouTubeAuthSupport {
         }
 
         // `LOGIN_INFO` is the definitive `.youtube.com` logged-in marker (set by accounts.youtube.com/accounts/SetSID).
-        guard let loginInfo = byName["LOGIN_INFO"]?.value, !loginInfo.isEmpty else {
+        guard let loginCookie = byName["LOGIN_INFO"],
+              loginCookie.isSecure,
+              !loginCookie.value.isEmpty
+        else {
             return nil
         }
 
-        let sapisid = byName["SAPISID"]?.value
-            ?? byName["__Secure-3PAPISID"]?.value
-            ?? byName["__Secure-1PAPISID"]?.value
-        guard let sapisid, !sapisid.isEmpty else { return nil }
+        let sapisidCookie = [byName["SAPISID"], byName["__Secure-3PAPISID"], byName["__Secure-1PAPISID"]]
+            .compactMap { $0 }
+            .first { $0.isSecure && !$0.value.isEmpty }
+        guard let sapisid = sapisidCookie?.value, !sapisid.isEmpty else { return nil }
 
         let header = byName.sorted { $0.key < $1.key }
             .map { "\($0.key)=\($0.value.value)" }
@@ -219,11 +245,23 @@ enum YouTubeCookieKeychain {
 
     private static func saveString(_ value: String, account: String) {
         let base = query(account: account)
-        SecItemDelete(base as CFDictionary)
-        var item = base
-        item[kSecValueData as String] = Data(value.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(item as CFDictionary, nil)
+        let data = Data(value.utf8)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(base as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = base
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let addStatus = SecItemAdd(item as CFDictionary, nil)
+            if addStatus != errSecSuccess {
+                AppLog.log("YT-Auth", "Keychain add failed (status=\(addStatus))", level: .error)
+            }
+        } else if status != errSecSuccess {
+            AppLog.log("YT-Auth", "Keychain update failed (status=\(status))", level: .error)
+        }
     }
 
     private static func readString(account: String) -> String? {
@@ -351,7 +389,7 @@ struct YouTubeWebLoginView: UIViewRepresentable {
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
             guard let url = navigationAction.request.url,
-                  url.scheme?.lowercased() == "https"
+                  YouTubeAuthSupport.isAllowedLoginURL(url)
             else {
                 decisionHandler(.cancel)
                 return

@@ -383,6 +383,31 @@ final class SpotifyFrontScreenTests: XCTestCase {
         XCTAssertEqual(sink.radioCalls.map(\.youtubeVideoId), ["vidA"])
     }
 
+    @MainActor
+    func testSpotifyCoordinatorPrematchDoesNotRaceWithHandleCurrentTrackChanged() async {
+        let t1 = SpotifyTrackReference(id: "race-1", title: "Alpha", artist: "Artist", durationSeconds: 180)
+        let t2 = SpotifyTrackReference(id: "race-2", title: "Beta", artist: "Artist", durationSeconds: 185)
+        let t3 = SpotifyTrackReference(id: "race-3", title: "Gamma", artist: "Artist", durationSeconds: 190)
+
+        let provider = MockYouTubeSearchProvider(responses: [
+            t1.searchQuery: [makeYouTubeTrack(videoId: "v1", title: "Alpha", artist: "Artist", duration: 180)],
+            t2.searchQuery: [makeYouTubeTrack(videoId: "v2", title: "Beta", artist: "Artist", duration: 185)],
+            t3.searchQuery: [makeYouTubeTrack(videoId: "v3", title: "Gamma", artist: "Artist", duration: 190)],
+        ])
+        let matcher = SpotifyTrackMatcher(cache: SpotifyMatchCache(cacheFileURL: nil), searchProvider: provider)
+        let coordinator = SpotifyQueueCoordinator(matcher: matcher, prematchLookahead: 2)
+        let sink = MockPlaybackSink()
+
+        // Fire handleCurrentTrackChanged concurrently while playList runs (simulating SwiftUI .onChange).
+        async let playTask: Void = coordinator.playList([t1, t2, t3], startingAt: 0, shuffle: false, sink: sink)
+        await Task.yield()
+        coordinator.handleCurrentTrackChanged(sink.currentTrack, sink: sink)
+        await playTask
+
+        // Queue must contain all 3 tracks in exact order with no duplicates or dropped tracks.
+        XCTAssertEqual(sink.activeTracks.compactMap(\.youtubeVideoId), ["v1", "v2", "v3"])
+    }
+
     // MARK: 7. HTTP 429 Cooldown & YouTube SAPISID1P/3P Auth Headers
 
     @MainActor
@@ -435,5 +460,51 @@ final class SpotifyFrontScreenTests: XCTestCase {
         let parts = header.split(separator: " ").map(String.init)
         XCTAssertEqual(parts.count, 6)
         XCTAssertNotEqual(parts[1], parts[5], "SAPISIDHASH must hash SAPISID, distinct from SAPISID3PHASH")
+    }
+
+    // MARK: 8. B4 Second-Chance Video Matcher & 24h Negative Match Cache
+
+    func testSecondChanceMatcherAcceptsStrictRemixAndRejectsUnwantedVariants() {
+        let ref = SpotifyTrackReference(id: "sp-remix", title: "Midnight Drive (Fan Remix)", artist: "Nova", durationSeconds: 200)
+        let reaction = makeYouTubeTrack(videoId: "bad1", title: "Midnight Drive (Fan Remix) Reaction", artist: "Reactor", duration: 200)
+        let loopVid = makeYouTubeTrack(videoId: "bad2", title: "Midnight Drive 1 Hour Loop", artist: "Nova", duration: 200)
+        let wrongDur = makeYouTubeTrack(videoId: "bad3", title: "Midnight Drive (Fan Remix)", artist: "Nova", duration: 215)
+        let valid = makeYouTubeTrack(videoId: "good1", title: "Nova - Midnight Drive (Fan Remix)", artist: "Nova", duration: 202)
+
+        let picked = SpotifyTrackMatcher.pickStrictSecondChanceCandidate(
+            for: ref,
+            from: [reaction, loopVid, wrongDur, valid]
+        )
+        XCTAssertEqual(picked?.youtubeVideoId, "good1")
+
+        // When Spotify title itself asks for "Slowed", a slowed video is allowed.
+        let slowedRef = SpotifyTrackReference(id: "sp-slowed", title: "Midnight Drive (Slowed)", artist: "Nova", durationSeconds: 230)
+        let slowedCandidate = makeYouTubeTrack(videoId: "slow1", title: "Midnight Drive (Slowed)", artist: "Nova", duration: 231)
+        let pickedSlowed = SpotifyTrackMatcher.pickStrictSecondChanceCandidate(for: slowedRef, from: [slowedCandidate])
+        XCTAssertEqual(pickedSlowed?.youtubeVideoId, "slow1")
+
+        // When Spotify title does NOT ask for "Slowed", slowed candidate is rejected.
+        let cleanRef = SpotifyTrackReference(id: "sp-clean", title: "Midnight Drive", artist: "Nova", durationSeconds: 230)
+        XCTAssertNil(SpotifyTrackMatcher.pickStrictSecondChanceCandidate(for: cleanRef, from: [slowedCandidate]))
+    }
+
+    func testNegativeMatchCacheExpiresAfter24Hours() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rechord-neg-match-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("match-cache.json")
+
+        let cache = SpotifyMatchCache(cacheFileURL: fileURL, negativeTTLSeconds: 24 * 3600)
+        let t0 = Date(timeIntervalSince1970: 50_000)
+
+        cache.storeNegative(spotifyTrackId: "missing-1", now: t0)
+        XCTAssertEqual(cache.lookup(for: "missing-1", now: t0.addingTimeInterval(3600)), .negativeHit)
+
+        // Reloaded from disk still remembers negative entry within 24h
+        let reloaded = SpotifyMatchCache(cacheFileURL: fileURL, negativeTTLSeconds: 24 * 3600)
+        XCTAssertEqual(reloaded.lookup(for: "missing-1", now: t0.addingTimeInterval(1000)), .negativeHit)
+
+        // Expires after 24h
+        XCTAssertEqual(reloaded.lookup(for: "missing-1", now: t0.addingTimeInterval(24 * 3600 + 5)), .miss)
     }
 }
