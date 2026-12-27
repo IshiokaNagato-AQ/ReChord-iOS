@@ -199,6 +199,8 @@ public final class SpotifyQueueCoordinator {
         _ currentTrack: Track?,
         sink: any SpotifyPlaybackSink
     ) {
+        // Do not tear down a session that is still matching its initial track before `sink.play` runs (`B1.5`).
+        guard !isStartingPlayback else { return }
         guard let sessionId = activeSessionId else { return }
         guard let currentTrack, sessionTrackIds.contains(currentTrack.id) else {
             // User switched to a non-Spotify track or stopped playback; end the Spotify session.

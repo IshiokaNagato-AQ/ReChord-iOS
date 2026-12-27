@@ -400,8 +400,8 @@ public final class LibraryStore {
         guard let raw = fileName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        let leaf = URL(fileURLWithPath: raw).lastPathComponent
-        guard !leaf.isEmpty, leaf != ".", leaf != ".." else { return nil }
+        let leaf = (raw as NSString).lastPathComponent
+        guard !leaf.isEmpty, leaf != ".", leaf != "..", leaf != "/", !leaf.contains("/") else { return nil }
         return leaf
     }
 
