@@ -99,25 +99,27 @@ Reference: `Technical debt.md` (Sprint 0).
 - **Risks:** Merge conflict with `ui-parity`'s `PlaybackQueue.swift` additions (`previousTracks`, `moveUpNext`, `insert`, `replaceUpNext`); keep existing signatures unchanged.
 - **Commit message:** `fix(queue): B1.4 fix queue clear and shuffle state edge cases`
 
-### B1.5 — Natural End-of-Track Auto-Advance (Online & Local EOF / Background Resolve)
-- **Goal:** Fix playback failing to automatically advance into the next queued track when the current track plays naturally to the end (while manually tapping Next works). Covers foreground + locked/backgrounded iOS sessions, online streams (`AVPlayer` + `OnlineStreamResourceLoader`), and local files (`AVAudioEngine`).
+### B1.5 — Natural End-of-Track Auto-Advance (Online & Local EOF / Queue Empty / Background Resolve)
+- **Goal:** Fix playback stopping at `duration / -0:00` (`isPlaying = false`) when a track finishes naturally instead of automatically advancing to the next song. Verified via iPhone screen recording + log (`Boys Back Home` hit `2:45 / -0:00` and flipped Pause → Play with no error, proving `AVPlayerItemDidPlayToEndTime` fired and `handleOnlineTrackEnded()` saw `queue.nextTrackIndex(forAutoAdvance: true) == nil`).
 - **Files to touch:**
   - `Sources/Audio/PlaybackController.swift`
+  - `Sources/Online/SpotifyQueueCoordinator.swift`
   - `Sources/Audio/OnlineStreamResourceLoader.swift`
-  - `Tests/ReChordTests/GaplessBoundaryTests.swift` (and/or `Tests/ReChordTests/OnlineStreamResourceLoaderTests.swift`)
+  - `Tests/ReChordTests/GaplessBoundaryTests.swift` (and/or `Tests/ReChordTests/SpotifyFrontScreenTests.swift`, `Tests/ReChordTests/OnlineStreamResourceLoaderTests.swift`)
 - **Steps:**
-  1. **Protect async next-track resolution in background/lock-screen (`PlaybackController.swift`):** In `handleOnlineTrackEnded()` and `startOnlineTrack(...)`, wrap the async `resolveAudioStream(videoId:)` transition in `UIApplication.shared.beginBackgroundTask(withName: "ReChordNextTrackResolve")` (ending the task in a `defer` or once `onlinePlayer.play()` starts / fails / expires) so iOS does not suspend the app during the silent gap between tracks when locked or backgrounded.
-  2. **Log and guard online EOF (`PlaybackController.swift`):** Log `AppLog.log("Playback", "Online track ended; nextIdx=\(nextIdx.map(String.init) ?? "nil") queueCount=\(queue.activeTracks.count)", level: .info)` inside `handleOnlineTrackEnded()`. Also verify `onlineEndObserver` is never prematurely cleared before EOF and that `handleOnlineTrackEnded()` properly advances when `nextIdx` exists (and if `nextIdx` is `nil` while AutoPlay is enabled, coordinate with Phase B5 to seed radio when appropriate).
-  3. **Fix `OnlineStreamResourceLoader.swift` EOF chunk edge cases:** Audit the final byte-range chunk near `knownContentLength` (`targetEnd`): clamp `end = min(start + chunkSize - 1, targetEnd)` strictly, handle HTTP `416 Range Not Satisfiable` or `0`-byte final responses after `bytesServed > 0` by calling `finish(state, error: nil)` cleanly instead of failing `AVPlayerItem` right at EOF (which fires `AVPlayerItemFailedToPlayToEndTime` or stalls instead of firing `AVPlayerItemDidPlayToEndTime`).
-  4. **Verify local track auto-advance (`PlaybackController.swift`):** Check `handleEndOfDecodedTrack` / `executeDrainAction` so local-to-local (same rate & rate-change) and local-to-online transitions reliably advance to `nextIdx` when the current track finishes naturally.
-  5. Add offline unit tests for EOF range clamping / `416`-at-EOF clean completion and queue natural auto-advance transitions.
-- **Tests to add:** `testResourceLoaderCompletesCleanlyAtEOFWithout416Failure`, `testQueueAutoAdvanceSelectsNextTrackAtEOF`.
+  1. **Log and diagnose `handleOnlineTrackEnded()` (`PlaybackController.swift`):** Log `AppLog.log("Playback", "Online track ended; currentIdx=\(queue.currentIndex ?? -1) nextIdx=\(nextIdx ?? -1) queueCount=\(queue.activeTracks.count)", level: .info)` inside `handleOnlineTrackEnded()`. When `nextIdx == nil` and AutoPlay is enabled (`rechord.queue.autoplayEnabled`, default `true`) for an online track, trigger a radio seed (`fetchUpNextRadio(videoId:)`) and start the first returned track instead of stopping at `-0:00` (coordinating with Phase B5).
+  2. **Audit `SpotifyQueueCoordinator` pre-match race (`SpotifyQueueCoordinator.swift`):** Prevent `handleCurrentTrackChanged` (triggered by SwiftUI `.onChange` immediately after `sink.play(tracks: [firstTrack])`) from racing with or cancelling `playList`'s own `prematchAheadIfNeeded(for:sink:)` call, and log when pre-matched tracks are appended (`Spotify-Match`) so Up Next is guaranteed populated before the current track finishes.
+  3. **Protect async next-track resolution in background/lock-screen (`PlaybackController.swift`):** Wrap the async `resolveAudioStream(videoId:)` transition in `UIApplication.shared.beginBackgroundTask(withName: "ReChordNextTrackResolve")` (ending the task in expiration + completion handlers) so iOS does not suspend the app during the silent gap between tracks when locked or backgrounded.
+  4. **Fix `OnlineStreamResourceLoader.swift` EOF chunk edge cases:** Audit the final byte-range chunk near `knownContentLength` (`targetEnd`): clamp `end = min(start + chunkSize - 1, targetEnd)` strictly and handle HTTP `416` / `0`-byte final responses after `bytesServed > 0` at EOF by calling `finish(state, error: nil)`.
+  5. **Verify local track auto-advance (`PlaybackController.swift`):** Check `handleEndOfDecodedTrack` / `executeDrainAction` so local-to-local and local-to-online transitions reliably advance to `nextIdx`.
+  6. Add offline unit tests for end-of-track auto-advance, `SpotifyQueueCoordinator` non-racing pre-match, and EOF resource-loader completion.
+- **Tests to add:** `testResourceLoaderCompletesCleanlyAtEOFWithout416Failure`, `testQueueAutoAdvanceSelectsNextTrackAtEOF`, `testSpotifyCoordinatorPrematchPopulatesUpNextWithoutRace`.
 - **Done when:**
   - `ReChord Check` passes green.
-  - On iPhone (both screen awake AND screen locked/backgrounded): let an online song AND a local song play all the way to the last second without tapping Next; the next track in Up Next starts playing automatically.
-  - Diagnostics Log (`Playback`) shows `Online track ended; nextIdx=...` followed by `Starting online track ...` and `timeControlStatus=2`.
-- **Risks:** Forgetting to call `UIApplication.shared.endBackgroundTask(taskId)` on all exit paths (always end in expiration handler + completion); treating a genuine mid-song 403/416 before EOF as clean completion (only treat EOF as clean when `nextOffset >= knownContentLength` or `bytesServed > 0` at the end of the file).
-- **Commit message:** `fix(audio): B1.5 fix automatic next-track advance at end of track (EOF & background resolve)`
+  - On iPhone (both screen awake AND screen locked/backgrounded): let an online song (from Spotify Liked Songs, Home, Search) and a local song play naturally to `-0:00`; the next track starts playing automatically without flipping to Play/stopping.
+  - Diagnostics Log (`Playback`) shows `Online track ended; ... nextIdx=...` followed by `Starting online track ...` and `timeControlStatus=2`.
+- **Risks:** Forgetting to call `UIApplication.shared.endBackgroundTask(taskId)` on all exit paths; infinite radio loop if `fetchUpNextRadio` returns only the same `videoId` (always filter out `currentTrack.youtubeVideoId`).
+- **Commit message:** `fix(audio): B1.5 fix automatic next-track advance at end of track (EOF, prematch race, background resolve)`
 
 ---
 
