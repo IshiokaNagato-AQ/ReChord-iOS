@@ -64,6 +64,10 @@ final class NowPlayingDefaultTests: XCTestCase {
             NowPlayingOriginCaption.resolve(activeSourceName: "•", track: punctuationAlbum),
             "Playing from YouTube Music"
         )
+        XCTAssertEqual(
+            NowPlayingOriginCaption.resolve(activeSourceName: nil, track: nil),
+            "Playing from Ritard"
+        )
     }
 
     @MainActor

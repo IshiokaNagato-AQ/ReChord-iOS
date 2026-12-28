@@ -451,7 +451,7 @@ struct ReChordLogoMark: View {
                 Capsule().fill(palette.primary).frame(width: size * 0.07, height: size * 0.20)
             }
         }
-        .accessibilityLabel("ReChord")
+        .accessibilityLabel("Ritard")
     }
 }
 

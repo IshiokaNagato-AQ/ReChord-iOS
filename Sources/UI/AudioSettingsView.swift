@@ -277,7 +277,7 @@ struct AudioSettingsView: View {
                         .disabled(filteredLogEntries.isEmpty)
 
                         if let fileURL = appLog.logFileURL {
-                            ShareLink(item: fileURL, subject: Text("ReChord Diagnostics Log")) {
+                            ShareLink(item: fileURL, subject: Text("Ritard Diagnostics Log")) {
                                 Label("Share", systemImage: "square.and.arrow.up")
                             }
                             .buttonStyle(.borderless)
@@ -325,6 +325,7 @@ struct AudioSettingsView: View {
                 }
 
                 Section("About & License") {
+                    LabeledContent("App", value: "Ritard")
                     LabeledContent("Build", value: appVersion)
                     LabeledContent("Device", value: "\(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
                     LabeledContent("License", value: "GNU GPL-3.0")

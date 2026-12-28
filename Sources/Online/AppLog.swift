@@ -267,13 +267,13 @@ public final class AppLog: @unchecked Sendable {
         lock.lock()
         let lines = storage.map(\.line)
         lock.unlock()
-        return "ReChord log (\(lines.count) entries)\n" + lines.joined(separator: "\n")
+        return "Ritard log (\(lines.count) entries)\n" + lines.joined(separator: "\n")
     }
 
     public func formattedExport(category: String?) -> String {
         let matched = filteredEntries(category: category).map(\.line)
         let headerCategory = (category == nil || category == "All") ? "" : " [\(category!)]"
-        return "ReChord log\(headerCategory) (\(matched.count) entries)\n" + matched.joined(separator: "\n")
+        return "Ritard log\(headerCategory) (\(matched.count) entries)\n" + matched.joined(separator: "\n")
     }
 
     // MARK: - Privacy Redaction

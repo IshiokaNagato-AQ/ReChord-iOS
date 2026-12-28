@@ -211,7 +211,7 @@ struct SpotifyHomeShelfSection: View {
                 if !fallbackLocalTracks.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            Text("From ReChord History · \(message)")
+                            Text("From Ritard History · \(message)")
                                 .font(.caption)
                                 .foregroundStyle(ReChordTheme.secondaryText)
                                 .lineLimit(1)

@@ -63,7 +63,7 @@ public enum NowPlayingOriginCaption {
             }
             return track.isOnline ? "Playing from YouTube Music" : "Playing from Library"
         }
-        return "Playing from ReChord"
+        return "Playing from Ritard"
     }
 }
 
