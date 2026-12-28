@@ -1072,6 +1072,13 @@ public final class PlaybackController {
             @unknown default: statusName = "other"
             }
             AppLog.log("Playback", "item.status=\(statusName)")
+            if item.status == .readyToPlay {
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == expectedGen else { return }
+                    self.refreshAudioSnapshot()
+                }
+                return
+            }
             guard item.status == .failed else { return }
             let message = Self.describePlayerError(item.error, errorLog: item.errorLog())
             AppLog.log("Playback", "item failed: \(message)")
@@ -1106,6 +1113,7 @@ public final class PlaybackController {
                     self.isLoadingStream = false
                     self.isPlaying = true
                     self.endTransitionBackgroundGuard()
+                    self.refreshAudioSnapshot()
                     self.updateNowPlayingInfo()
                 case .waitingToPlayAtSpecifiedRate:
                     self.isLoadingStream = true

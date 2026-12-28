@@ -672,6 +672,13 @@ struct QueueView: View {
 
     private func bottomTransportDock(track: Track) -> some View {
         let isLiked = preferences.isLiked(track)
+        let indicator = AudioOutputIndicatorModel.resolve(
+            track: track,
+            streamInfo: playback.activeStreamInfo,
+            snapshot: playback.audioSnapshot,
+            isLoadingStream: playback.isLoadingStream
+        )
+        let isLightDock = !usesEmbeddedBackdrop && !palette.isDark
 
         return VStack(spacing: 11) {
             // Current track title & artist
@@ -716,36 +723,45 @@ struct QueueView: View {
                 }
             }
 
-            // Centered audio spec line
-            Button {
+            // Centered audio source spec pill
+            AudioSourceSpecPill(
+                model: indicator,
+                isLightMode: isLightDock,
+                secondaryForeground: foregroundSecondary
+            ) {
                 playback.refreshAudioSnapshot()
                 onOpenAudioPipeline()
-            } label: {
-                Text(specLine(for: track))
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(foregroundSecondary)
-                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
 
             // System volume row
             ReChordVolumeRow(tint: foregroundPrimary)
 
             // Centered Lossless shimmer badge
-            let activeIsLossless = track.format.isLossless || (playback.activeStreamInfo?.isLosslessStream == true)
-            let activeIsHiRes = track.isHiRes || (playback.activeStreamInfo?.isHiResStream == true)
+            let activeIsLossless = indicator.tier == .hiResLossless || indicator.tier == .lossless
+            let activeIsHiRes = indicator.tier == .hiResLossless
             let badgeLabel: String = {
                 if activeIsHiRes { return "Hi-Res Lossless" }
                 if activeIsLossless { return "Lossless" }
                 if playback.activeStreamInfo?.isHLS == true { return "HLS" }
-                return track.format.displayBadge
+                return indicator.sourceFormatLabel
             }()
-            ReChordLosslessBadge(
-                label: badgeLabel,
-                systemImage: activeIsLossless ? "waveform" : (track.isOnline ? "dot.radiowaves.left.and.right" : "waveform"),
-                isLossless: activeIsLossless,
-                tint: foregroundSecondary
+            let badgeTint = AudioOutputAccentPalette.color(
+                for: indicator.tier,
+                isLightMode: isLightDock,
+                fallback: foregroundSecondary
             )
+            Button {
+                playback.refreshAudioSnapshot()
+                onOpenAudioPipeline()
+            } label: {
+                ReChordLosslessBadge(
+                    label: badgeLabel,
+                    systemImage: activeIsLossless ? "waveform" : (track.isOnline ? "dot.radiowaves.left.and.right" : "waveform"),
+                    isLossless: activeIsLossless,
+                    tint: badgeTint
+                )
+            }
+            .buttonStyle(.plain)
 
             // Bottom control row: [Lyrics] [Shuffle | Repeat | AutoPlay] [Active Queue square]
             HStack(spacing: 12) {
@@ -800,11 +816,15 @@ struct QueueView: View {
                 .accessibilityIdentifier("queue_close_button")
             }
 
-            // Output device caption
-            Text(playback.audioSnapshot.routeSummary)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(foregroundSecondary.opacity(0.85))
-                .lineLimit(1)
+            // Live hardware output indicator pill
+            AudioOutputRoutePill(
+                model: indicator,
+                isLightMode: isLightDock,
+                secondaryForeground: foregroundSecondary
+            ) {
+                playback.refreshAudioSnapshot()
+                onOpenAudioPipeline()
+            }
         }
         .padding(.horizontal, ReChordSpacing.pageGutter + 4)
         .padding(.top, 12)
@@ -873,13 +893,6 @@ struct QueueView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func specLine(for track: Track) -> String {
-        if let stream = playback.activeStreamInfo {
-            return stream.displayQualityLine
-        }
-        return "\(track.qualitySummary) · \(playback.audioSnapshot.formattedSampleRate)"
     }
 }
 

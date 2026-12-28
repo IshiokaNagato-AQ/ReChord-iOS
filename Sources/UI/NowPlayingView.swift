@@ -67,10 +67,22 @@ struct MiniPlayerBar: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(palette.onSurface)
                                 .lineLimit(1)
-                            Text(playback.isLoadingStream ? "Connecting stream…" : track.artist)
-                                .font(.caption)
-                                .foregroundStyle(palette.onSurfaceVariant)
-                                .lineLimit(1)
+                            HStack(spacing: 5) {
+                                if !playback.isLoadingStream {
+                                    MiniPlayerAudioBadge(
+                                        model: AudioOutputIndicatorModel.resolve(
+                                            track: track,
+                                            streamInfo: playback.activeStreamInfo,
+                                            snapshot: playback.audioSnapshot,
+                                            isLoadingStream: playback.isLoadingStream
+                                        )
+                                    )
+                                }
+                                Text(playback.isLoadingStream ? "Connecting stream…" : track.artist)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.onSurfaceVariant)
+                                    .lineLimit(1)
+                            }
                         }
 
                         Spacer(minLength: 4)
@@ -302,10 +314,9 @@ struct NowPlayingView: View {
             case .audioPipeline(let track):
                 AudioPipelineSheet(
                     track: track,
-                    streamInfo: playback.activeStreamInfo,
-                    snapshot: playback.audioSnapshot
+                    playback: playback
                 )
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
             case .monochromeVerification:
                 MonochromeWebCheckSheet(sessionStore: monochromeSession) { ok in
                     monochromeSession.completeInteractiveVerification(succeeded: ok)
@@ -460,11 +471,11 @@ struct NowPlayingView: View {
 
                 Spacer(minLength: 2)
 
-                // Clean 3-button bottom row (`Lyrics | AirPlay | Queue`) + route caption
+                // Clean 3-button bottom row (`Lyrics | AirPlay | Queue`) + live output indicator pill
                 NowPlayingBottomActionRow(
                     showingLyrics: showingLyrics,
                     showingQueue: showingQueue,
-                    routeSummary: playback.audioSnapshot.routeSummary,
+                    outputIndicator: outputIndicator(for: track),
                     style: style,
                     onTapLyrics: {
                         showingQueue = false
@@ -473,6 +484,10 @@ struct NowPlayingView: View {
                     onTapQueue: {
                         showingLyrics = false
                         showingQueue = true
+                    },
+                    onTapOutput: {
+                        playback.refreshAudioSnapshot()
+                        activeModalSheet = .audioPipeline(track)
                     }
                 )
                 .padding(.bottom, 8)
@@ -565,7 +580,7 @@ struct NowPlayingView: View {
                 NowPlayingBottomActionRow(
                     showingLyrics: showingLyrics,
                     showingQueue: showingQueue,
-                    routeSummary: playback.audioSnapshot.routeSummary,
+                    outputIndicator: outputIndicator(for: track),
                     style: style,
                     onTapLyrics: {
                         showingQueue = false
@@ -574,6 +589,10 @@ struct NowPlayingView: View {
                     onTapQueue: {
                         showingLyrics = false
                         showingQueue.toggle()
+                    },
+                    onTapOutput: {
+                        playback.refreshAudioSnapshot()
+                        activeModalSheet = .audioPipeline(track)
                     }
                 )
                 .padding(.horizontal, 18)
@@ -708,29 +727,41 @@ struct NowPlayingView: View {
         .accessibilityIdentifier("now_playing_origin_header")
     }
 
+    private func outputIndicator(for track: Track) -> AudioOutputIndicatorModel {
+        AudioOutputIndicatorModel.resolve(
+            track: track,
+            streamInfo: playback.activeStreamInfo,
+            snapshot: playback.audioSnapshot,
+            isLoadingStream: playback.isLoadingStream
+        )
+    }
+
     private func audioSpecButton(for track: Track) -> some View {
-        Button {
+        AudioSourceSpecPill(
+            model: outputIndicator(for: track),
+            isLightMode: style.isLightMode,
+            secondaryForeground: style.secondaryForeground
+        ) {
             playback.refreshAudioSnapshot()
             activeModalSheet = .audioPipeline(track)
-        } label: {
-            Text(pipelineSummary(for: track))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(style.secondaryForeground)
-                .lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("now_playing_audio_spec")
     }
 
     private func scrubberSection(track: Track) -> some View {
-        let activeIsLossless = track.format.isLossless || (playback.activeStreamInfo?.isLosslessStream == true)
-        let activeIsHiRes = track.isHiRes || (playback.activeStreamInfo?.isHiResStream == true)
+        let indicator = outputIndicator(for: track)
+        let activeIsLossless = indicator.tier == .hiResLossless || indicator.tier == .lossless
+        let activeIsHiRes = indicator.tier == .hiResLossless
         let badgeLabel: String = {
             if activeIsHiRes { return "Hi-Res Lossless" }
             if activeIsLossless { return "Lossless" }
             if playback.activeStreamInfo?.isHLS == true { return "HLS" }
-            return track.format.displayBadge
+            return indicator.sourceFormatLabel
         }()
+        let badgeTint = AudioOutputAccentPalette.color(
+            for: indicator.tier,
+            isLightMode: style.isLightMode,
+            fallback: style.secondaryForeground
+        )
         return VStack(spacing: 4) {
             ReChordThinSlider(
                 value: Binding(
@@ -752,12 +783,18 @@ struct NowPlayingView: View {
             HStack {
                 Text(TimeFormatting.mmss(displayedTime))
                 Spacer()
-                ReChordLosslessBadge(
-                    label: badgeLabel,
-                    systemImage: activeIsLossless ? "waveform" : (track.isOnline ? "dot.radiowaves.left.and.right" : "waveform"),
-                    isLossless: activeIsLossless,
-                    tint: style.secondaryForeground
-                )
+                Button {
+                    playback.refreshAudioSnapshot()
+                    activeModalSheet = .audioPipeline(track)
+                } label: {
+                    ReChordLosslessBadge(
+                        label: badgeLabel,
+                        systemImage: activeIsLossless ? "waveform" : (track.isOnline ? "dot.radiowaves.left.and.right" : "waveform"),
+                        isLossless: activeIsLossless,
+                        tint: badgeTint
+                    )
+                }
+                .buttonStyle(.plain)
                 Spacer()
                 Text("-\(TimeFormatting.mmss(max(0, playback.durationSeconds - displayedTime)))")
             }
@@ -830,13 +867,6 @@ struct NowPlayingView: View {
         }
     }
 
-    private func pipelineSummary(for track: Track) -> String {
-        if let stream = playback.activeStreamInfo {
-            return stream.displayQualityLine
-        }
-        return "\(track.qualitySummary) · \(playback.audioSnapshot.formattedSampleRate)"
-    }
-
     private func updatePalette(for track: Track?) async {
         guard let track else {
             meshPalette = .fallback
@@ -879,12 +909,45 @@ struct NowPlayingView: View {
 
 private struct AudioPipelineSheet: View {
     let track: Track
-    let streamInfo: ResolvedAudioStream?
-    let snapshot: AudioSessionSnapshot
+    let playback: PlaybackController
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let streamInfo = playback.activeStreamInfo
+        let snapshot = playback.audioSnapshot
+        let indicator = AudioOutputIndicatorModel.resolve(
+            track: track,
+            streamInfo: streamInfo,
+            snapshot: snapshot,
+            isLoadingStream: playback.isLoadingStream
+        )
+        let isLight = colorScheme == .light
+        let tierColor = AudioOutputAccentPalette.color(for: indicator.tier, isLightMode: isLight, fallback: .secondary)
+        let statusColor = AudioOutputAccentPalette.statusDotColor(for: indicator.rateStatus, isLightMode: isLight, fallback: .secondary)
+
         NavigationStack {
             List {
+                Section("Live Signal Path") {
+                    signalStepRow(
+                        icon: indicator.tier == .standard ? "dot.radiowaves.left.and.right" : "waveform",
+                        tint: tierColor,
+                        title: "\(indicator.sourceFormatLabel) · \(indicator.sourceSpecLabel)",
+                        subtitle: indicator.sourceOriginLabel
+                    )
+                    signalStepRow(
+                        icon: rateStatusIcon(indicator.rateStatus),
+                        tint: statusColor,
+                        title: indicator.rateStatus.detailDescription,
+                        subtitle: indicator.isFromDiskCache ? "Served from local disk cache" : (track.isOnline ? "Live network stream" : "Local file playback")
+                    )
+                    signalStepRow(
+                        icon: indicator.outputSymbolName,
+                        tint: .primary,
+                        title: indicator.outputRouteLabel,
+                        subtitle: indicator.outputSpecLabel
+                    )
+                }
+
                 Section(track.isOnline ? "Online Stream" : "Source File") {
                     if let streamInfo {
                         if streamInfo.isLosslessStream {
@@ -895,9 +958,11 @@ private struct AudioPipelineSheet: View {
                                 LabeledContent("Bit Depth", value: "\(depth)-bit")
                             }
                         } else {
-                            LabeledContent("Source", value: "YouTube Music (\(streamInfo.clientName))")
-                            LabeledContent("Transport", value: streamInfo.isHLS ? "HLS Manifest" : "Direct M4A/AAC")
+                            let originLabel = streamInfo.losslessOrigin ?? "YouTube Music (\(streamInfo.clientName))"
+                            LabeledContent("Source", value: originLabel)
+                            LabeledContent("Transport", value: streamInfo.isHLS ? "HLS Manifest" : "Direct \(indicator.sourceFormatLabel)")
                         }
+                        LabeledContent("Delivery", value: streamInfo.isFromDiskCache ? "Disk Cache" : "Live Stream")
                         if let kbps = streamInfo.bitrateKbps {
                             LabeledContent("Bitrate", value: "\(kbps) kbps")
                         }
@@ -931,7 +996,48 @@ private struct AudioPipelineSheet: View {
             }
             .navigationTitle("Audio Pipeline")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        playback.refreshAudioSnapshot()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("Refresh Audio Output")
+                }
+            }
         }
+    }
+
+    private func rateStatusIcon(_ status: AudioOutputRateStatus) -> String {
+        switch status {
+        case .nativeMatch:
+            return "checkmark.seal.fill"
+        case .resampled:
+            return "arrow.triangle.2.circlepath"
+        case .bluetoothWireless:
+            return "wave.3.right"
+        case .unavailable:
+            return "waveform.path.ecg"
+        }
+    }
+
+    private func signalStepRow(icon: String, tint: Color, title: String, subtitle: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 28, height: 28)
+                .background(tint.opacity(0.14), in: Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

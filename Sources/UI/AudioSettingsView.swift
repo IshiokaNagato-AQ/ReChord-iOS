@@ -61,6 +61,16 @@ struct AudioSettingsView: View {
                 }
 
                 Section("Active CoreAudio Output") {
+                    if let currentTrack = playback.currentTrack {
+                        let indicator = AudioOutputIndicatorModel.resolve(
+                            track: currentTrack,
+                            streamInfo: playback.activeStreamInfo,
+                            snapshot: playback.audioSnapshot,
+                            isLoadingStream: playback.isLoadingStream
+                        )
+                        LabeledContent("Active Stream", value: indicator.sourcePillText)
+                        LabeledContent("Signal Path", value: indicator.rateStatus.detailDescription)
+                    }
                     LabeledContent("Output Route", value: playback.audioSnapshot.routeSummary)
                     LabeledContent("Actual Sample Rate", value: playback.audioSnapshot.formattedSampleRate)
                     LabeledContent("Channels", value: playback.audioSnapshot.formattedChannels)

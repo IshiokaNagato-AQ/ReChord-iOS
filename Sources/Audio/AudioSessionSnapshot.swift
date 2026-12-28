@@ -77,6 +77,54 @@ public struct AudioSessionSnapshot: Equatable, Sendable {
         return "\(trimmedName) (\(portTypeDescription))"
     }
 
+    /// Concise output device label suitable for compact player pills (prefers port name over verbose type).
+    public var compactPortName: String {
+        let trimmedName = portName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            return trimmedName
+        }
+        return portTypeDescription
+    }
+
+    /// True when the active output route uses a Bluetooth wireless profile (lossy wireless transport).
+    public var isBluetoothOutput: Bool {
+        portTypeDescription.localizedCaseInsensitiveContains("Bluetooth")
+    }
+
+    /// True when the active output route is wired / high-bandwidth (USB DAC, wired headphones, Line Out, HDMI).
+    public var isWiredOrHighBandwidthOutput: Bool {
+        switch portTypeDescription {
+        case "USB Audio DAC", "Wired Headphones", "Line Out", "HDMI":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// SF Symbol name representing the active hardware output port.
+    public var outputSymbolName: String {
+        switch portTypeDescription {
+        case "USB Audio DAC":
+            return "cable.connector"
+        case "Wired Headphones":
+            return "headphones"
+        case "Bluetooth A2DP", "Bluetooth LE Audio", "Bluetooth HFP":
+            return "wave.3.right"
+        case "AirPlay":
+            return "airplayaudio"
+        case "Car Audio":
+            return "car.fill"
+        case "HDMI":
+            return "tv"
+        case "Line Out":
+            return "hifispeaker.fill"
+        case "Built-in Receiver":
+            return "iphone"
+        default:
+            return "speaker.wave.2.fill"
+        }
+    }
+
     /// Reads the live hardware output state from `AVAudioSession.sharedInstance()`.
     public static func captureCurrent(session: AVAudioSession = .sharedInstance()) -> AudioSessionSnapshot {
         let output = session.currentRoute.outputs.first

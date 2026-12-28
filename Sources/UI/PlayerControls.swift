@@ -589,10 +589,11 @@ private struct TransportPressScaleStyle: ButtonStyle {
 struct NowPlayingBottomActionRow: View {
     let showingLyrics: Bool
     let showingQueue: Bool
-    let routeSummary: String
+    let outputIndicator: AudioOutputIndicatorModel
     let style: NowPlayingThemeStyle
     let onTapLyrics: () -> Void
     let onTapQueue: () -> Void
+    let onTapOutput: () -> Void
 
     var body: some View {
         VStack(spacing: 6) {
@@ -627,10 +628,12 @@ struct NowPlayingBottomActionRow: View {
                 .accessibilityIdentifier("now_playing_queue_button")
             }
 
-            Text(routeSummary)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(style.secondaryForeground.opacity(0.82))
-                .lineLimit(1)
+            AudioOutputRoutePill(
+                model: outputIndicator,
+                isLightMode: style.isLightMode,
+                secondaryForeground: style.secondaryForeground,
+                onTap: onTapOutput
+            )
         }
     }
 }
