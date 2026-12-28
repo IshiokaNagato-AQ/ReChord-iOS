@@ -83,9 +83,9 @@ public final class LosslessStreamService: @unchecked Sendable {
         let dynProvider = dynamicResolversProvider
         lock.unlock()
 
-        let interactionCheck: @Sendable () -> Bool = allowInteractiveVerification
-            ? { MonochromeSessionStore.shared.isAwaitingInteractiveVerification }
-            : { false }
+        let interactionCheck: @Sendable () -> Bool = {
+            allowInteractiveVerification && MonochromeSessionStore.shared.isAwaitingInteractiveVerification
+        }
 
         let registry = FlacStreamRegistry(
             monochrome: mono,
