@@ -13,6 +13,8 @@ struct AudioSettingsView: View {
     @State private var appLog = AppLog.shared
     @State private var appearance = AppearanceSettings.shared
     @State private var ytAuth = YouTubeAuthStore.shared
+    @State private var audioQualityPrefs = AudioQualityPreferences.shared
+    @State private var losslessPrefs = LosslessPreferencesStore.shared
     @State private var showYouTubeLogin = false
     @State private var copiedLogs = false
     @State private var selectedLogCategory = "All"
@@ -39,9 +41,25 @@ struct AudioSettingsView: View {
         return "v\(version) (\(build))"
     }
 
+    private var qualitySourcesSummary: String {
+        if losslessPrefs.enableLossless {
+            return "FLAC \(losslessPrefs.flacQuality.shortBadge) · YT \(audioQualityPrefs.audioQuality.displayName)"
+        }
+        return "YouTube Music · \(audioQualityPrefs.audioQuality.displayName)"
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                Section("Streaming & Lossless") {
+                    NavigationLink {
+                        AudioQualitySourcesView()
+                    } label: {
+                        LabeledContent("Audio Quality & Sources", value: qualitySourcesSummary)
+                    }
+                    .accessibilityIdentifier("settings_audio_quality_sources")
+                }
+
                 Section("Active CoreAudio Output") {
                     LabeledContent("Output Route", value: playback.audioSnapshot.routeSummary)
                     LabeledContent("Actual Sample Rate", value: playback.audioSnapshot.formattedSampleRate)
