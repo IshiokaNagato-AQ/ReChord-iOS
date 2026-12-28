@@ -618,6 +618,45 @@ public final class PlaybackController {
 
     // MARK: - Online YouTube Music Playback (AVPlayer)
 
+    private func makeOnlineCachePredicate(
+        isOffline: Bool,
+        wantLossless: Bool,
+        flacQuality: FlacQuality,
+        ytQuality: AudioQuality,
+        isMetered: Bool
+    ) -> (@Sendable (AudioDiskCacheEntryIndex) -> Bool)? {
+        if isOffline {
+            return nil
+        }
+        return { @Sendable (entry: AudioDiskCacheEntryIndex) -> Bool in
+            if wantLossless {
+                return flacQuality.isCachedFlacEntryCompatible(entry)
+            }
+            return ytQuality.isCachedYouTubeEntryCompatible(
+                itag: entry.itag,
+                bitrateKbps: entry.bitrateKbps,
+                isMetered: isMetered
+            )
+        }
+    }
+
+    private func makeYouTubeCachePredicate(
+        isOffline: Bool,
+        ytQuality: AudioQuality,
+        isMetered: Bool
+    ) -> (@Sendable (AudioDiskCacheEntryIndex) -> Bool)? {
+        if isOffline {
+            return nil
+        }
+        return { @Sendable (entry: AudioDiskCacheEntryIndex) -> Bool in
+            ytQuality.isCachedYouTubeEntryCompatible(
+                itag: entry.itag,
+                bitrateKbps: entry.bitrateKbps,
+                isMetered: isMetered
+            )
+        }
+    }
+
     private func startOnlineTrack(
         track: Track,
         videoId: String,
@@ -650,18 +689,13 @@ public final class PlaybackController {
                 let fallbackDuration = track.durationSeconds > 0 ? track.durationSeconds : nil
                 let isOffline = netSnapshot.isOffline
                 let isMetered = netSnapshot.isMetered
-                let requestedFlacQuality = losslessPrefs.flacQuality
-
-                let onlinePreferredPredicate: (@Sendable (AudioDiskCacheEntryIndex) -> Bool)? = isOffline ? nil : { entry in
-                    if wantLossless {
-                        return requestedFlacQuality.isCachedFlacEntryCompatible(entry)
-                    }
-                    return ytQuality.isCachedYouTubeEntryCompatible(
-                        itag: entry.itag,
-                        bitrateKbps: entry.bitrateKbps,
-                        isMetered: isMetered
-                    )
-                }
+                let onlinePreferredPredicate = self.makeOnlineCachePredicate(
+                    isOffline: isOffline,
+                    wantLossless: wantLossless,
+                    flacQuality: losslessPrefs.flacQuality,
+                    ytQuality: ytQuality,
+                    isMetered: isMetered
+                )
 
                 // B8.3 + L2: Cache-first full-track lookup matches the requested quality tier while online,
                 // and falls back to any cached tier / opposite source when offline (airplane mode).
@@ -728,13 +762,11 @@ public final class PlaybackController {
                               let cachedYT = await self.audioDiskCache.latestFullyCachedEntry(
                                   source: AudioDiskCache.defaultSource,
                                   videoId: videoId,
-                                  matching: isOffline ? nil : { entry in
-                                      ytQuality.isCachedYouTubeEntryCompatible(
-                                          itag: entry.itag,
-                                          bitrateKbps: entry.bitrateKbps,
-                                          isMetered: isMetered
-                                      )
-                                  }
+                                  matching: self.makeYouTubeCachePredicate(
+                                      isOffline: isOffline,
+                                      ytQuality: ytQuality,
+                                      isMetered: isMetered
+                                  )
                               ) {
                         guard self.generation == expectedGen, !Task.isCancelled else { return }
                         AppLog.log(
