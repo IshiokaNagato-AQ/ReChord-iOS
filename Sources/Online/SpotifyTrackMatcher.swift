@@ -147,7 +147,8 @@ public final class SpotifyTrackMatcher: Sendable {
             sampleRateHz: best.sampleRateHz,
             bitrateKbps: best.bitrateKbps,
             artworkURLString: best.artworkURLString ?? reference.imageURLString,
-            youtubeVideoId: videoId
+            youtubeVideoId: videoId,
+            isrc: best.isrc ?? reference.isrc
         )
     }
 

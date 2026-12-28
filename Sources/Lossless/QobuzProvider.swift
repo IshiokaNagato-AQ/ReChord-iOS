@@ -527,7 +527,7 @@ public final class QobuzLoginClient: @unchecked Sendable {
 
 /// Direct Qobuz API lossless FLAC provider using the user's Keychain-stored credentials.
 public final class QobuzProvider: @unchecked Sendable {
-    public static let shared = QobuzProvider()
+    public static let shared = QobuzProvider(rateLimiter: .shared)
     public static let defaultOrigin = "https://www.qobuz.com"
     private static let userAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -546,17 +546,20 @@ public final class QobuzProvider: @unchecked Sendable {
     private let credentialStore: QobuzCredentialStore
     private let signer: QobuzSigner
     private let urlSession: URLSession
+    private let rateLimiter: AggregatorRateLimiter?
     public let baseURL: String
 
     public init(
         baseURL: String = defaultOrigin,
         credentialStore: QobuzCredentialStore = .shared,
         signer: QobuzSigner = QobuzSigner(),
-        urlSession: URLSession? = nil
+        urlSession: URLSession? = nil,
+        rateLimiter: AggregatorRateLimiter? = nil
     ) {
         self.baseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.credentialStore = credentialStore
         self.signer = signer
+        self.rateLimiter = rateLimiter
         if let urlSession {
             self.urlSession = urlSession
         } else {
@@ -573,8 +576,17 @@ public final class QobuzProvider: @unchecked Sendable {
             return nil
         }
 
+        if let rateLimiter {
+            let acquired = await rateLimiter.acquire(sourceId: AggregatorRateLimiter.qobuzSourceId)
+            if !acquired {
+                AppLog.log("Lossless", "Qobuz rate-limit cooldown active; skipping \"\(query.title)\"")
+                return nil
+            }
+        }
+
         do {
             guard let best = try await searchBestTrack(query: query, creds: creds) else {
+                await rateLimiter?.reportSuccess(sourceId: AggregatorRateLimiter.qobuzSourceId)
                 return nil
             }
             let fileOutcome = try await getFileUrl(
@@ -582,6 +594,7 @@ public final class QobuzProvider: @unchecked Sendable {
                 formatId: requestedQuality.rawValue,
                 creds: creds
             )
+            await rateLimiter?.reportSuccess(sourceId: AggregatorRateLimiter.qobuzSourceId)
             switch fileOutcome {
             case let .ok(url, codec, bitDepth, sampleRateHz):
                 let expiresAtMs = Self.parseEtspMs(from: url.absoluteString)
@@ -608,8 +621,15 @@ public final class QobuzProvider: @unchecked Sendable {
         } catch QobuzApiError.authFailed {
             credentialStore.markDead()
             return nil
+        } catch QobuzApiError.httpError(let code) where code == 429 {
+            await rateLimiter?.reportRateLimited(sourceId: AggregatorRateLimiter.qobuzSourceId)
+            AppLog.log("Lossless", "Qobuz rate limited (HTTP 429) for \"\(query.title)\"")
+            return nil
         } catch {
-            AppLog.log("Lossless", "Qobuz resolve error: \(error.localizedDescription)")
+            if !Task.isCancelled {
+                await rateLimiter?.reportFailure(sourceId: AggregatorRateLimiter.qobuzSourceId)
+                AppLog.log("Lossless", "Qobuz resolve error: \(error.localizedDescription)")
+            }
             return nil
         }
     }

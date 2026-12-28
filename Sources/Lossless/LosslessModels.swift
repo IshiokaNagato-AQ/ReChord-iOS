@@ -93,7 +93,7 @@ public struct TrackQuery: Equatable, Hashable, Sendable {
             artist: track.artist,
             title: track.title,
             album: cleanedAlbum,
-            isrc: nil,
+            isrc: track.isrc,
             durationMs: track.durationSeconds > 0 ? Int64((track.durationSeconds * 1000.0).rounded()) : nil,
             explicit: nil
         )

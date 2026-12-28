@@ -12,6 +12,7 @@ public struct SpotifyMatchedTrackEntry: Codable, Equatable, Sendable {
     public let album: String
     public let durationSeconds: Double
     public let artworkURLString: String?
+    public let isrc: String?
     public let cachedAt: Date
 
     public init(
@@ -22,6 +23,7 @@ public struct SpotifyMatchedTrackEntry: Codable, Equatable, Sendable {
         album: String = "YouTube Music",
         durationSeconds: Double = 0,
         artworkURLString: String? = nil,
+        isrc: String? = nil,
         cachedAt: Date = Date()
     ) {
         self.spotifyTrackId = spotifyTrackId
@@ -31,6 +33,7 @@ public struct SpotifyMatchedTrackEntry: Codable, Equatable, Sendable {
         self.album = album
         self.durationSeconds = durationSeconds
         self.artworkURLString = artworkURLString
+        self.isrc = isrc
         self.cachedAt = cachedAt
     }
 
@@ -44,7 +47,8 @@ public struct SpotifyMatchedTrackEntry: Codable, Equatable, Sendable {
             album: album.isEmpty ? (fallbackReference?.album ?? "YouTube Music") : album,
             durationSeconds: durationSeconds > 0 ? durationSeconds : (fallbackReference?.durationSeconds ?? 0),
             artworkURLString: artworkURLString ?? fallbackReference?.imageURLString,
-            youtubeVideoId: videoId
+            youtubeVideoId: videoId,
+            isrc: isrc ?? fallbackReference?.isrc
         )
     }
 }
@@ -167,6 +171,7 @@ public final class SpotifyMatchCache: @unchecked Sendable {
             album: track.album,
             durationSeconds: track.durationSeconds,
             artworkURLString: track.artworkURLString,
+            isrc: track.isrc,
             cachedAt: now
         ))
     }

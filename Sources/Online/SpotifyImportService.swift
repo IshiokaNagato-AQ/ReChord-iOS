@@ -10,6 +10,7 @@ public struct SpotifyTrackReference: Identifiable, Codable, Equatable, Hashable,
     public let album: String?
     public let durationSeconds: Double
     public let imageURLString: String?
+    public let isrc: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -17,7 +18,8 @@ public struct SpotifyTrackReference: Identifiable, Codable, Equatable, Hashable,
         artist: String,
         album: String? = nil,
         durationSeconds: Double = 0,
-        imageURLString: String? = nil
+        imageURLString: String? = nil,
+        isrc: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -25,6 +27,7 @@ public struct SpotifyTrackReference: Identifiable, Codable, Equatable, Hashable,
         self.album = album
         self.durationSeconds = durationSeconds
         self.imageURLString = imageURLString
+        self.isrc = isrc
     }
 
     public var imageURL: URL? {

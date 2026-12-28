@@ -114,6 +114,7 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
     public var artworkFileName: String?
     public var artworkURLString: String?
     public var youtubeVideoId: String?
+    public var isrc: String?
     public var replayGain: ReplayGainTags?
     public var gapless: GaplessMetadata
     public var embeddedLyrics: String?
@@ -142,6 +143,7 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
         artworkFileName: String? = nil,
         artworkURLString: String? = nil,
         youtubeVideoId: String? = nil,
+        isrc: String? = nil,
         replayGain: ReplayGainTags? = nil,
         gapless: GaplessMetadata = .none,
         embeddedLyrics: String? = nil,
@@ -169,6 +171,7 @@ public struct Track: Identifiable, Codable, Hashable, Sendable {
         self.artworkFileName = artworkFileName
         self.artworkURLString = artworkURLString
         self.youtubeVideoId = youtubeVideoId
+        self.isrc = isrc
         self.replayGain = replayGain
         self.gapless = gapless
         self.embeddedLyrics = embeddedLyrics

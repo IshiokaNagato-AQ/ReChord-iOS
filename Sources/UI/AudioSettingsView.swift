@@ -18,6 +18,10 @@ struct AudioSettingsView: View {
     @State private var showYouTubeLogin = false
     @State private var copiedLogs = false
     @State private var selectedLogCategory = "All"
+    @State private var cacheUsage: AudioDiskCacheUsage?
+    @State private var selectedCacheCapMB: Int = AudioDiskCache.shared.capMB
+    @State private var prefetchEnabled: Bool = StreamPrefetcher.isEnabled()
+    @State private var isClearingCache = false
     @Environment(\.rechordPalette) private var palette
 
     private var logCategories: [String] {
@@ -48,6 +52,36 @@ struct AudioSettingsView: View {
         return "YouTube Music · \(audioQualityPrefs.audioQuality.displayName)"
     }
 
+    private var formattedCacheUsageSummary: String {
+        guard let usage = cacheUsage else { return "Calculating…" }
+        if usage.totalBytes <= 0 && usage.entryCount == 0 {
+            return "Empty"
+        }
+        let sizeText = ByteCountFormatter.string(fromByteCount: usage.totalBytes, countStyle: .file)
+        let songCount = usage.fullyCachedCount
+        let songLabel = songCount == 1 ? "1 song" : "\(songCount) songs"
+        return "\(sizeText) · \(songLabel)"
+    }
+
+    private func formatCacheCapLabel(_ mb: Int) -> String {
+        if mb == AudioDiskCache.unlimitedCapMB { return "Unlimited" }
+        if mb <= 0 { return "Off" }
+        if mb >= 1024 && mb % 1024 == 0 {
+            return "\(mb / 1024) GB"
+        }
+        return "\(mb) MB"
+    }
+
+    private func refreshCacheUsage() {
+        Task {
+            let report = await AudioDiskCache.shared.usageReport()
+            await MainActor.run {
+                self.cacheUsage = report
+                self.selectedCacheCapMB = report.capMB
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -58,6 +92,69 @@ struct AudioSettingsView: View {
                         LabeledContent("Audio Quality & Sources", value: qualitySourcesSummary)
                     }
                     .accessibilityIdentifier("settings_audio_quality_sources")
+                }
+
+                Section {
+                    LabeledContent("Cached Audio", value: formattedCacheUsageSummary)
+                        .accessibilityIdentifier("settings_cache_usage")
+
+                    Picker("Song Cache Limit", selection: $selectedCacheCapMB) {
+                        ForEach(AudioDiskCache.supportedCapOptionsMB, id: \.self) { mb in
+                            Text(formatCacheCapLabel(mb)).tag(mb)
+                        }
+                    }
+                    .accessibilityIdentifier("settings_cache_cap_picker")
+                    .onChange(of: selectedCacheCapMB) { _, newCap in
+                        Task {
+                            await AudioDiskCache.shared.setCapMB(newCap)
+                            refreshCacheUsage()
+                        }
+                    }
+
+                    Toggle(isOn: $prefetchEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Prefetch Next Track")
+                            Text("Pre-resolves and caches the current & next track in the background for instant FLAC transitions.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings_prefetch_toggle")
+                    .onChange(of: prefetchEnabled) { _, newVal in
+                        StreamPrefetcher.setEnabled(newVal)
+                    }
+
+                    Button(role: .destructive) {
+                        guard !isClearingCache else { return }
+                        isClearingCache = true
+                        Task {
+                            await AudioDiskCache.shared.clearAll(preservingActive: true)
+                            StreamUrlCache.shared.clear()
+                            let report = await AudioDiskCache.shared.usageReport()
+                            await MainActor.run {
+                                self.cacheUsage = report
+                                self.isClearingCache = false
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Label(isClearingCache ? "Clearing Cache…" : "Clear Song Cache", systemImage: "trash")
+                            if isClearingCache {
+                                Spacer()
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(isClearingCache || ((cacheUsage?.totalBytes ?? 0) == 0 && (cacheUsage?.entryCount ?? 0) == 0))
+                    .accessibilityIdentifier("settings_clear_cache_button")
+                } header: {
+                    Text("Storage & Cache")
+                } footer: {
+                    Text("Cached tracks play instantly and work offline. Clearing cache preserves the track currently playing.")
+                }
+                .onAppear {
+                    prefetchEnabled = StreamPrefetcher.isEnabled()
+                    refreshCacheUsage()
                 }
 
                 Section("Active CoreAudio Output") {

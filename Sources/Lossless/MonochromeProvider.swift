@@ -670,7 +670,7 @@ public enum MonochromeResolveResult: Equatable, Sendable {
 
 /// Lossless FLAC provider backed by Monochrome Streamer and custom Relay servers.
 public final class MonochromeProvider: @unchecked Sendable {
-    public static let shared = MonochromeProvider()
+    public static let shared = MonochromeProvider(rateLimiter: .shared)
     public static let userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     public static let defaultTTLMs: Int64 = 30 * 60 * 1000
@@ -687,6 +687,7 @@ public final class MonochromeProvider: @unchecked Sendable {
     private let urlSession: URLSession
     private let nowProvider: @Sendable () -> Date
     private let rateLimitDelayOverrideNs: UInt64?
+    private let rateLimiter: AggregatorRateLimiter?
     private let cacheLock = NSLock()
     private var matchCache: [String: CatalogTrack] = [:]
     private var missCache: [String: Date] = [:]
@@ -696,12 +697,14 @@ public final class MonochromeProvider: @unchecked Sendable {
         sessionStore: MonochromeSessionStore = .shared,
         urlSession: URLSession? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
-        rateLimitDelayOverrideNs: UInt64? = nil
+        rateLimitDelayOverrideNs: UInt64? = nil,
+        rateLimiter: AggregatorRateLimiter? = nil
     ) {
         self.serverStore = serverStore
         self.sessionStore = sessionStore
         self.nowProvider = now
         self.rateLimitDelayOverrideNs = rateLimitDelayOverrideNs
+        self.rateLimiter = rateLimiter
         if let urlSession {
             self.urlSession = urlSession
         } else {
@@ -713,8 +716,12 @@ public final class MonochromeProvider: @unchecked Sendable {
         }
     }
 
-    public func resolveStream(query: TrackQuery, requestedQuality: FlacQuality) async -> FlacStreamUrl? {
-        let result = await resolve(query: query)
+    public func resolveStream(
+        query: TrackQuery,
+        requestedQuality: FlacQuality,
+        allowInteractiveVerification: Bool = true
+    ) async -> FlacStreamUrl? {
+        let result = await resolve(query: query, allowInteractiveVerification: allowInteractiveVerification)
         switch result {
         case let .found(url, headers, flacInfo, _, serverName):
             let expiresAtMs = Int64(nowProvider().timeIntervalSince1970 * 1000) + Self.defaultTTLMs
@@ -736,12 +743,19 @@ public final class MonochromeProvider: @unchecked Sendable {
         }
     }
 
-    public func resolve(query: TrackQuery) async -> MonochromeResolveResult {
+    public func resolve(
+        query: TrackQuery,
+        allowInteractiveVerification: Bool = true
+    ) async -> MonochromeResolveResult {
         let servers = serverStore.usableServers()
         var lastResult: MonochromeResolveResult = .notFound("Not on Monochrome")
         for server in servers {
             if Task.isCancelled { return .unavailable("Cancelled") }
-            let result = await resolve(on: server, query: query)
+            let result = await resolve(
+                on: server,
+                query: query,
+                allowInteractiveVerification: allowInteractiveVerification
+            )
             if case .found = result {
                 return result
             }
@@ -750,7 +764,11 @@ public final class MonochromeProvider: @unchecked Sendable {
         return lastResult
     }
 
-    private func resolve(on server: MonochromeServer, query: TrackQuery) async -> MonochromeResolveResult {
+    private func resolve(
+        on server: MonochromeServer,
+        query: TrackQuery,
+        allowInteractiveVerification: Bool
+    ) async -> MonochromeResolveResult {
         let cacheKey = "\(server.url)|\(query.title)|\(query.artist)"
         cacheLock.lock()
         let cachedMiss = missCache[cacheKey]
@@ -762,7 +780,11 @@ public final class MonochromeProvider: @unchecked Sendable {
         }
 
         if let cachedMatch {
-            switch await openAndProbe(server: server, trackId: cachedMatch.id) {
+            switch await openAndProbe(
+                server: server,
+                trackId: cachedMatch.id,
+                allowInteractiveVerification: allowInteractiveVerification
+            ) {
             case .opened(let opened):
                 if let flacInfo = FlacStreamInfo.parse(opened.head) {
                     return .found(
@@ -789,11 +811,19 @@ public final class MonochromeProvider: @unchecked Sendable {
             return .unavailable("Invalid search URL")
         }
 
+        if let rateLimiter {
+            let acquired = await rateLimiter.acquire(sourceId: AggregatorRateLimiter.monochromeSourceId)
+            if !acquired {
+                return .unavailable("\(server.name) rate-limit cooldown active")
+            }
+        }
+
         let data: Data
         let http: HTTPURLResponse
         do {
             let (d, resp) = try await urlSession.data(for: searchRequest)
             guard let h = resp as? HTTPURLResponse else {
+                await rateLimiter?.reportFailure(sourceId: AggregatorRateLimiter.monochromeSourceId)
                 serverStore.markDown(url: server.url, reason: "Unreadable response")
                 return .unavailable("\(server.name) returned an unreadable response")
             }
@@ -803,19 +833,26 @@ public final class MonochromeProvider: @unchecked Sendable {
             if Self.isCancellationError(error) {
                 return .unavailable("Cancelled")
             }
+            await rateLimiter?.reportFailure(sourceId: AggregatorRateLimiter.monochromeSourceId)
             serverStore.markDown(url: server.url, reason: error.localizedDescription)
             return .unavailable("\(server.name) unreachable")
         }
 
         if http.statusCode == 429 {
             let delayNs = retryAfterDelayNs(from: http, defaultSeconds: 2, maxSeconds: 10)
+            await rateLimiter?.reportRateLimited(
+                sourceId: AggregatorRateLimiter.monochromeSourceId,
+                retryAfterMs: Int64(delayNs / 1_000_000)
+            )
             try? await Task.sleep(nanoseconds: delayNs)
             return .unavailable("\(server.name) rate limited (429)")
         }
         guard (200..<300).contains(http.statusCode) else {
+            await rateLimiter?.reportFailure(sourceId: AggregatorRateLimiter.monochromeSourceId)
             serverStore.markDown(url: server.url, reason: "HTTP \(http.statusCode)")
             return .unavailable("\(server.name) answered HTTP \(http.statusCode)")
         }
+        await rateLimiter?.reportSuccess(sourceId: AggregatorRateLimiter.monochromeSourceId)
         serverStore.clearDown(url: server.url)
 
         let candidates = parseSearchTracks(kind: server.kind, data: data)
@@ -827,7 +864,11 @@ public final class MonochromeProvider: @unchecked Sendable {
 
         for candidate in ranked.prefix(Self.maxCandidatesToProbe) {
             if Task.isCancelled { return .unavailable("Cancelled") }
-            switch await openAndProbe(server: server, trackId: candidate.track.id) {
+            switch await openAndProbe(
+                server: server,
+                trackId: candidate.track.id,
+                allowInteractiveVerification: allowInteractiveVerification
+            ) {
             case .opened(let opened):
                 guard let flacInfo = FlacStreamInfo.parse(opened.head) else {
                     continue
@@ -916,10 +957,18 @@ public final class MonochromeProvider: @unchecked Sendable {
         return (head, http, resp.url)
     }
 
-    private func openAndProbe(server: MonochromeServer, trackId: String) async -> ProbeOutcome {
+    private func openAndProbe(
+        server: MonochromeServer,
+        trackId: String,
+        allowInteractiveVerification: Bool
+    ) async -> ProbeOutcome {
         switch server.kind {
         case .streamer:
-            return await openStreamer(server: server, trackId: trackId)
+            return await openStreamer(
+                server: server,
+                trackId: trackId,
+                allowInteractiveVerification: allowInteractiveVerification
+            )
         case .relay:
             let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
             guard let probeURL = URL(string: "\(server.url)/s/\(encodedId)?q=flac") else { return .unavailable }
@@ -962,7 +1011,11 @@ public final class MonochromeProvider: @unchecked Sendable {
         }
     }
 
-    private func openStreamer(server: MonochromeServer, trackId: String) async -> ProbeOutcome {
+    private func openStreamer(
+        server: MonochromeServer,
+        trackId: String,
+        allowInteractiveVerification: Bool
+    ) async -> ProbeOutcome {
         let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
         let baseString = "\(server.url)/track/\(encodedId)"
         let needsSession = sessionStore.needsSession(for: server.url)
@@ -988,12 +1041,14 @@ public final class MonochromeProvider: @unchecked Sendable {
                 if http.statusCode == 401 && needsSession {
                     sessionStore.clearSession()
                     sessionStore.markSessionRequired()
-                    if attempt == 0 {
+                    if attempt == 0 && allowInteractiveVerification {
                         AppLog.log("Lossless", "Monochrome requires session verification (HTTP 401); requesting interactive check")
                         let verified = await sessionStore.requestInteractiveVerificationIfEligible()
                         if verified {
                             continue
                         }
+                    } else if attempt == 0 {
+                        AppLog.log("Lossless", "Monochrome requires session verification (HTTP 401); skipping prompt during background prefetch")
                     } else {
                         AppLog.log("Lossless", "Monochrome session verification rejected after retry (HTTP 401)")
                     }
