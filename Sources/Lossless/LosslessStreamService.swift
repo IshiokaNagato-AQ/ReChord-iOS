@@ -6,7 +6,17 @@ import Foundation
 /// High-level coordinator that resolves lossless FLAC streams across all enabled providers
 /// according to `LosslessPreferencesSnapshot`.
 public final class LosslessStreamService: @unchecked Sendable {
-    public static let shared = LosslessStreamService()
+    public static let shared = LosslessStreamService(
+        monochrome: { query, quality in
+            await MonochromeProvider.shared.resolveStream(query: query, requestedQuality: quality)
+        },
+        qobuz: { query, quality in
+            await QobuzProvider.shared.resolveStream(query: query, requestedQuality: quality)
+        },
+        dynamicResolvers: {
+            BitChordAddonStore.shared.dynamicResolvers()
+        }
+    )
 
     private let lock = NSLock()
     private var monochromeResolver: FlacProviderResolver?
