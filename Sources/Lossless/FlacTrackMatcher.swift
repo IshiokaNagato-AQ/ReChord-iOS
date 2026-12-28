@@ -61,7 +61,8 @@ public enum FlacTrackMatcher {
         options: []
     )
     private static let topicSuffixRegex = try! NSRegularExpression(pattern: #"\s*-\s*topic$"#, options: [])
-    private static let nonWordSplitRegex = try! NSRegularExpression(pattern: #"[^\p{L}\p{N}]+"#, options: [])
+    /// Keep Unicode symbols (`\p{S}`) alongside letters & numbers so stylized artists like "¥$" or "$NOT" tokenize cleanly.
+    private static let nonWordSplitRegex = try! NSRegularExpression(pattern: #"[^\p{L}\p{N}\p{S}]+"#, options: [])
     private static let stopWords: Set<String> = ["the", "and", "a", "an"]
 
     public static func best(query: TrackQuery, candidates: [CatalogTrack]) -> Scored? {
