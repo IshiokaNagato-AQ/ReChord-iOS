@@ -8,6 +8,7 @@ on:
       - ui-parity
       - backend-fixes
       - feat/cache-and-download-implementation
+      - lossless-flac
   workflow_dispatch:
 
 concurrency:

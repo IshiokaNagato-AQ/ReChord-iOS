@@ -346,13 +346,17 @@ public enum SpotifyAPIParsers {
             .compactMap { $0["url"] as? String }
             .first
         let durationMs = (dict["duration_ms"] as? Double) ?? Double(dict["duration_ms"] as? Int ?? 0)
+        let rawIsrc = ((dict["external_ids"] as? [String: Any])?["isrc"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let isrc = (rawIsrc?.isEmpty == false) ? rawIsrc : nil
         return SpotifyTrackReference(
             id: "spotify-\(id)",
             title: title,
             artist: artists.joined(separator: ", "),
             album: albumName,
             durationSeconds: durationMs / 1000.0,
-            imageURLString: imageURL
+            imageURLString: imageURL,
+            isrc: isrc
         )
     }
 

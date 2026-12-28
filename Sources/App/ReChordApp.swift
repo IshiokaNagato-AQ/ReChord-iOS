@@ -9,6 +9,7 @@ struct ReChordApp: App {
     @State private var appearance = AppearanceSettings.shared
 
     init() {
+        NetworkPathMonitor.shared.start()
         AppDiagnosticsMonitor.shared.start()
     }
 

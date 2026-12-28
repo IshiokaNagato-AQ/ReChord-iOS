@@ -71,19 +71,25 @@ public struct AudioCacheStreamMetadata: Codable, Equatable, Sendable {
     public let sampleRateHz: Int?
     public let durationSeconds: Double?
     public let clientName: String?
+    public let bitDepth: Int?
+    public let losslessOrigin: String?
 
     public init(
         mimeType: String,
         bitrateKbps: Int? = nil,
         sampleRateHz: Int? = nil,
         durationSeconds: Double? = nil,
-        clientName: String? = nil
+        clientName: String? = nil,
+        bitDepth: Int? = nil,
+        losslessOrigin: String? = nil
     ) {
         self.mimeType = mimeType
         self.bitrateKbps = bitrateKbps
         self.sampleRateHz = sampleRateHz
         self.durationSeconds = durationSeconds
         self.clientName = clientName
+        self.bitDepth = bitDepth
+        self.losslessOrigin = losslessOrigin
     }
 }
 
@@ -105,6 +111,8 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
     public let sampleRateHz: Int?
     public let durationSeconds: Double?
     public let clientName: String?
+    public let bitDepth: Int?
+    public let losslessOrigin: String?
 
     public var cachedBytes: Int64 {
         ranges.reduce(0) { $0 + $1.length }
@@ -128,7 +136,9 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
         bitrateKbps: Int? = nil,
         sampleRateHz: Int? = nil,
         durationSeconds: Double? = nil,
-        clientName: String? = nil
+        clientName: String? = nil,
+        bitDepth: Int? = nil,
+        losslessOrigin: String? = nil
     ) {
         self.version = version
         self.key = key
@@ -144,6 +154,8 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
         self.sampleRateHz = sampleRateHz
         self.durationSeconds = durationSeconds
         self.clientName = clientName
+        self.bitDepth = bitDepth
+        self.losslessOrigin = losslessOrigin
     }
 }
 
@@ -190,6 +202,8 @@ public final class AudioDiskCache: @unchecked Sendable {
     public static let unlimitedCapMB = -1
     public static let supportedCapOptionsMB: [Int] = [0, 128, 256, 512, 1024, 2048, 4096, 8192, -1]
     public static let defaultSource = "yt"
+    public static let flacSource = "flac"
+    public static let addonSource = "addon"
 
     private static let bytesPerMB: Int64 = 1024 * 1024
     private static let headerProbeLength = 12
@@ -197,6 +211,9 @@ public final class AudioDiskCache: @unchecked Sendable {
     private static let ebmlMagic: [UInt8] = [0x1A, 0x45, 0xDF, 0xA3]
     private static let oggsMagic: [UInt8] = [0x4F, 0x67, 0x67, 0x53] // "OggS"
     private static let flacMagic: [UInt8] = [0x66, 0x4C, 0x61, 0x43] // "fLaC"
+    private static let id3Magic: [UInt8] = [0x49, 0x44, 0x33] // "ID3"
+    private static let riffMagic: [UInt8] = [0x52, 0x49, 0x46, 0x46] // "RIFF"
+    private static let formMagic: [UInt8] = [0x46, 0x4F, 0x52, 0x4D] // "FORM"
 
     private let directory: URL
     private let userDefaults: UserDefaults
@@ -275,6 +292,17 @@ public final class AudioDiskCache: @unchecked Sendable {
         if baseMime.contains("flac") {
             return bytes.count >= 4 && Array(bytes[0..<4]) == flacMagic
         }
+        if baseMime.contains("mpeg") || baseMime.contains("mp3") {
+            guard bytes.count >= 3 else { return false }
+            if Array(bytes[0..<3]) == id3Magic { return true }
+            return bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0
+        }
+        if baseMime.contains("wav") {
+            return bytes.count >= 4 && Array(bytes[0..<4]) == riffMagic
+        }
+        if baseMime.contains("aiff") || baseMime.contains("aif") {
+            return bytes.count >= 4 && Array(bytes[0..<4]) == formMagic
+        }
         // Default / MP4 / M4A: ISO BMFF `ftyp` box has 4-byte big-endian size followed by "ftyp".
         guard bytes.count >= 8 else { return false }
         let boxSize = (UInt32(bytes[0]) << 24)
@@ -291,7 +319,10 @@ public final class AudioDiskCache: @unchecked Sendable {
             .split(separator: ";", maxSplits: 1)
             .first
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
-        if baseMime.contains("webm") || baseMime.contains("ogg") || baseMime.contains("flac") {
+        if baseMime.contains("mpeg") || baseMime.contains("mp3") {
+            return 3
+        }
+        if baseMime.contains("webm") || baseMime.contains("ogg") || baseMime.contains("flac") || baseMime.contains("wav") || baseMime.contains("aif") {
             return 4
         }
         return 8
@@ -440,15 +471,23 @@ public final class AudioDiskCache: @unchecked Sendable {
         }
     }
 
-    /// Returns the most recently accessed, header-validated, 100%-cached entry for `(source, videoId)`.
+    /// Returns the most recently accessed, header-validated, 100%-cached entry for `(source, videoId)`,
+    /// optionally filtered by `matching` (e.g., quality tier compatibility while online).
     /// Used for zero-network / airplane-mode replay.
     public func latestFullyCachedEntry(
         source: String = defaultSource,
-        videoId: String
+        videoId: String,
+        matching predicate: (@Sendable (AudioDiskCacheEntryIndex) -> Bool)? = nil
     ) async -> AudioDiskCacheEntryIndex? {
         await withCheckedContinuation { continuation in
             queue.async {
-                continuation.resume(returning: self.latestFullyCachedEntryLocked(source: source, videoId: videoId))
+                continuation.resume(
+                    returning: self.latestFullyCachedEntryLocked(
+                        source: source,
+                        videoId: videoId,
+                        matching: predicate
+                    )
+                )
             }
         }
     }
@@ -507,9 +546,12 @@ public final class AudioDiskCache: @unchecked Sendable {
 
     public func latestFullyCachedEntrySync(
         source: String = defaultSource,
-        videoId: String
+        videoId: String,
+        matching predicate: (@Sendable (AudioDiskCacheEntryIndex) -> Bool)? = nil
     ) -> AudioDiskCacheEntryIndex? {
-        queue.sync { latestFullyCachedEntryLocked(source: source, videoId: videoId) }
+        queue.sync {
+            latestFullyCachedEntryLocked(source: source, videoId: videoId, matching: predicate)
+        }
     }
 
     public func usageReportSync() -> AudioDiskCacheUsage {
@@ -729,7 +771,9 @@ public final class AudioDiskCache: @unchecked Sendable {
                 bitrateKbps: metadata.bitrateKbps,
                 sampleRateHz: metadata.sampleRateHz,
                 durationSeconds: metadata.durationSeconds,
-                clientName: metadata.clientName
+                clientName: metadata.clientName,
+                bitDepth: metadata.bitDepth,
+                losslessOrigin: metadata.losslessOrigin
             )
         }
 
@@ -766,13 +810,22 @@ public final class AudioDiskCache: @unchecked Sendable {
         return true
     }
 
-    private func latestFullyCachedEntryLocked(source: String, videoId: String) -> AudioDiskCacheEntryIndex? {
+    private func latestFullyCachedEntryLocked(
+        source: String,
+        videoId: String,
+        matching predicate: ((AudioDiskCacheEntryIndex) -> Bool)? = nil
+    ) -> AudioDiskCacheEntryIndex? {
         let cleanSource = Self.sanitizeKeyComponent(source)
         let cleanVideoId = Self.sanitizeKeyComponent(videoId)
         guard !cleanSource.isEmpty, !cleanVideoId.isEmpty else { return nil }
 
         let candidates = entriesByKey.values
-            .filter { $0.source == cleanSource && $0.videoId == cleanVideoId && $0.isFullyCached }
+            .filter { entry in
+                entry.source == cleanSource
+                    && entry.videoId == cleanVideoId
+                    && entry.isFullyCached
+                    && (predicate?(entry) ?? true)
+            }
             .sorted { lhs, rhs in
                 if lhs.lastAccessedAt != rhs.lastAccessedAt {
                     return lhs.lastAccessedAt > rhs.lastAccessedAt

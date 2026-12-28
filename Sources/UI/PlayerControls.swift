@@ -43,14 +43,22 @@ public enum NowPlayingArtworkSwipeAction: Equatable, Sendable {
 
 /// Resolves the `"Playing from <Source>"` caption shown under the top grabber.
 public enum NowPlayingOriginCaption {
+    private static func sanitized(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
     public static func resolve(activeSourceName: String?, track: Track?) -> String {
-        if let explicit = activeSourceName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty {
+        if let explicit = sanitized(activeSourceName) {
             return "Playing from \(explicit)"
         }
         if let track {
-            let album = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !album.isEmpty && album.lowercased() != "unknown album" {
+            if let album = sanitized(track.album), album.lowercased() != "unknown album" {
                 return "Playing from \(album)"
             }
             return track.isOnline ? "Playing from YouTube Music" : "Playing from Library"
@@ -264,6 +272,11 @@ struct ArtworkMeshBackdropView: View {
 // MARK: - Marquee Text
 
 /// Smooth horizontal marquee for overflowing track titles & artists (respects `Reduce Animation`).
+///
+/// Layout safety: the layout-determining base view is always a single-line `Text` constrained by
+/// its parent width (never `fixedSize(horizontal: true)`). Natural single-line width measurement
+/// and the animated scrolling copy live inside `.background` / `.overlay` so long titles or
+/// multi-artist credits can never push `NowPlayingView` wider than the viewport.
 struct ReChordMarqueeText: View {
     let text: String
     let font: Font
@@ -276,6 +289,12 @@ struct ReChordMarqueeText: View {
     @State private var textWidth: CGFloat = 0
     @State private var animate = false
 
+    private struct AnimationKey: Equatable {
+        let text: String
+        let shouldScroll: Bool
+        let travelPoints: Int
+    }
+
     private var disableMotion: Bool {
         reduceAnimation || systemReduceMotion
     }
@@ -284,68 +303,82 @@ struct ReChordMarqueeText: View {
         !disableMotion && textWidth > containerWidth + 4 && containerWidth > 0
     }
 
-    var body: some View {
-        ZStack(alignment: .leading) {
-            // Measure natural single-line width
-            Text(text)
-                .font(font)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { textWidth = geo.size.width }
-                            .onChange(of: text) { _, _ in
-                                textWidth = geo.size.width
-                                restartAnimation()
-                            }
-                            .onChange(of: geo.size.width) { _, newW in
-                                textWidth = newW
-                                restartAnimation()
-                            }
-                    }
-                )
-                .hidden()
+    private var travelDistance: CGFloat {
+        max(0, textWidth - containerWidth + 24)
+    }
 
-            if shouldScroll {
-                let travel = textWidth - containerWidth + 24
-                let duration = max(4.5, Double(travel) / 28.0)
-                Text(text)
-                    .font(font)
-                    .foregroundStyle(color)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .offset(x: animate ? -travel : 0)
-                    .animation(
-                        .linear(duration: duration).delay(1.8).repeatForever(autoreverses: true),
-                        value: animate
-                    )
-                    .onAppear { restartAnimation() }
-            } else {
-                Text(text)
-                    .font(font)
-                    .foregroundStyle(color)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .clipped()
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { containerWidth = geo.size.width }
-                    .onChange(of: geo.size.width) { _, newW in containerWidth = newW }
-            }
+    private var animationKey: AnimationKey {
+        AnimationKey(
+            text: text,
+            shouldScroll: shouldScroll,
+            travelPoints: Int(travelDistance.rounded())
         )
     }
 
-    private func restartAnimation() {
-        animate = false
-        guard shouldScroll else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            animate = true
-        }
+    var body: some View {
+        Text(text)
+            .font(font)
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .opacity(shouldScroll ? 0 : 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { containerWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, newW in containerWidth = newW }
+                }
+            }
+            .background(alignment: .leading) {
+                // Measure natural single-line width without ever influencing parent layout width.
+                Text(text)
+                    .font(font)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { textWidth = geo.size.width }
+                                .onChange(of: geo.size.width) { _, newW in textWidth = newW }
+                        }
+                    }
+                    .hidden()
+                    .accessibilityHidden(true)
+            }
+            .overlay(alignment: .leading) {
+                if shouldScroll {
+                    let travel = travelDistance
+                    let duration = max(4.5, Double(travel) / 28.0)
+                    Text(text)
+                        .font(font)
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .offset(x: animate ? -travel : 0)
+                        .animation(
+                            animate
+                                ? .linear(duration: duration).delay(1.8).repeatForever(autoreverses: true)
+                                : nil,
+                            value: animate
+                        )
+                        .accessibilityHidden(true)
+                }
+            }
+            .clipped()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text)
+            .task(id: animationKey) {
+                var resetTx = Transaction()
+                resetTx.disablesAnimations = true
+                withTransaction(resetTx) {
+                    animate = false
+                }
+                guard shouldScroll else { return }
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, shouldScroll else { return }
+                animate = true
+            }
     }
 }
 
@@ -589,10 +622,11 @@ private struct TransportPressScaleStyle: ButtonStyle {
 struct NowPlayingBottomActionRow: View {
     let showingLyrics: Bool
     let showingQueue: Bool
-    let routeSummary: String
+    let outputIndicator: AudioOutputIndicatorModel
     let style: NowPlayingThemeStyle
     let onTapLyrics: () -> Void
     let onTapQueue: () -> Void
+    let onTapOutput: () -> Void
 
     var body: some View {
         VStack(spacing: 6) {
@@ -627,10 +661,12 @@ struct NowPlayingBottomActionRow: View {
                 .accessibilityIdentifier("now_playing_queue_button")
             }
 
-            Text(routeSummary)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(style.secondaryForeground.opacity(0.82))
-                .lineLimit(1)
+            AudioOutputRoutePill(
+                model: outputIndicator,
+                isLightMode: style.isLightMode,
+                secondaryForeground: style.secondaryForeground,
+                onTap: onTapOutput
+            )
         }
     }
 }

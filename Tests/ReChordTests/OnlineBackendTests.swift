@@ -123,6 +123,29 @@ final class OnlineBackendTests: XCTestCase {
         XCTAssertTrue(tracks[0].isOnline)
     }
 
+    func testYouTubeMusicMultiArtistRunsPreserveCoArtistsAndDoNotLeakCommaAsAlbum() throws {
+        let multiArtist = YouTubeMusicClient.parseMetadataRuns([
+            "Yu-Peng Chen", ", ", "HOYO-MiX", " • ", "Daybreak (OST)", " • ", "3:45",
+        ])
+        XCTAssertEqual(multiArtist.artist, "Yu-Peng Chen, HOYO-MiX")
+        XCTAssertEqual(multiArtist.album, "Daybreak (OST)")
+        XCTAssertEqual(multiArtist.durationSeconds, 225, accuracy: 0.01)
+
+        let multiArtistNoAlbum = YouTubeMusicClient.parseMetadataRuns([
+            "Song", " • ", "Yu-Peng Chen", ", ", "Silver Palace", " • ", "1.2M plays", " • ", "4:02",
+        ])
+        XCTAssertEqual(multiArtistNoAlbum.artist, "Yu-Peng Chen, Silver Palace")
+        XCTAssertEqual(multiArtistNoAlbum.album, "YouTube Music")
+        XCTAssertEqual(multiArtistNoAlbum.durationSeconds, 242, accuracy: 0.01)
+
+        let strayPunctuation = YouTubeMusicClient.parseMetadataRuns([
+            "Yu-Peng Chen", " • ", ",", " • ", "3:10",
+        ])
+        XCTAssertEqual(strayPunctuation.artist, "Yu-Peng Chen")
+        XCTAssertEqual(strayPunctuation.album, "YouTube Music")
+        XCTAssertEqual(strayPunctuation.durationSeconds, 190, accuracy: 0.01)
+    }
+
     func testSpotifyURLParsing() {
         XCTAssertEqual(
             SpotifyImportService.parseSpotifyURL("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"),

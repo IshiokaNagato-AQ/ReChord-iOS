@@ -24,6 +24,10 @@ public struct ResolvedAudioStream: Equatable, Sendable {
     public let clientName: String
     public let isHLS: Bool
     public let durationSeconds: Double?
+    public let bitDepth: Int?
+    public let losslessOrigin: String?
+    public let cacheSource: String
+    public let cacheFormatId: Int?
 
     public init(
         url: URL,
@@ -33,7 +37,11 @@ public struct ResolvedAudioStream: Equatable, Sendable {
         sampleRateHz: Int?,
         clientName: String,
         isHLS: Bool,
-        durationSeconds: Double? = nil
+        durationSeconds: Double? = nil,
+        bitDepth: Int? = nil,
+        losslessOrigin: String? = nil,
+        cacheSource: String = AudioDiskCache.defaultSource,
+        cacheFormatId: Int? = nil
     ) {
         self.url = url
         self.headers = headers
@@ -43,6 +51,76 @@ public struct ResolvedAudioStream: Equatable, Sendable {
         self.clientName = clientName
         self.isHLS = isHLS
         self.durationSeconds = durationSeconds
+        self.bitDepth = bitDepth
+        self.losslessOrigin = losslessOrigin
+        self.cacheSource = cacheSource
+        self.cacheFormatId = cacheFormatId
+    }
+
+    public var isFLAC: Bool {
+        mimeType.lowercased().contains("flac")
+    }
+
+    public var isFromDiskCache: Bool {
+        url.host?.lowercased() == "cache.rechord.local"
+    }
+
+    public var isLosslessStream: Bool {
+        let lower = mimeType.lowercased()
+        return isFLAC || lower.contains("alac") || lower.contains("wav") || lower.contains("aiff")
+    }
+
+    public var isHiResStream: Bool {
+        guard isLosslessStream else { return false }
+        return (bitDepth ?? 0) > 16 || (sampleRateHz ?? 0) > 48_000
+    }
+
+    public var displayQualityLine: String {
+        let lower = mimeType.lowercased()
+        if isLosslessStream {
+            let tag: String
+            if isFLAC {
+                tag = isHiResStream ? "Hi-Res FLAC" : "FLAC"
+            } else if lower.contains("alac") {
+                tag = isHiResStream ? "Hi-Res ALAC" : "ALAC"
+            } else if lower.contains("wav") {
+                tag = "WAV"
+            } else {
+                tag = "AIFF"
+            }
+            var specParts: [String] = []
+            if let bitDepth, bitDepth > 0 {
+                specParts.append("\(bitDepth)-bit")
+            }
+            if let sampleRateHz, sampleRateHz > 0 {
+                specParts.append(AudioSessionSnapshot.formatSampleRateHz(Double(sampleRateHz)))
+            }
+            var parts = [tag]
+            if !specParts.isEmpty {
+                parts.append(specParts.joined(separator: " / "))
+            }
+            if let origin = losslessOrigin, !origin.isEmpty {
+                parts.append(origin)
+            } else {
+                parts.append("Stereo")
+            }
+            return parts.joined(separator: " · ")
+        }
+
+        let formatTag: String = {
+            if isHLS { return "HLS" }
+            if lower.contains("mpeg") || lower.contains("mp3") { return "MP3" }
+            return "AAC"
+        }()
+        var parts = [formatTag]
+        if let kbps = bitrateKbps { parts.append("\(kbps) kbps") }
+        if let sr = sampleRateHz { parts.append(AudioSessionSnapshot.formatSampleRateHz(Double(sr))) }
+        if let origin = losslessOrigin, !origin.isEmpty {
+            parts.append(origin)
+        } else {
+            parts.append("Stereo")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -692,13 +770,20 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     /// Resolves a direct iOS-playable audio stream (`audio/mp4` AAC or HLS) for `videoId`.
     /// Every candidate is probed from this device before being accepted.
-    public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
+    public func resolveAudioStream(
+        videoId: String,
+        audioQuality: AudioQuality? = nil,
+        isMetered: Bool? = nil
+    ) async throws -> ResolvedAudioStream {
         try Task.checkCancellation()
         var lastReason = "no client succeeded"
         let backend = backendSnapshot()
         let ytCreds = YouTubeAuthStore.currentCredentials()
         let ytAuthSummary = ytCreds?.authSchemeSummary ?? "off"
-        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backend.baseURL != nil), ytAuth=\(ytAuthSummary), loginInfo=\(ytCreds?.hasLoginInfo ?? false))")
+        let requestedQuality = audioQuality ?? AudioQualityPreferences.currentAudioQuality()
+        let networkMetered = isMetered ?? NetworkPathMonitor.shared.isMetered
+        let effectiveQuality = requestedQuality.effective(isMetered: networkMetered)
+        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) quality=\(requestedQuality.rawValue)->\(effectiveQuality.rawValue) metered=\(networkMetered) with \(Self.streamClients.count) clients (backend=\(backend.baseURL != nil), ytAuth=\(ytAuthSummary), loginInfo=\(ytCreds?.hasLoginInfo ?? false))")
 
         // 1) Backend (if configured), only trusted if this device can actually fetch the URL.
         if let baseURL = backend.baseURL {
@@ -769,7 +854,12 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                         visitorData: visitorData,
                         signatureTimestamp: signatureTimestamp
                     )
-                    let candidates = Self.parsePlayerCandidates(data: data, client: client)
+                    let candidates = Self.parsePlayerCandidates(
+                        data: data,
+                        client: client,
+                        audioQuality: requestedQuality,
+                        isMetered: networkMetered
+                    )
                     if !candidates.isEmpty {
                         for stream in candidates {
                             try Task.checkCancellation()
@@ -1209,11 +1299,55 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     // MARK: - Pure JSON Parsers (Unit Tested)
 
-    public static func parsePlayerResponse(data: Data, client: StreamClientIdentity) -> ResolvedAudioStream? {
-        parsePlayerCandidates(data: data, client: client).first
+    public static func parsePlayerResponse(
+        data: Data,
+        client: StreamClientIdentity,
+        audioQuality: AudioQuality = .highest,
+        isMetered: Bool = false
+    ) -> ResolvedAudioStream? {
+        parsePlayerCandidates(
+            data: data,
+            client: client,
+            audioQuality: audioQuality,
+            isMetered: isMetered
+        ).first
     }
 
-    public static func parsePlayerCandidates(data: Data, client: StreamClientIdentity) -> [ResolvedAudioStream] {
+    private struct RankedAdaptiveCandidate {
+        let bitrate: Int
+        let codecRank: Int
+        let sampleRate: Int
+        let stream: ResolvedAudioStream
+    }
+
+    private static func extractCodec(from mimeType: String) -> String? {
+        guard let range = mimeType.range(of: #"codecs="([^"]+)""#, options: .regularExpression) else {
+            return nil
+        }
+        let match = String(mimeType[range])
+        guard let firstQuote = match.firstIndex(of: "\""),
+              let lastQuote = match.lastIndex(of: "\""),
+              firstQuote < lastQuote
+        else {
+            return nil
+        }
+        let inner = match[match.index(after: firstQuote)..<lastQuote]
+        return inner.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func codecRank(for codec: String?) -> Int {
+        guard let codec = codec?.lowercased(), !codec.isEmpty else { return 0 }
+        if codec.contains("opus") { return 3 }
+        if codec.contains("mp4a") { return 2 }
+        return 1
+    }
+
+    public static func parsePlayerCandidates(
+        data: Data,
+        client: StreamClientIdentity,
+        audioQuality: AudioQuality = .highest,
+        isMetered: Bool = false
+    ) -> [ResolvedAudioStream] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let streamingData = root["streamingData"] as? [String: Any]
         else {
@@ -1232,9 +1366,10 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             return nil
         }()
 
-        // 1. Prefer highest-bitrate direct iOS-native audio/mp4 (AAC) adaptive format.
+        // 1. Rank direct iOS-native audio/mp4 (AAC) adaptive formats by AudioQuality
+        //    (adapted from YumaPlayer PlaybackFormatSelector.kt with preferMp4 = true).
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
-            var bestAudioMP4: (bitrate: Int, stream: ResolvedAudioStream)?
+            var mp4Candidates: [RankedAdaptiveCandidate] = []
             for fmt in adaptive {
                 guard let rawURLString = fmt["url"] as? String,
                       let mimeType = fmt["mimeType"] as? String
@@ -1242,8 +1377,10 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     continue
                 }
                 let lowerMime = mimeType.lowercased()
+                let codec = extractCodec(from: mimeType)
+                let isMP4Audio = lowerMime.hasPrefix("audio/mp4") || (codec?.lowercased().contains("mp4a") == true && lowerMime.hasPrefix("audio/"))
                 // iOS AVPlayer natively supports audio/mp4 (AAC/mp4a); skip WebM/Opus.
-                guard lowerMime.hasPrefix("audio/mp4") else { continue }
+                guard isMP4Audio else { continue }
 
                 let patchedURLString = patchClientVersion(urlString: rawURLString, clientVersion: client.clientVersion)
                 guard let url = URL(string: patchedURLString) else { continue }
@@ -1270,13 +1407,37 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     isHLS: false,
                     durationSeconds: formatDuration
                 )
-                if bestAudioMP4 == nil || bitrate > bestAudioMP4!.bitrate {
-                    bestAudioMP4 = (bitrate, candidate)
-                }
+                mp4Candidates.append(
+                    RankedAdaptiveCandidate(
+                        bitrate: bitrate,
+                        codecRank: codecRank(for: codec),
+                        sampleRate: sampleRate ?? 0,
+                        stream: candidate
+                    )
+                )
             }
-            if let best = bestAudioMP4?.stream {
-                candidates.append(best)
+
+            let preferHigher: (RankedAdaptiveCandidate, RankedAdaptiveCandidate) -> Bool = { lhs, rhs in
+                if lhs.bitrate != rhs.bitrate { return lhs.bitrate > rhs.bitrate }
+                if lhs.codecRank != rhs.codecRank { return lhs.codecRank > rhs.codecRank }
+                return lhs.sampleRate > rhs.sampleRate
             }
+            let preferLowerAboveTarget: (RankedAdaptiveCandidate, RankedAdaptiveCandidate) -> Bool = { lhs, rhs in
+                if lhs.bitrate != rhs.bitrate { return lhs.bitrate < rhs.bitrate }
+                if lhs.codecRank != rhs.codecRank { return lhs.codecRank > rhs.codecRank }
+                return lhs.sampleRate > rhs.sampleRate
+            }
+
+            let ranked: [RankedAdaptiveCandidate]
+            if let targetBitrate = audioQuality.targetBitrateBps(isMetered: isMetered) {
+                let preferred = mp4Candidates.filter { $0.bitrate <= targetBitrate }.sorted(by: preferHigher)
+                let fallback = mp4Candidates.filter { $0.bitrate > targetBitrate }.sorted(by: preferLowerAboveTarget)
+                ranked = preferred + fallback
+            } else {
+                ranked = mp4Candidates.sorted(by: preferHigher)
+            }
+
+            candidates.append(contentsOf: ranked.map(\.stream))
         }
 
         // 2. Fallback to HLS manifest URL (natively supported by iOS AVPlayer, commonly returned by IOS client).
@@ -1460,18 +1621,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                !videoId.isEmpty,
                !seenIds.contains(videoId) {
                 let title = extractText(from: renderer["title"]) ?? "Unknown Title"
-                let byline = extractRunsTexts(from: renderer["longBylineText"] ?? renderer["shortBylineText"])
-                    .filter { $0 != " • " && $0 != " · " }
-                let artist = byline.first ?? "YouTube Music"
-                let album = byline.count > 1 ? byline[1] : "YouTube Music"
-                let duration = parseDurationString(extractText(from: renderer["lengthText"])) ?? 0
+                let bylineRuns = extractRunsTexts(from: renderer["longBylineText"] ?? renderer["shortBylineText"])
+                let parsedMeta = parseMetadataRuns(bylineRuns)
+                let duration = parseDurationString(extractText(from: renderer["lengthText"])) ?? parsedMeta.durationSeconds
                 let thumb = extractBestThumbnailURL(from: renderer["thumbnail"])
                 seenIds.insert(videoId)
                 tracks.append(makeOnlineTrack(
                     videoId: videoId,
                     title: title,
-                    artist: artist,
-                    album: album,
+                    artist: parsedMeta.artist,
+                    album: parsedMeta.album,
                     durationSeconds: duration,
                     artworkURL: thumb
                 ))
@@ -1494,32 +1653,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         let titleRuns = extractFlexColumnRuns(flexColumns[0])
         guard let title = titleRuns.first, !title.isEmpty else { return nil }
 
-        var subtitleParts: [String] = []
-        if flexColumns.count > 1 {
-            subtitleParts = extractFlexColumnRuns(flexColumns[1]).filter {
-                let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !t.isEmpty && t != "•" && t != "·" && t.lowercased() != "song" && t.lowercased() != "video"
-            }
-        }
-
-        var durationSeconds: Double = 0
-        if let last = subtitleParts.last, let parsed = parseDurationString(last) {
-            durationSeconds = parsed
-            subtitleParts.removeLast()
-        }
-        // Drop view/play count suffixes like "12M plays"
-        subtitleParts.removeAll { $0.localizedCaseInsensitiveContains("plays") || $0.localizedCaseInsensitiveContains("views") }
-
-        let artist = subtitleParts.first ?? "YouTube Music"
-        let album = subtitleParts.count > 1 ? subtitleParts[1] : "YouTube Music"
+        let subtitleRuns = flexColumns.count > 1 ? extractFlexColumnRuns(flexColumns[1]) : []
+        let parsedMeta = parseMetadataRuns(subtitleRuns)
         let thumb = extractBestThumbnailURL(from: renderer["thumbnail"])
 
         return makeOnlineTrack(
             videoId: videoId,
             title: title,
-            artist: artist,
-            album: album,
-            durationSeconds: durationSeconds,
+            artist: parsedMeta.artist,
+            album: parsedMeta.album,
+            durationSeconds: parsedMeta.durationSeconds,
             artworkURL: thumb
         )
     }
@@ -1529,21 +1672,61 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             return nil
         }
         guard let title = extractText(from: renderer["title"]), !title.isEmpty else { return nil }
-        let subtitleParts = extractRunsTexts(from: renderer["subtitle"]).filter {
-            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !t.isEmpty && t != "•" && t != "·" && t.lowercased() != "song" && t.lowercased() != "video"
-        }
-        let artist = subtitleParts.first ?? "YouTube Music"
+        let parsedMeta = parseMetadataRuns(extractRunsTexts(from: renderer["subtitle"]))
         let thumb = extractBestThumbnailURL(from: renderer["thumbnailRenderer"])
 
         return makeOnlineTrack(
             videoId: videoId,
             title: title,
-            artist: artist,
+            artist: parsedMeta.artist,
             album: "YouTube Music",
-            durationSeconds: 0,
+            durationSeconds: parsedMeta.durationSeconds,
             artworkURL: thumb
         )
+    }
+
+    /// Groups YouTube Music subtitle/byline `runs` into bullet-separated (`•` / `·`) semantic fields
+    /// so multi-artist credits joined by `", "` or `" & "` stay intact instead of leaking `","` as
+    /// the album name.
+    public static func parseMetadataRuns(_ runs: [String]) -> (artist: String, album: String, durationSeconds: Double) {
+        var rawSegments: [String] = []
+        var current = ""
+        for run in runs {
+            let trimmed = run.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "•" || trimmed == "·" {
+                let candidate = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    rawSegments.append(candidate)
+                }
+                current = ""
+            } else {
+                current += run
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            rawSegments.append(tail)
+        }
+
+        var segments = rawSegments.filter { seg in
+            let lower = seg.lowercased()
+            guard lower != "song", lower != "video" else { return false }
+            return seg.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        }
+
+        var durationSeconds: Double = 0
+        if let last = segments.last, let parsed = parseDurationString(last) {
+            durationSeconds = parsed
+            segments.removeLast()
+        }
+
+        segments.removeAll { seg in
+            seg.localizedCaseInsensitiveContains("plays") || seg.localizedCaseInsensitiveContains("views")
+        }
+
+        let artist = segments.first ?? "YouTube Music"
+        let album = segments.count > 1 ? segments[1] : "YouTube Music"
+        return (artist, album, durationSeconds)
     }
 
     private static func makeOnlineTrack(
