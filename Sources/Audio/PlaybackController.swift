@@ -60,6 +60,8 @@ public final class PlaybackController {
     private var localStartTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var transitionBackgroundGuard: PlaybackBackgroundTaskGuard?
     private var pendingOnlineSeekTarget: Double?
+    private var currentTrackFlacOnly = false
+    private var didFallbackFromLosslessForGeneration: UInt64?
     private let remoteArtworkCache: NSCache<NSURL, UIImage> = {
         let cache = NSCache<NSURL, UIImage>()
         cache.countLimit = 40
@@ -662,7 +664,8 @@ public final class PlaybackController {
         videoId: String,
         seekSeconds: Double,
         autoPlay: Bool,
-        expectedGen: UInt64
+        expectedGen: UInt64,
+        skipLossless: Bool = false
     ) {
         isLoadingStream = true
         isPlaying = false
@@ -677,13 +680,14 @@ public final class PlaybackController {
         onlineResolveTask = Task { [weak self] in
             guard let self else { return }
 
-            AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
+            AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)\(skipLossless ? " (lossless fallback)" : "")")
             do {
                 let losslessPrefs = LosslessPreferencesSnapshot.current(defaults: self.userDefaults)
                 let ytQuality = AudioQualityPreferences.currentAudioQuality(defaults: self.userDefaults)
                 let netSnapshot = self.networkPathSnapshotProvider()
-                let wantLossless = losslessPrefs.shouldAttemptLossless(isMetered: netSnapshot.isMetered)
-                let flacOnly = losslessPrefs.shouldSkipLossyFallback(isMetered: netSnapshot.isMetered)
+                let wantLossless = !skipLossless && losslessPrefs.shouldAttemptLossless(isMetered: netSnapshot.isMetered)
+                let flacOnly = !skipLossless && losslessPrefs.shouldSkipLossyFallback(isMetered: netSnapshot.isMetered)
+                self.currentTrackFlacOnly = flacOnly
                 let preferredCacheSource = wantLossless ? AudioDiskCache.flacSource : AudioDiskCache.defaultSource
                 let fallbackCacheSource = wantLossless ? AudioDiskCache.defaultSource : AudioDiskCache.flacSource
                 let fallbackDuration = track.durationSeconds > 0 ? track.durationSeconds : nil
@@ -807,14 +811,17 @@ public final class PlaybackController {
                     let customLossless = self.losslessResolver
                     let reResolveTrack = track
                     let reResolvePrefs = losslessPrefs
-                    let reResolveWantLossless = stream.isLosslessStream || wantLossless
-                    let reResolveFlacOnly = flacOnly
+                    let activeStreamIsLossless = stream.isLosslessStream
+                    let activeStreamIsFLAC = stream.isFLAC
                     let loader = OnlineStreamResourceLoader(
                         stream: stream,
                         videoId: videoId,
                         diskCache: self.audioDiskCache,
                         onReResolve: {
-                            if reResolveWantLossless {
+                            // Never splice an AAC/M4A stream into an active FLAC/lossless AVPlayer byte stream:
+                            // if lossless re-resolve fails mid-song, fail cleanly so handleOnlineFailure restarts
+                            // AVPlayer cleanly on YouTube Music at the current timestamp.
+                            if activeStreamIsLossless {
                                 let flacHit: FlacStreamUrl?
                                 if let customLossless {
                                     flacHit = await customLossless(reResolveTrack, reResolvePrefs)
@@ -822,14 +829,15 @@ public final class PlaybackController {
                                     flacHit = await LosslessStreamService.shared.resolve(track: reResolveTrack, preferences: reResolvePrefs)
                                 }
                                 if let flacHit {
-                                    return flacHit.toResolvedAudioStream(
+                                    let refreshed = flacHit.toResolvedAudioStream(
                                         fallbackDuration: fallbackDuration,
                                         requestedQuality: reResolvePrefs.flacQuality
                                     )
+                                    if refreshed.isLosslessStream && refreshed.isFLAC == activeStreamIsFLAC {
+                                        return refreshed
+                                    }
                                 }
-                                if reResolveFlacOnly {
-                                    throw LosslessPlaybackError.noLosslessStreamAvailable
-                                }
+                                throw LosslessPlaybackError.noLosslessStreamAvailable
                             }
                             if let customResolver {
                                 return try await customResolver(videoId)
@@ -1132,12 +1140,49 @@ public final class PlaybackController {
 
     private func handleOnlineFailure(_ message: String, expectedGen: UInt64) {
         guard generation == expectedGen else { return }
+
+        // If a lossless or addon stream fails to load/decode and FLAC-only mode is off,
+        // seamlessly restart the current track on YouTube Music at the current timestamp.
+        if let failedStream = activeStreamInfo,
+           (failedStream.isLosslessStream || failedStream.cacheSource != AudioDiskCache.defaultSource),
+           !currentTrackFlacOnly,
+           didFallbackFromLosslessForGeneration != expectedGen,
+           let track = currentTrack,
+           let videoId = track.youtubeVideoId {
+            didFallbackFromLosslessForGeneration = expectedGen
+            let resumeSeconds = max(0, currentTimeSeconds)
+            AppLog.log(
+                "Lossless",
+                "Lossless playback failed (\(message)); falling back to YouTube Music at \(Int(resumeSeconds))s",
+                level: .error
+            )
+            onlineResolveTask?.cancel()
+            onlineResolveTask = nil
+            teardownOnlinePlayer()
+            activeStreamInfo = nil
+            playbackError = nil
+            startOnlineTrack(
+                track: track,
+                videoId: videoId,
+                seekSeconds: resumeSeconds,
+                autoPlay: true,
+                expectedGen: expectedGen,
+                skipLossless: true
+            )
+            return
+        }
+
         teardownOnlinePlayer()
         isLoadingStream = false
         isPlaying = false
         playbackError = message
         endTransitionBackgroundGuard()
         updateNowPlayingInfo()
+    }
+
+    /// Internal test seam for exercising lossless -> YouTube Music fallback on AVPlayer item failure.
+    internal func triggerOnlineFailureForTesting(_ message: String) {
+        handleOnlineFailure(message, expectedGen: generation)
     }
 
     private func teardownOnlinePlayer() {

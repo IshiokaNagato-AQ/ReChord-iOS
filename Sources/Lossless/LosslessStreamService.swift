@@ -71,7 +71,8 @@ public final class LosslessStreamService: @unchecked Sendable {
             qobuz: qobuz,
             providerOrder: { preferences.providerOrder },
             dynamicResolvers: { dynProvider?() ?? [:] },
-            timeoutNanoseconds: timeoutNanoseconds
+            timeoutNanoseconds: timeoutNanoseconds,
+            isInteractiveVerificationActive: { MonochromeSessionStore.shared.isAwaitingInteractiveVerification }
         )
         return await registry.resolve(query: query, requestedQuality: preferences.flacQuality)
     }

@@ -800,12 +800,13 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
             if state.loadingRequest.hasContentInformationRequest {
                 let utType = resolvedUTType()
+                let rangeSupported = Self.supportsByteRanges(for: http)
                 state.loadingRequest.populateContentInformation(
                     contentType: utType,
                     contentLength: resolvedTotal,
-                    byteRangeSupported: true
+                    byteRangeSupported: rangeSupported
                 )
-                AppLog.log("StreamLoader", "Content info: HTTP \(http.statusCode) length=\(resolvedTotal) type=\(utType)")
+                AppLog.log("StreamLoader", "Content info: HTTP \(http.statusCode) length=\(resolvedTotal) type=\(utType) ranges=\(rangeSupported)")
             }
         }
         completionHandler(.allow)
@@ -980,6 +981,17 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return nil
         }
         return clen
+    }
+
+    internal static func supportsByteRanges(for response: HTTPURLResponse) -> Bool {
+        if response.statusCode == 206 {
+            return true
+        }
+        if let acceptRanges = response.value(forHTTPHeaderField: "Accept-Ranges"),
+           acceptRanges.localizedCaseInsensitiveContains("bytes") {
+            return true
+        }
+        return false
     }
 
     static func parseTotalLength(from response: HTTPURLResponse) -> Int64 {

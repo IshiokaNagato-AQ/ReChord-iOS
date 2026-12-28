@@ -15,20 +15,29 @@ public final class FlacStreamRegistry: @unchecked Sendable {
     private let qobuz: FlacProviderResolver?
     private let providerOrder: @Sendable () -> [String]
     private let dynamicResolvers: @Sendable () -> [String: FlacProviderResolver]
+    private let isInteractiveVerificationActive: @Sendable () -> Bool
     public let timeoutNanoseconds: UInt64
+    public let maxInteractiveTimeoutNanoseconds: UInt64
+    public let postInteractionGraceNanoseconds: UInt64
 
     public init(
         monochrome: FlacProviderResolver? = nil,
         qobuz: FlacProviderResolver? = nil,
         providerOrder: @escaping @Sendable () -> [String] = { LosslessProviderID.defaultOrder },
         dynamicResolvers: @escaping @Sendable () -> [String: FlacProviderResolver] = { [:] },
-        timeoutNanoseconds: UInt64 = 12_000_000_000
+        timeoutNanoseconds: UInt64 = 12_000_000_000,
+        isInteractiveVerificationActive: @escaping @Sendable () -> Bool = { false },
+        maxInteractiveTimeoutNanoseconds: UInt64 = 90_000_000_000,
+        postInteractionGraceNanoseconds: UInt64 = 6_000_000_000
     ) {
         self.monochrome = monochrome
         self.qobuz = qobuz
         self.providerOrder = providerOrder
         self.dynamicResolvers = dynamicResolvers
         self.timeoutNanoseconds = timeoutNanoseconds
+        self.isInteractiveVerificationActive = isInteractiveVerificationActive
+        self.maxInteractiveTimeoutNanoseconds = max(timeoutNanoseconds, maxInteractiveTimeoutNanoseconds)
+        self.postInteractionGraceNanoseconds = postInteractionGraceNanoseconds
     }
 
     public func resolve(query: TrackQuery, requestedQuality: FlacQuality) async -> FlacStreamUrl? {
@@ -84,6 +93,25 @@ public final class FlacStreamRegistry: @unchecked Sendable {
 
         let timeoutTask = Task {
             try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+            if Task.isCancelled { return }
+            // Do not abort lossless resolution while the user is actively completing an interactive
+            // verification sheet (e.g. Monochrome Turnstile); extend up to maxInteractiveTimeoutNanoseconds.
+            var waitedForInteraction = false
+            let pollInterval = min(UInt64(200_000_000), max(UInt64(10_000_000), timeoutNanoseconds / 4))
+            while !Task.isCancelled && isInteractiveVerificationActive() {
+                let elapsed = DispatchTime.now().uptimeNanoseconds - startNs
+                if elapsed >= maxInteractiveTimeoutNanoseconds {
+                    break
+                }
+                waitedForInteraction = true
+                try? await Task.sleep(nanoseconds: pollInterval)
+            }
+            if waitedForInteraction && !Task.isCancelled {
+                let grace = min(postInteractionGraceNanoseconds, timeoutNanoseconds)
+                if grace > 0 {
+                    try? await Task.sleep(nanoseconds: grace)
+                }
+            }
             if !Task.isCancelled {
                 for task in childTasks {
                     task.cancel()

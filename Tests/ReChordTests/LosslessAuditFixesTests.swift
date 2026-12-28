@@ -145,6 +145,12 @@ private final class AtomicInt: @unchecked Sendable {
         _value += 1
         return _value
     }
+    func decrement() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        _value -= 1
+        return _value
+    }
 }
 
 final class LosslessAuditFixesTests: XCTestCase {
@@ -590,5 +596,286 @@ final class LosslessAuditFixesTests: XCTestCase {
             XCTFail("Expected .success for manual Qobuz credentials, got \(ok)")
         }
         XCTAssertEqual(webFetchCalls.value, 0)
+    }
+
+    // MARK: - Deep FLAC Playback Audit Fixes (BUG-F1..BUG-F5)
+
+    func testMonochromeCancellationDoesNotTripServerCircuitBreaker() async {
+        let serverStore = MonochromeServerStore(defaults: defaults)
+        let sessionStore = MonochromeSessionStore(useKeychain: false, allowInteractivePrompt: false)
+
+        AuditMockURLProtocol.reset { _ in
+            throw URLError(.cancelled)
+        }
+
+        let provider = MonochromeProvider(
+            serverStore: serverStore,
+            sessionStore: sessionStore,
+            urlSession: makeMockSession()
+        )
+        let result = await provider.resolve(
+            query: TrackQuery(artist: "Daft Punk", title: "Around the World")
+        )
+        if case .unavailable = result {
+            // Expected cancellation result
+        } else {
+            XCTFail("Expected .unavailable on cancelled request, got \(result)")
+        }
+        XCTAssertNil(
+            serverStore.downReason(for: MonochromeServer.defaultServer.url),
+            "Task cancellation during parallel provider race must not mark Monochrome server down"
+        )
+    }
+
+    func testMonochromeProbeStopsAt42BytesOnOversizedHTTP200AndFallsBackToSecondCandidate() async {
+        let serverStore = MonochromeServerStore(defaults: defaults)
+        let sessionStore = MonochromeSessionStore(useKeychain: false, allowInteractivePrompt: false)
+        let flacHead = makeFlacHeader(bitsPerSample: 24, sampleRateHz: 96_000, totalLength: 128)
+        let trackProbes = AtomicInt()
+
+        AuditMockURLProtocol.reset { req in
+            let url = req.url!
+            if url.path.contains("/search/tracks") {
+                let body = """
+                {
+                  "tracks": [
+                    { "trackId": "dead1", "title": "Get Lucky", "artistNames": ["Daft Punk"], "duration": 248 },
+                    { "trackId": "good2", "title": "Get Lucky", "artistNames": ["Daft Punk"], "duration": 248 }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            if url.path.contains("/track/dead1") {
+                _ = trackProbes.increment()
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path.contains("/track/good2") {
+                _ = trackProbes.increment()
+                // Simulate a server that ignores Range: bytes=0-41 and returns an open 30 MB HTTP 200 body.
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "31457280",
+                    ]
+                )!
+                return (resp, flacHead)
+            }
+            throw URLError(.fileDoesNotExist)
+        }
+
+        let provider = MonochromeProvider(
+            serverStore: serverStore,
+            sessionStore: sessionStore,
+            urlSession: makeMockSession()
+        )
+        let result = await provider.resolve(
+            query: TrackQuery(artist: "Daft Punk", title: "Get Lucky", durationMs: 248_000)
+        )
+        if case let .found(_, _, info, matched, _) = result {
+            XCTAssertEqual(matched.id, "good2")
+            XCTAssertEqual(info.bitsPerSample, 24)
+            XCTAssertEqual(info.sampleRateHz, 96_000)
+        } else {
+            XCTFail("Expected fallback to second candidate with bounded 42-byte probe, got \(result)")
+        }
+        XCTAssertEqual(trackProbes.value, 2)
+    }
+
+    func testFlacStreamRegistryExtendsTimeoutDuringInteractiveVerification() async {
+        let verifyingFlag = AtomicInt()
+        _ = verifyingFlag.increment() // 1 = verification sheet open
+
+        let expectedStream = FlacStreamUrl(
+            url: URL(string: "https://tracks.monochrome.st/track/99?s=ok")!,
+            expiresAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 60_000,
+            bitsPerSample: 16,
+            sampleRateHz: 44_100,
+            origin: "Monochrome"
+        )
+
+        let registry = FlacStreamRegistry(
+            monochrome: { _, _ in
+                // Simulate user taking 250ms (> 80ms base timeout) to complete Turnstile sheet.
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                _ = verifyingFlag.decrement() // user finished verifying
+                try? await Task.sleep(nanoseconds: 40_000_000) // follow-up /track request
+                return Task.isCancelled ? nil : expectedStream
+            },
+            providerOrder: { [LosslessProviderID.monochrome] },
+            timeoutNanoseconds: 80_000_000,
+            isInteractiveVerificationActive: { verifyingFlag.value > 0 },
+            maxInteractiveTimeoutNanoseconds: 2_000_000_000,
+            postInteractionGraceNanoseconds: 300_000_000
+        )
+
+        let resolved = await registry.resolve(
+            query: TrackQuery(artist: "Daft Punk", title: "Instant Crush"),
+            requestedQuality: .cd
+        )
+        XCTAssertEqual(resolved?.url, expectedStream.url)
+    }
+
+    func testOnlineStreamResourceLoaderSupportsByteRangesClassification() {
+        let url = URL(string: "https://cdn.example.com/track.flac")!
+        let resp206 = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: nil)!
+        let resp200WithAcceptRanges = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Accept-Ranges": "bytes"]
+        )!
+        let resp200NoRanges = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "audio/flac"]
+        )!
+        let resp200NoneRanges = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Accept-Ranges": "none"]
+        )!
+
+        XCTAssertTrue(OnlineStreamResourceLoader.supportsByteRanges(for: resp206))
+        XCTAssertTrue(OnlineStreamResourceLoader.supportsByteRanges(for: resp200WithAcceptRanges))
+        XCTAssertFalse(OnlineStreamResourceLoader.supportsByteRanges(for: resp200NoRanges))
+        XCTAssertFalse(OnlineStreamResourceLoader.supportsByteRanges(for: resp200NoneRanges))
+    }
+
+    @MainActor
+    func testPlaybackControllerFallsBackToYouTubeWhenFlacPlaybackFails() async {
+        defaults.set(true, forKey: LosslessPreferencesStore.enableLosslessKey)
+        defaults.set(false, forKey: LosslessPreferencesStore.losslessOnlyModeKey)
+        defaults.set(false, forKey: LosslessPreferencesStore.bypassOnMeteredKey)
+
+        let ytCalls = AtomicInt()
+        let cache = AudioDiskCache(directory: tempCacheDir, userDefaults: defaults)
+        let store = LibraryStore()
+        let playback = PlaybackController(
+            libraryStore: store,
+            userDefaults: defaults,
+            audioDiskCache: cache,
+            streamResolver: { videoId in
+                _ = ytCalls.increment()
+                return ResolvedAudioStream(
+                    url: URL(string: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&id=\(videoId)")!,
+                    headers: [:],
+                    mimeType: "audio/mp4; codecs=\"mp4a.40.2\"",
+                    bitrateKbps: 128,
+                    sampleRateHz: 44_100,
+                    clientName: "VISIONOS",
+                    isHLS: false,
+                    durationSeconds: 200
+                )
+            },
+            losslessResolver: { _, _ in
+                FlacStreamUrl(
+                    url: URL(string: "https://tracks.monochrome.st/track/broken")!,
+                    expiresAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 60_000,
+                    bitsPerSample: 24,
+                    sampleRateHz: 96_000,
+                    origin: "Monochrome",
+                    formatId: FlacQuality.hiRes.rawValue
+                )
+            },
+            networkPathSnapshotProvider: { NetworkPathSnapshot(isExpensive: false, isConstrained: false, isOffline: false) }
+        )
+
+        let track = Track(
+            relativePath: "ytm://fallbackVid1",
+            fileName: "fallbackVid1.m4a",
+            format: .m4a,
+            title: "Fallback Song",
+            artist: "Test Artist",
+            album: "Test Album",
+            durationSeconds: 200,
+            youtubeVideoId: "fallbackVid1"
+        )
+        playback.play(tracks: [track], startingAt: 0)
+        await playback.awaitPendingResolveTaskForTesting()
+
+        XCTAssertEqual(playback.activeStreamInfo?.isFLAC, true)
+        XCTAssertEqual(ytCalls.value, 0)
+
+        // Simulate AVPlayer failing on the FLAC stream -> must seamlessly fall back to YouTube AAC!
+        playback.triggerOnlineFailureForTesting("Simulated FLAC decode error")
+        await playback.awaitPendingResolveTaskForTesting()
+
+        XCTAssertEqual(ytCalls.value, 1)
+        XCTAssertEqual(playback.activeStreamInfo?.isFLAC, false)
+        XCTAssertEqual(playback.activeStreamInfo?.clientName, "VISIONOS")
+        XCTAssertNil(playback.playbackError)
+
+        // A second failure after fallback must NOT loop infinitely — it surfaces the error cleanly.
+        playback.triggerOnlineFailureForTesting("Simulated YT failure")
+        XCTAssertEqual(ytCalls.value, 1)
+        XCTAssertEqual(playback.playbackError, "Simulated YT failure")
+        playback.stop()
+    }
+
+    @MainActor
+    func testPlaybackControllerDoesNotFallBackToYouTubeInFlacOnlyMode() async {
+        defaults.set(true, forKey: LosslessPreferencesStore.enableLosslessKey)
+        defaults.set(true, forKey: LosslessPreferencesStore.losslessOnlyModeKey)
+        defaults.set(false, forKey: LosslessPreferencesStore.bypassOnMeteredKey)
+
+        let ytCalls = AtomicInt()
+        let cache = AudioDiskCache(directory: tempCacheDir, userDefaults: defaults)
+        let store = LibraryStore()
+        let playback = PlaybackController(
+            libraryStore: store,
+            userDefaults: defaults,
+            audioDiskCache: cache,
+            streamResolver: { videoId in
+                _ = ytCalls.increment()
+                return ResolvedAudioStream(
+                    url: URL(string: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&id=\(videoId)")!,
+                    headers: [:],
+                    mimeType: "audio/mp4; codecs=\"mp4a.40.2\"",
+                    bitrateKbps: 128,
+                    sampleRateHz: 44_100,
+                    clientName: "VISIONOS",
+                    isHLS: false,
+                    durationSeconds: 200
+                )
+            },
+            losslessResolver: { _, _ in
+                FlacStreamUrl(
+                    url: URL(string: "https://tracks.monochrome.st/track/broken2")!,
+                    expiresAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 60_000,
+                    bitsPerSample: 16,
+                    sampleRateHz: 44_100,
+                    origin: "Monochrome",
+                    formatId: FlacQuality.cd.rawValue
+                )
+            },
+            networkPathSnapshotProvider: { NetworkPathSnapshot(isExpensive: false, isConstrained: false, isOffline: false) }
+        )
+
+        let track = Track(
+            relativePath: "ytm://flacOnlyVid1",
+            fileName: "flacOnlyVid1.m4a",
+            format: .m4a,
+            title: "FLAC Only Song",
+            artist: "Test Artist",
+            album: "Test Album",
+            durationSeconds: 200,
+            youtubeVideoId: "flacOnlyVid1"
+        )
+        playback.play(tracks: [track], startingAt: 0)
+        await playback.awaitPendingResolveTaskForTesting()
+
+        XCTAssertEqual(playback.activeStreamInfo?.isFLAC, true)
+        playback.triggerOnlineFailureForTesting("Simulated FLAC error")
+        await playback.awaitPendingResolveTaskForTesting()
+
+        XCTAssertEqual(ytCalls.value, 0)
+        XCTAssertEqual(playback.playbackError, "Simulated FLAC error")
+        playback.stop()
     }
 }

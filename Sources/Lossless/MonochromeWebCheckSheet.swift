@@ -15,6 +15,7 @@ struct MonochromeWebCheckSheet: View {
     @State private var statusText = "Complete the verification below to activate a Monochrome FLAC session."
     @State private var isExchanging = false
     @State private var didReportOutcome = false
+    @State private var reloadTrigger = 0
 
     var body: some View {
         NavigationStack {
@@ -38,7 +39,8 @@ struct MonochromeWebCheckSheet: View {
 
                 MonochromeChallengeWebView(
                     url: MonochromeSessionStore.checkURL,
-                    fieldName: MonochromeSessionStore.turnstileField
+                    fieldName: MonochromeSessionStore.turnstileField,
+                    reloadTrigger: reloadTrigger
                 ) { token in
                     guard !isExchanging else { return }
                     isExchanging = true
@@ -65,6 +67,16 @@ struct MonochromeWebCheckSheet: View {
                         reportOutcomeOnce(false)
                         dismiss()
                     }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        isExchanging = false
+                        statusText = "Complete the verification below to activate a Monochrome FLAC session."
+                        reloadTrigger &+= 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("Reload Verification Page")
                 }
             }
             .onDisappear {
@@ -95,6 +107,7 @@ internal enum MonochromeChallengeNavigationPolicy {
 private struct MonochromeChallengeWebView: UIViewRepresentable {
     let url: URL
     let fieldName: String
+    let reloadTrigger: Int
     let onTokenReceived: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -109,13 +122,12 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
         // the interactive verification challenge themselves. Performs zero clicks or automation.
         let observerScript = """
         (function() {
-            var delivered = false;
+            var lastSent = "";
             function checkField() {
-                if (delivered) return;
                 var inputs = document.getElementsByName("\(fieldName)");
                 var input = inputs && inputs.length > 0 ? inputs[0] : document.querySelector('input[name="\(fieldName)"]');
-                if (input && input.value && input.value.length > 10) {
-                    delivered = true;
+                if (input && input.value && input.value.length > 10 && input.value !== lastSent) {
+                    lastSent = input.value;
                     window.webkit.messageHandlers.rechordMonoToken.postMessage(input.value);
                 }
             }
@@ -136,7 +148,13 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if context.coordinator.lastReloadTrigger != reloadTrigger {
+            context.coordinator.lastReloadTrigger = reloadTrigger
+            context.coordinator.resetDeliveredToken()
+            uiView.load(URLRequest(url: url))
+        }
+    }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.navigationDelegate = nil
@@ -147,11 +165,16 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let fieldName: String
         let onTokenReceived: (String) -> Void
-        private var delivered = false
+        var lastReloadTrigger: Int = 0
+        private var lastDeliveredToken: String?
 
         init(fieldName: String, onTokenReceived: @escaping (String) -> Void) {
             self.fieldName = fieldName
             self.onTokenReceived = onTokenReceived
+        }
+
+        func resetDeliveredToken() {
+            lastDeliveredToken = nil
         }
 
         func webView(
@@ -172,14 +195,16 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard !delivered,
-                  message.name == "rechordMonoToken",
-                  let token = message.body as? String,
-                  !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard message.name == "rechordMonoToken",
+                  let raw = message.body as? String
             else {
                 return
             }
-            delivered = true
+            let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty, token != lastDeliveredToken else {
+                return
+            }
+            lastDeliveredToken = token
             DispatchQueue.main.async { [onTokenReceived] in
                 onTokenReceived(token)
             }

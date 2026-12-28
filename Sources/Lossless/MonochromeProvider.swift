@@ -176,6 +176,13 @@ public final class MonochromeSessionStore: @unchecked Sendable {
         activeSessionExpiryDate != nil
     }
 
+    /// True while an interactive verification sheet is currently active and awaiting the user.
+    public var isAwaitingInteractiveVerification: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeRequestID != nil
+    }
+
     public var activeSessionExpiryDate: Date? {
         lock.lock()
         defer { lock.unlock() }
@@ -670,6 +677,9 @@ public final class MonochromeProvider: @unchecked Sendable {
     public static let missMemoryInterval: TimeInterval = 30 * 60
 
     private static let searchLimit = 8
+    private static let maxCacheEntries = 500
+    private static let maxProbeBytes = 42
+    private static let maxCandidatesToProbe = 2
     private static let relayArtistSplitRegex = try! NSRegularExpression(pattern: #"(?<! )&(?! )"#, options: [])
 
     private let serverStore: MonochromeServerStore
@@ -751,71 +761,128 @@ public final class MonochromeProvider: @unchecked Sendable {
             return .notFound("Not on \(server.name)")
         }
 
-        let matchedTrack: CatalogTrack
         if let cachedMatch {
-            matchedTrack = cachedMatch
-        } else {
-            let primaryArtist = query.artist.split(separator: ",", maxSplits: 1).first
-                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? query.artist
-            let searchQuery = "\(primaryArtist) \(FlacTrackMatcher.core(query.title))"
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let searchRequest = buildSearchRequest(server: server, query: searchQuery) else {
-                return .unavailable("Invalid search URL")
-            }
-
-            let data: Data
-            let http: HTTPURLResponse
-            do {
-                let (d, resp) = try await urlSession.data(for: searchRequest)
-                guard let h = resp as? HTTPURLResponse else {
-                    serverStore.markDown(url: server.url, reason: "Unreadable response")
-                    return .unavailable("\(server.name) returned an unreadable response")
+            switch await openAndProbe(server: server, trackId: cachedMatch.id) {
+            case .opened(let opened):
+                if let flacInfo = FlacStreamInfo.parse(opened.head) {
+                    return .found(
+                        url: opened.url,
+                        headers: opened.headers,
+                        flacInfo: flacInfo,
+                        matched: cachedMatch,
+                        serverName: server.name
+                    )
                 }
-                data = d
-                http = h
-            } catch {
-                serverStore.markDown(url: server.url, reason: error.localizedDescription)
-                return .unavailable("\(server.name) unreachable")
+                evictMatchCache(key: cacheKey)
+            case .abortServer(let reason):
+                return .unavailable(reason)
+            case .unavailable:
+                evictMatchCache(key: cacheKey)
             }
-
-            if http.statusCode == 429 {
-                let delayNs = retryAfterDelayNs(from: http, defaultSeconds: 2, maxSeconds: 10)
-                try? await Task.sleep(nanoseconds: delayNs)
-                return .unavailable("\(server.name) rate limited (429)")
-            }
-            guard (200..<300).contains(http.statusCode) else {
-                serverStore.markDown(url: server.url, reason: "HTTP \(http.statusCode)")
-                return .unavailable("\(server.name) answered HTTP \(http.statusCode)")
-            }
-            serverStore.clearDown(url: server.url)
-
-            let candidates = parseSearchTracks(kind: server.kind, data: data)
-            guard let best = FlacTrackMatcher.ranked(query: query, candidates: candidates).first else {
-                cacheLock.lock()
-                missCache[cacheKey] = nowProvider()
-                cacheLock.unlock()
-                return .notFound("No matching recording on \(server.name)")
-            }
-            cacheLock.lock()
-            matchCache[cacheKey] = best.track
-            cacheLock.unlock()
-            matchedTrack = best.track
         }
 
-        guard let opened = await openAndProbe(server: server, trackId: matchedTrack.id) else {
-            return .unavailable("\(server.name) gave no playable FLAC stream")
-        }
-        guard let flacInfo = FlacStreamInfo.parse(opened.head) else {
-            return .unavailable("\(server.name) stream is not FLAC")
+        let primaryArtist = query.artist.split(separator: ",", maxSplits: 1).first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? query.artist
+        let searchQuery = "\(primaryArtist) \(FlacTrackMatcher.core(query.title))"
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let searchRequest = buildSearchRequest(server: server, query: searchQuery) else {
+            return .unavailable("Invalid search URL")
         }
 
-        return .found(
-            url: opened.url,
-            headers: opened.headers,
-            flacInfo: flacInfo,
-            matched: matchedTrack,
-            serverName: server.name
-        )
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            let (d, resp) = try await urlSession.data(for: searchRequest)
+            guard let h = resp as? HTTPURLResponse else {
+                serverStore.markDown(url: server.url, reason: "Unreadable response")
+                return .unavailable("\(server.name) returned an unreadable response")
+            }
+            data = d
+            http = h
+        } catch {
+            if Self.isCancellationError(error) {
+                return .unavailable("Cancelled")
+            }
+            serverStore.markDown(url: server.url, reason: error.localizedDescription)
+            return .unavailable("\(server.name) unreachable")
+        }
+
+        if http.statusCode == 429 {
+            let delayNs = retryAfterDelayNs(from: http, defaultSeconds: 2, maxSeconds: 10)
+            try? await Task.sleep(nanoseconds: delayNs)
+            return .unavailable("\(server.name) rate limited (429)")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            serverStore.markDown(url: server.url, reason: "HTTP \(http.statusCode)")
+            return .unavailable("\(server.name) answered HTTP \(http.statusCode)")
+        }
+        serverStore.clearDown(url: server.url)
+
+        let candidates = parseSearchTracks(kind: server.kind, data: data)
+        let ranked = FlacTrackMatcher.ranked(query: query, candidates: candidates)
+        guard !ranked.isEmpty else {
+            storeMissCache(key: cacheKey, date: nowProvider())
+            return .notFound("No matching recording on \(server.name)")
+        }
+
+        for candidate in ranked.prefix(Self.maxCandidatesToProbe) {
+            if Task.isCancelled { return .unavailable("Cancelled") }
+            switch await openAndProbe(server: server, trackId: candidate.track.id) {
+            case .opened(let opened):
+                guard let flacInfo = FlacStreamInfo.parse(opened.head) else {
+                    continue
+                }
+                storeMatchCache(key: cacheKey, track: candidate.track)
+                return .found(
+                    url: opened.url,
+                    headers: opened.headers,
+                    flacInfo: flacInfo,
+                    matched: candidate.track,
+                    serverName: server.name
+                )
+            case .abortServer(let reason):
+                return .unavailable(reason)
+            case .unavailable:
+                continue
+            }
+        }
+
+        return .unavailable("\(server.name) gave no playable FLAC stream")
+    }
+
+    private func storeMatchCache(key: String, track: CatalogTrack) {
+        cacheLock.lock()
+        if matchCache.count >= Self.maxCacheEntries {
+            matchCache.removeAll(keepingCapacity: true)
+        }
+        matchCache[key] = track
+        cacheLock.unlock()
+    }
+
+    private func evictMatchCache(key: String) {
+        cacheLock.lock()
+        matchCache.removeValue(forKey: key)
+        cacheLock.unlock()
+    }
+
+    private func storeMissCache(key: String, date: Date) {
+        cacheLock.lock()
+        if missCache.count >= Self.maxCacheEntries {
+            missCache.removeAll(keepingCapacity: true)
+        }
+        missCache[key] = date
+        cacheLock.unlock()
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
 
     private struct OpenedStream {
@@ -824,68 +891,99 @@ public final class MonochromeProvider: @unchecked Sendable {
         let head: Data
     }
 
-    private func openAndProbe(server: MonochromeServer, trackId: String) async -> OpenedStream? {
+    private enum ProbeOutcome {
+        case opened(OpenedStream)
+        case unavailable
+        case abortServer(String)
+    }
+
+    private func readHeadBytes(for request: URLRequest, maxBytes: Int = maxProbeBytes) async throws -> (Data, HTTPURLResponse, URL?) {
+        let (asyncBytes, resp) = try await urlSession.bytes(for: request)
+        guard let http = resp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard (200..<300).contains(http.statusCode), http.statusCode != 416 else {
+            return (Data(), http, resp.url)
+        }
+        var head = Data()
+        head.reserveCapacity(maxBytes)
+        for try await byte in asyncBytes {
+            head.append(byte)
+            if head.count >= maxBytes {
+                break
+            }
+        }
+        return (head, http, resp.url)
+    }
+
+    private func openAndProbe(server: MonochromeServer, trackId: String) async -> ProbeOutcome {
         switch server.kind {
         case .streamer:
             return await openStreamer(server: server, trackId: trackId)
         case .relay:
             let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
-            guard let probeURL = URL(string: "\(server.url)/s/\(encodedId)?q=flac") else { return nil }
+            guard let probeURL = URL(string: "\(server.url)/s/\(encodedId)?q=flac") else { return .unavailable }
             var req = URLRequest(url: probeURL)
             req.httpMethod = "GET"
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
             req.setValue("relay/2", forHTTPHeaderField: "X-Relay-Client")
-            req.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+            req.setValue("bytes=0-\(Self.maxProbeBytes - 1)", forHTTPHeaderField: "Range")
             do {
-                let (data, resp) = try await urlSession.data(for: req)
-                guard let http = resp as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode),
+                let (data, http, _) = try await readHeadBytes(for: req)
+                if http.statusCode == 429 {
+                    let delayNs = retryAfterDelayNs(from: http, defaultSeconds: 3, maxSeconds: 12)
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    return .abortServer("\(server.name) rate limited (429)")
+                }
+                guard (200..<300).contains(http.statusCode),
                       http.statusCode != 416,
                       let relayLink = http.value(forHTTPHeaderField: "X-Relay-Stream"),
                       let origin = Self.origin(of: server.url),
                       relayLink.hasPrefix("\(origin)/"),
                       let streamURL = URL(string: relayLink)
                 else {
-                    return nil
+                    return .unavailable
                 }
-                return OpenedStream(
+                return .opened(OpenedStream(
                     url: streamURL,
                     headers: [
                         "User-Agent": Self.userAgent,
                         "X-Relay-Client": "relay/2",
                     ],
                     head: data
-                )
+                ))
             } catch {
-                return nil
+                if Self.isCancellationError(error) {
+                    return .abortServer("Cancelled")
+                }
+                return .unavailable
             }
         }
     }
 
-    private func openStreamer(server: MonochromeServer, trackId: String) async -> OpenedStream? {
+    private func openStreamer(server: MonochromeServer, trackId: String) async -> ProbeOutcome {
         let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
         let baseString = "\(server.url)/track/\(encodedId)"
         let needsSession = sessionStore.needsSession(for: server.url)
 
         for attempt in 0..<2 {
-            if Task.isCancelled { return nil }
+            if Task.isCancelled { return .abortServer("Cancelled") }
             let activeToken = needsSession ? sessionStore.currentValidToken() : nil
             let targetString = sessionStore.withSession(urlString: baseString, token: activeToken)
-            guard let targetURL = URL(string: targetString) else { return nil }
+            guard let targetURL = URL(string: targetString) else { return .unavailable }
 
             var req = URLRequest(url: targetURL)
             req.httpMethod = "GET"
             req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-            req.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+            req.setValue("bytes=0-\(Self.maxProbeBytes - 1)", forHTTPHeaderField: "Range")
 
             do {
-                let (data, resp) = try await urlSession.data(for: req)
-                guard let http = resp as? HTTPURLResponse else { return nil }
+                let (data, http, finalURL) = try await readHeadBytes(for: req)
                 if http.statusCode == 429 {
                     let delayNs = retryAfterDelayNs(from: http, defaultSeconds: 3, maxSeconds: 12)
                     try? await Task.sleep(nanoseconds: delayNs)
-                    return nil
+                    return .abortServer("\(server.name) rate limited (429)")
                 }
                 if http.statusCode == 401 && needsSession {
                     sessionStore.clearSession()
@@ -899,21 +997,34 @@ public final class MonochromeProvider: @unchecked Sendable {
                     } else {
                         AppLog.log("Lossless", "Monochrome session verification rejected after retry (HTTP 401)")
                     }
-                    return nil
+                    return .abortServer("\(server.name) requires session verification (401)")
                 }
                 guard (200..<300).contains(http.statusCode), http.statusCode != 416 else {
-                    return nil
+                    return .unavailable
                 }
-                return OpenedStream(
-                    url: targetURL,
+                // Prefer a valid HTTPS redirected CDN URL so chunked streaming does not re-trigger
+                // streamer redirects and rate limits on every 1 MB range request.
+                let resolvedURL: URL = {
+                    if let finalURL,
+                       finalURL.scheme?.lowercased() == "https",
+                       let host = finalURL.host, !host.isEmpty {
+                        return finalURL
+                    }
+                    return targetURL
+                }()
+                return .opened(OpenedStream(
+                    url: resolvedURL,
                     headers: ["User-Agent": Self.userAgent],
                     head: data
-                )
+                ))
             } catch {
-                return nil
+                if Self.isCancellationError(error) {
+                    return .abortServer("Cancelled")
+                }
+                return .unavailable
             }
         }
-        return nil
+        return .unavailable
     }
 
     private func retryAfterDelayNs(
