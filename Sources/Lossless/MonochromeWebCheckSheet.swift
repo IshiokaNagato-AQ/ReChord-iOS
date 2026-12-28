@@ -139,11 +139,13 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = .default()
+        config.defaultWebpagePreferences.preferredContentMode = .mobile
 
+        // Use the genuine native iOS WebKit User-Agent (never spoof a desktop Chrome UA inside
+        // WKWebView, which breaks mobile viewport scaling and causes legitimate verification to fail).
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
-        webView.customUserAgent = MonochromeProvider.userAgent
         webView.load(URLRequest(url: url))
         return webView
     }
