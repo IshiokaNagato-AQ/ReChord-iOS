@@ -692,13 +692,20 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     /// Resolves a direct iOS-playable audio stream (`audio/mp4` AAC or HLS) for `videoId`.
     /// Every candidate is probed from this device before being accepted.
-    public func resolveAudioStream(videoId: String) async throws -> ResolvedAudioStream {
+    public func resolveAudioStream(
+        videoId: String,
+        audioQuality: AudioQuality? = nil,
+        isMetered: Bool? = nil
+    ) async throws -> ResolvedAudioStream {
         try Task.checkCancellation()
         var lastReason = "no client succeeded"
         let backend = backendSnapshot()
         let ytCreds = YouTubeAuthStore.currentCredentials()
         let ytAuthSummary = ytCreds?.authSchemeSummary ?? "off"
-        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) with \(Self.streamClients.count) clients (backend=\(backend.baseURL != nil), ytAuth=\(ytAuthSummary), loginInfo=\(ytCreds?.hasLoginInfo ?? false))")
+        let requestedQuality = audioQuality ?? AudioQualityPreferences.currentAudioQuality()
+        let networkMetered = isMetered ?? NetworkPathMonitor.shared.isMetered
+        let effectiveQuality = requestedQuality.effective(isMetered: networkMetered)
+        AppLog.log("YT-Stream", "Resolving videoId=\(videoId) quality=\(requestedQuality.rawValue)->\(effectiveQuality.rawValue) metered=\(networkMetered) with \(Self.streamClients.count) clients (backend=\(backend.baseURL != nil), ytAuth=\(ytAuthSummary), loginInfo=\(ytCreds?.hasLoginInfo ?? false))")
 
         // 1) Backend (if configured), only trusted if this device can actually fetch the URL.
         if let baseURL = backend.baseURL {
@@ -769,7 +776,12 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                         visitorData: visitorData,
                         signatureTimestamp: signatureTimestamp
                     )
-                    let candidates = Self.parsePlayerCandidates(data: data, client: client)
+                    let candidates = Self.parsePlayerCandidates(
+                        data: data,
+                        client: client,
+                        audioQuality: requestedQuality,
+                        isMetered: networkMetered
+                    )
                     if !candidates.isEmpty {
                         for stream in candidates {
                             try Task.checkCancellation()
@@ -1209,11 +1221,55 @@ public final class YouTubeMusicClient: @unchecked Sendable {
 
     // MARK: - Pure JSON Parsers (Unit Tested)
 
-    public static func parsePlayerResponse(data: Data, client: StreamClientIdentity) -> ResolvedAudioStream? {
-        parsePlayerCandidates(data: data, client: client).first
+    public static func parsePlayerResponse(
+        data: Data,
+        client: StreamClientIdentity,
+        audioQuality: AudioQuality = .highest,
+        isMetered: Bool = false
+    ) -> ResolvedAudioStream? {
+        parsePlayerCandidates(
+            data: data,
+            client: client,
+            audioQuality: audioQuality,
+            isMetered: isMetered
+        ).first
     }
 
-    public static func parsePlayerCandidates(data: Data, client: StreamClientIdentity) -> [ResolvedAudioStream] {
+    private struct RankedAdaptiveCandidate {
+        let bitrate: Int
+        let codecRank: Int
+        let sampleRate: Int
+        let stream: ResolvedAudioStream
+    }
+
+    private static func extractCodec(from mimeType: String) -> String? {
+        guard let range = mimeType.range(of: #"codecs="([^"]+)""#, options: .regularExpression) else {
+            return nil
+        }
+        let match = String(mimeType[range])
+        guard let firstQuote = match.firstIndex(of: "\""),
+              let lastQuote = match.lastIndex(of: "\""),
+              firstQuote < lastQuote
+        else {
+            return nil
+        }
+        let inner = match[match.index(after: firstQuote)..<lastQuote]
+        return inner.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func codecRank(for codec: String?) -> Int {
+        guard let codec = codec?.lowercased(), !codec.isEmpty else { return 0 }
+        if codec.contains("opus") { return 3 }
+        if codec.contains("mp4a") { return 2 }
+        return 1
+    }
+
+    public static func parsePlayerCandidates(
+        data: Data,
+        client: StreamClientIdentity,
+        audioQuality: AudioQuality = .highest,
+        isMetered: Bool = false
+    ) -> [ResolvedAudioStream] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let streamingData = root["streamingData"] as? [String: Any]
         else {
@@ -1232,9 +1288,10 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             return nil
         }()
 
-        // 1. Prefer highest-bitrate direct iOS-native audio/mp4 (AAC) adaptive format.
+        // 1. Rank direct iOS-native audio/mp4 (AAC) adaptive formats by AudioQuality
+        //    (adapted from YumaPlayer PlaybackFormatSelector.kt with preferMp4 = true).
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
-            var bestAudioMP4: (bitrate: Int, stream: ResolvedAudioStream)?
+            var mp4Candidates: [RankedAdaptiveCandidate] = []
             for fmt in adaptive {
                 guard let rawURLString = fmt["url"] as? String,
                       let mimeType = fmt["mimeType"] as? String
@@ -1242,8 +1299,10 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     continue
                 }
                 let lowerMime = mimeType.lowercased()
+                let codec = extractCodec(from: mimeType)
+                let isMP4Audio = lowerMime.hasPrefix("audio/mp4") || (codec?.lowercased().contains("mp4a") == true && lowerMime.hasPrefix("audio/"))
                 // iOS AVPlayer natively supports audio/mp4 (AAC/mp4a); skip WebM/Opus.
-                guard lowerMime.hasPrefix("audio/mp4") else { continue }
+                guard isMP4Audio else { continue }
 
                 let patchedURLString = patchClientVersion(urlString: rawURLString, clientVersion: client.clientVersion)
                 guard let url = URL(string: patchedURLString) else { continue }
@@ -1270,13 +1329,37 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                     isHLS: false,
                     durationSeconds: formatDuration
                 )
-                if bestAudioMP4 == nil || bitrate > bestAudioMP4!.bitrate {
-                    bestAudioMP4 = (bitrate, candidate)
-                }
+                mp4Candidates.append(
+                    RankedAdaptiveCandidate(
+                        bitrate: bitrate,
+                        codecRank: codecRank(for: codec),
+                        sampleRate: sampleRate ?? 0,
+                        stream: candidate
+                    )
+                )
             }
-            if let best = bestAudioMP4?.stream {
-                candidates.append(best)
+
+            let preferHigher: (RankedAdaptiveCandidate, RankedAdaptiveCandidate) -> Bool = { lhs, rhs in
+                if lhs.bitrate != rhs.bitrate { return lhs.bitrate > rhs.bitrate }
+                if lhs.codecRank != rhs.codecRank { return lhs.codecRank > rhs.codecRank }
+                return lhs.sampleRate > rhs.sampleRate
             }
+            let preferLowerAboveTarget: (RankedAdaptiveCandidate, RankedAdaptiveCandidate) -> Bool = { lhs, rhs in
+                if lhs.bitrate != rhs.bitrate { return lhs.bitrate < rhs.bitrate }
+                if lhs.codecRank != rhs.codecRank { return lhs.codecRank > rhs.codecRank }
+                return lhs.sampleRate > rhs.sampleRate
+            }
+
+            let ranked: [RankedAdaptiveCandidate]
+            if let targetBitrate = audioQuality.targetBitrateBps(isMetered: isMetered) {
+                let preferred = mp4Candidates.filter { $0.bitrate <= targetBitrate }.sorted(by: preferHigher)
+                let fallback = mp4Candidates.filter { $0.bitrate > targetBitrate }.sorted(by: preferLowerAboveTarget)
+                ranked = preferred + fallback
+            } else {
+                ranked = mp4Candidates.sorted(by: preferHigher)
+            }
+
+            candidates.append(contentsOf: ranked.map(\.stream))
         }
 
         // 2. Fallback to HLS manifest URL (natively supported by iOS AVPlayer, commonly returned by IOS client).
