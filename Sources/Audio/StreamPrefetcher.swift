@@ -124,8 +124,9 @@ public final class StreamPrefetcher: @unchecked Sendable {
         generation &+= 1
         let expectedGen = generation
         let previous = activeTask
-        let task = Task(priority: .utility) { [weak self] in
-            await self?.runPrefetch(
+        let task = Task<Void, Never>(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.runPrefetch(
                 currentTrack: currentTrack,
                 currentStream: currentStream,
                 nextTrack: nextTrack,
