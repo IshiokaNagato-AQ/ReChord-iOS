@@ -285,8 +285,12 @@ struct NowPlayingView: View {
                 if let track = playback.currentTrack {
                     if isLandscape {
                         landscapePlayerLayout(track: track, size: geo.size)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
                     } else {
                         portraitOverlayHost(track: track, size: geo.size)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
                     }
                 } else {
                     emptyNothingPlaying
@@ -382,7 +386,7 @@ struct NowPlayingView: View {
         return VStack(spacing: 0) {
             // Top artwork region + centered grabber & "Playing from …" caption (no chevron.down circle)
             ZStack(alignment: .top) {
-                portraitArtwork(track: track, height: heroHeight)
+                portraitArtwork(track: track, width: size.width, height: heroHeight)
 
                 // Top luminance scrim for grabber & origin caption readability
                 LinearGradient(
@@ -399,6 +403,7 @@ struct NowPlayingView: View {
                 topOriginHeader(track: track)
                     .padding(.top, 10)
             }
+            .frame(width: size.width)
 
             VStack(spacing: 14) {
                 // Centered audio spec line (`NerdStats`)
@@ -418,6 +423,7 @@ struct NowPlayingView: View {
                             color: style.secondaryForeground
                         )
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     GlassDiscPair(
                         isLiked: preferences.isLiked(track),
@@ -440,6 +446,7 @@ struct NowPlayingView: View {
                         onOpenLyrics: { showingLyrics = true },
                         onOpenQueue: { showingQueue = true }
                     )
+                    .fixedSize()
                 }
 
                 // Single-line synced lyric strip (wired to real LyricsService)
@@ -497,7 +504,7 @@ struct NowPlayingView: View {
         }
     }
 
-    private func portraitArtwork(track: Track, height: CGFloat) -> some View {
+    private func portraitArtwork(track: Track, width: CGFloat, height: CGFloat) -> some View {
         let pausedScale: CGFloat = (!playback.isPlaying && !disableMotion) ? (isFramedArtwork ? 0.88 : 0.96) : 1.0
 
         return Group {
@@ -513,7 +520,7 @@ struct NowPlayingView: View {
                 .shadow(color: .black.opacity(style.isLightMode ? 0.16 : 0.42), radius: 22, y: 12)
                 .padding(.top, 64)
                 .padding(.horizontal, 28)
-                .frame(maxWidth: .infinity, minHeight: height, alignment: .center)
+                .frame(width: width, minHeight: height, alignment: .center)
             } else {
                 ArtworkView(
                     image: libraryStore.artworkImage(for: track.artworkFileName),
@@ -521,8 +528,7 @@ struct NowPlayingView: View {
                     cornerRadius: 0,
                     resolution: .hero
                 )
-                .frame(maxWidth: .infinity)
-                .frame(height: height)
+                .frame(width: width, height: height)
                 .clipped()
                 .mask(
                     LinearGradient(
@@ -663,6 +669,7 @@ struct NowPlayingView: View {
                                         color: style.secondaryForeground
                                     )
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
                                 GlassDiscPair(
                                     isLiked: preferences.isLiked(track),
@@ -677,6 +684,7 @@ struct NowPlayingView: View {
                                     onOpenLyrics: { showingLyrics = true },
                                     onOpenQueue: { showingQueue = true }
                                 )
+                                .fixedSize()
                             }
 
                             SyncedLyricStripView(

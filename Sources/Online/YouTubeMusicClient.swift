@@ -1621,18 +1621,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
                !videoId.isEmpty,
                !seenIds.contains(videoId) {
                 let title = extractText(from: renderer["title"]) ?? "Unknown Title"
-                let byline = extractRunsTexts(from: renderer["longBylineText"] ?? renderer["shortBylineText"])
-                    .filter { $0 != " • " && $0 != " · " }
-                let artist = byline.first ?? "YouTube Music"
-                let album = byline.count > 1 ? byline[1] : "YouTube Music"
-                let duration = parseDurationString(extractText(from: renderer["lengthText"])) ?? 0
+                let bylineRuns = extractRunsTexts(from: renderer["longBylineText"] ?? renderer["shortBylineText"])
+                let parsedMeta = parseMetadataRuns(bylineRuns)
+                let duration = parseDurationString(extractText(from: renderer["lengthText"])) ?? parsedMeta.durationSeconds
                 let thumb = extractBestThumbnailURL(from: renderer["thumbnail"])
                 seenIds.insert(videoId)
                 tracks.append(makeOnlineTrack(
                     videoId: videoId,
                     title: title,
-                    artist: artist,
-                    album: album,
+                    artist: parsedMeta.artist,
+                    album: parsedMeta.album,
                     durationSeconds: duration,
                     artworkURL: thumb
                 ))
@@ -1655,32 +1653,16 @@ public final class YouTubeMusicClient: @unchecked Sendable {
         let titleRuns = extractFlexColumnRuns(flexColumns[0])
         guard let title = titleRuns.first, !title.isEmpty else { return nil }
 
-        var subtitleParts: [String] = []
-        if flexColumns.count > 1 {
-            subtitleParts = extractFlexColumnRuns(flexColumns[1]).filter {
-                let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !t.isEmpty && t != "•" && t != "·" && t.lowercased() != "song" && t.lowercased() != "video"
-            }
-        }
-
-        var durationSeconds: Double = 0
-        if let last = subtitleParts.last, let parsed = parseDurationString(last) {
-            durationSeconds = parsed
-            subtitleParts.removeLast()
-        }
-        // Drop view/play count suffixes like "12M plays"
-        subtitleParts.removeAll { $0.localizedCaseInsensitiveContains("plays") || $0.localizedCaseInsensitiveContains("views") }
-
-        let artist = subtitleParts.first ?? "YouTube Music"
-        let album = subtitleParts.count > 1 ? subtitleParts[1] : "YouTube Music"
+        let subtitleRuns = flexColumns.count > 1 ? extractFlexColumnRuns(flexColumns[1]) : []
+        let parsedMeta = parseMetadataRuns(subtitleRuns)
         let thumb = extractBestThumbnailURL(from: renderer["thumbnail"])
 
         return makeOnlineTrack(
             videoId: videoId,
             title: title,
-            artist: artist,
-            album: album,
-            durationSeconds: durationSeconds,
+            artist: parsedMeta.artist,
+            album: parsedMeta.album,
+            durationSeconds: parsedMeta.durationSeconds,
             artworkURL: thumb
         )
     }
@@ -1690,21 +1672,61 @@ public final class YouTubeMusicClient: @unchecked Sendable {
             return nil
         }
         guard let title = extractText(from: renderer["title"]), !title.isEmpty else { return nil }
-        let subtitleParts = extractRunsTexts(from: renderer["subtitle"]).filter {
-            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !t.isEmpty && t != "•" && t != "·" && t.lowercased() != "song" && t.lowercased() != "video"
-        }
-        let artist = subtitleParts.first ?? "YouTube Music"
+        let parsedMeta = parseMetadataRuns(extractRunsTexts(from: renderer["subtitle"]))
         let thumb = extractBestThumbnailURL(from: renderer["thumbnailRenderer"])
 
         return makeOnlineTrack(
             videoId: videoId,
             title: title,
-            artist: artist,
+            artist: parsedMeta.artist,
             album: "YouTube Music",
-            durationSeconds: 0,
+            durationSeconds: parsedMeta.durationSeconds,
             artworkURL: thumb
         )
+    }
+
+    /// Groups YouTube Music subtitle/byline `runs` into bullet-separated (`•` / `·`) semantic fields
+    /// so multi-artist credits joined by `", "` or `" & "` stay intact instead of leaking `","` as
+    /// the album name.
+    public static func parseMetadataRuns(_ runs: [String]) -> (artist: String, album: String, durationSeconds: Double) {
+        var rawSegments: [String] = []
+        var current = ""
+        for run in runs {
+            let trimmed = run.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed == "•" || trimmed == "·" {
+                let candidate = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    rawSegments.append(candidate)
+                }
+                current = ""
+            } else {
+                current += run
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            rawSegments.append(tail)
+        }
+
+        var segments = rawSegments.filter { seg in
+            let lower = seg.lowercased()
+            guard lower != "song", lower != "video" else { return false }
+            return seg.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        }
+
+        var durationSeconds: Double = 0
+        if let last = segments.last, let parsed = parseDurationString(last) {
+            durationSeconds = parsed
+            segments.removeLast()
+        }
+
+        segments.removeAll { seg in
+            seg.localizedCaseInsensitiveContains("plays") || seg.localizedCaseInsensitiveContains("views")
+        }
+
+        let artist = segments.first ?? "YouTube Music"
+        let album = segments.count > 1 ? segments[1] : "YouTube Music"
+        return (artist, album, durationSeconds)
     }
 
     private static func makeOnlineTrack(

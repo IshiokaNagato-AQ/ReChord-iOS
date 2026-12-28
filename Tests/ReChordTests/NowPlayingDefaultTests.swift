@@ -2,6 +2,8 @@
 // See LICENSE and NOTICE for full license text and upstream credits.
 
 import CoreGraphics
+import SwiftUI
+import UIKit
 import XCTest
 @testable import ReChord
 
@@ -47,6 +49,43 @@ final class NowPlayingDefaultTests: XCTestCase {
             NowPlayingOriginCaption.resolve(activeSourceName: nil, track: localNoAlbum),
             "Playing from Library"
         )
+
+        // Punctuation-only album or source names (e.g. stray ",") must fall back cleanly.
+        let punctuationAlbum = makeTrack(title: "Daybreak", album: ",", videoId: "vid_comma")
+        XCTAssertEqual(
+            NowPlayingOriginCaption.resolve(activeSourceName: nil, track: punctuationAlbum),
+            "Playing from YouTube Music"
+        )
+        XCTAssertEqual(
+            NowPlayingOriginCaption.resolve(activeSourceName: " , ", track: track),
+            "Playing from The ReVe Festival"
+        )
+        XCTAssertEqual(
+            NowPlayingOriginCaption.resolve(activeSourceName: "•", track: punctuationAlbum),
+            "Playing from YouTube Music"
+        )
+    }
+
+    @MainActor
+    func testMarqueeTextNeverExpandsBeyondProposedViewportWidth() {
+        let longTitle = "Carmen, WD 31, Act I: L'amour est un oiseau rebelle (Habanera)"
+        let longArtist = "Georges Prêtre, Maria Callas & Choeurs et Orchestre du Théâtre National de l'Opéra de Paris"
+        let host = UIHostingController(
+            rootView: VStack(alignment: .leading, spacing: 3) {
+                ReChordMarqueeText(text: longTitle, font: .title2.bold(), color: .white)
+                ReChordMarqueeText(text: longArtist, font: .subheadline.weight(.medium), color: .gray)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        )
+
+        let proposedWidth: CGFloat = 280
+        let fitted = host.sizeThatFits(in: CGSize(width: proposedWidth, height: 120))
+        XCTAssertLessThanOrEqual(
+            fitted.width,
+            proposedWidth + 1,
+            "ReChordMarqueeText must never push NowPlayingView wider than the proposed column width"
+        )
+        XCTAssertGreaterThan(fitted.height, 20)
     }
 
     func testSyncedLyricStripSplitsWordTimedLines() {
