@@ -333,7 +333,7 @@ final class LosslessAuditFixesTests: XCTestCase {
             totalLength: 128,
             range: 0..<128,
             data: cdData,
-            metadata: AudioCacheStreamMetadata(mimeType: "audio/flac", sampleRateHz: 44_100, durationSeconds: 180, clientName: "Qobuz", bitDepth: 16, losslessOrigin: "Qobuz")
+            metadata: AudioCacheStreamMetadata(mimeType: "audio/flac", sampleRateHz: 44_100, durationSeconds: 180, clientName: "Monochrome", bitDepth: 16, losslessOrigin: "Monochrome")
         ))
 
         let prefs = LosslessPreferencesStore(defaults: defaults)
@@ -365,7 +365,7 @@ final class LosslessAuditFixesTests: XCTestCase {
                     expiresAtMs: 0,
                     bitsPerSample: 24,
                     sampleRateHz: 192_000,
-                    origin: "Qobuz",
+                    origin: "Monochrome",
                     formatId: FlacQuality.max.rawValue
                 )
             },
@@ -553,49 +553,6 @@ final class LosslessAuditFixesTests: XCTestCase {
         let probe = await client.testConnection(addon: addon)
         XCTAssertTrue(probe.ok)
         XCTAssertEqual(probe.tracksFound, 1)
-    }
-
-    // MARK: - Finding #6: Qobuz manual credentials login
-
-    func testQobuzManualCredentialsLoginValidatesWithoutWebScraping() async {
-        let webFetchCalls = AtomicInt()
-        AuditMockURLProtocol.reset { req in
-            XCTAssertEqual(req.value(forHTTPHeaderField: "X-App-Id"), "950096963")
-            XCTAssertEqual(req.value(forHTTPHeaderField: "X-User-Auth-Token"), "manual_tok_123")
-            let body = """
-            {
-              "email": "manual@example.com",
-              "credential": { "parameters": { "lossless_streaming": true, "hires_streaming": true } }
-            }
-            """
-            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
-        }
-
-        let client = QobuzLoginClient(
-            urlSession: makeMockSession(),
-            webCredentialsFetcher: {
-                _ = webFetchCalls.increment()
-                return nil
-            }
-        )
-
-        let badId = await client.loginWithManualCredentials(appId: "abc", appSecret: "0123456789abcdef0123456789abcdef", token: "manual_tok_123")
-        XCTAssertEqual(badId, .invalidCredentials)
-
-        let ok = await client.loginWithManualCredentials(
-            appId: "950096963",
-            appSecret: "0123456789abcdef0123456789abcdef",
-            token: "manual_tok_123"
-        )
-        if case let .success(creds) = ok {
-            XCTAssertEqual(creds.appId, "950096963")
-            XCTAssertEqual(creds.appSecret, "0123456789abcdef0123456789abcdef")
-            XCTAssertEqual(creds.token, "manual_tok_123")
-            XCTAssertEqual(creds.email, "manual@example.com")
-        } else {
-            XCTFail("Expected .success for manual Qobuz credentials, got \(ok)")
-        }
-        XCTAssertEqual(webFetchCalls.value, 0)
     }
 
     // MARK: - Deep FLAC Playback Audit Fixes (BUG-F1..BUG-F5)

@@ -130,33 +130,6 @@ final class LosslessCoreTests: XCTestCase {
         XCTAssertGreaterThan(studioScore - liveScore, 0.20)
     }
 
-    func testQobuzCandidateMatcherSupportsDistinctiveSubsetAndSymbols() {
-        let query = TrackQuery(
-            artist: "¥$, Kanye West, Ty Dolla $ign",
-            title: "CARNIVAL (feat. Rich The Kid)",
-            durationMs: 264_000
-        )
-        let score = QobuzCandidateMatcher.confidence(
-            query: query,
-            candTitle: "CARNIVAL",
-            candArtist: "¥$",
-            candIsrc: nil,
-            candDurationSec: 264,
-            candStreamable: true
-        )
-        XCTAssertGreaterThanOrEqual(score, 0.99)
-
-        let unstreamable = QobuzCandidateMatcher.confidence(
-            query: query,
-            candTitle: "CARNIVAL",
-            candArtist: "¥$",
-            candIsrc: nil,
-            candDurationSec: 264,
-            candStreamable: false
-        )
-        XCTAssertEqual(unstreamable, 0)
-    }
-
     // MARK: - FlacStreamRegistry (Priority, Cancellation, Timeout Fallback)
 
     func testFlacStreamRegistryRespectsPriorityAndCancelsLowerPriorityTasks() async {
@@ -170,12 +143,12 @@ final class LosslessCoreTests: XCTestCase {
             sampleRateHz: 44_100,
             origin: "Monochrome"
         )
-        let qobuzStream = FlacStreamUrl(
-            url: URL(string: "https://streaming-qobuz-std.akamaized.net/file.flac")!,
+        let addonStream = FlacStreamUrl(
+            url: URL(string: "https://cdn.addon.example.com/file.flac")!,
             expiresAtMs: 0,
             bitsPerSample: 24,
             sampleRateHz: 96_000,
-            origin: "Qobuz"
+            origin: "FLAC Mirror"
         )
 
         let registry = FlacStreamRegistry(
@@ -183,18 +156,22 @@ final class LosslessCoreTests: XCTestCase {
                 try? await Task.sleep(nanoseconds: 20_000_000)
                 return monoStream
             },
-            qobuz: { _, _ in
-                do {
-                    try await Task.sleep(nanoseconds: 2_000_000_000)
-                    return qobuzStream
-                } catch {
-                    lock.lock()
-                    lowerCancelled = true
-                    lock.unlock()
-                    return nil
-                }
+            providerOrder: { [LosslessProviderID.monochrome, "addon:mirror"] },
+            dynamicResolvers: {
+                [
+                    "addon:mirror": { _, _ in
+                        do {
+                            try await Task.sleep(nanoseconds: 2_000_000_000)
+                            return addonStream
+                        } catch {
+                            lock.lock()
+                            lowerCancelled = true
+                            lock.unlock()
+                            return nil
+                        }
+                    }
+                ]
             },
-            providerOrder: { [LosslessProviderID.monochrome, LosslessProviderID.qobuz] },
             timeoutNanoseconds: 2_000_000_000
         )
 
@@ -210,12 +187,12 @@ final class LosslessCoreTests: XCTestCase {
     }
 
     func testFlacStreamRegistryFallsBackToCompletedLowerPriorityAfterSharedTimeout() async {
-        let qobuzStream = FlacStreamUrl(
-            url: URL(string: "https://streaming-qobuz-std.akamaized.net/file.flac")!,
+        let addonStream = FlacStreamUrl(
+            url: URL(string: "https://cdn.addon.example.com/file.flac")!,
             expiresAtMs: 0,
             bitsPerSample: 24,
             sampleRateHz: 96_000,
-            origin: "Qobuz"
+            origin: "FLAC Mirror"
         )
 
         let registry = FlacStreamRegistry(
@@ -223,15 +200,19 @@ final class LosslessCoreTests: XCTestCase {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 return nil
             },
-            qobuz: { _, _ in
-                return qobuzStream
+            providerOrder: { [LosslessProviderID.monochrome, "addon:mirror"] },
+            dynamicResolvers: {
+                [
+                    "addon:mirror": { _, _ in
+                        return addonStream
+                    }
+                ]
             },
-            providerOrder: { [LosslessProviderID.monochrome, LosslessProviderID.qobuz] },
             timeoutNanoseconds: 120_000_000
         )
 
         let winner = await registry.resolve(query: TrackQuery(artist: "Artist", title: "Song"), requestedQuality: .hiRes)
-        XCTAssertEqual(winner?.origin, "Qobuz")
+        XCTAssertEqual(winner?.origin, "FLAC Mirror")
     }
 
     // MARK: - UTType, Cache Isolation ("flac" vs "yt") & PlaybackController Lossless Routing
@@ -265,9 +246,9 @@ final class LosslessCoreTests: XCTestCase {
                 mimeType: "audio/flac",
                 sampleRateHz: 96_000,
                 durationSeconds: 180,
-                clientName: "Qobuz",
+                clientName: "Monochrome",
                 bitDepth: 24,
-                losslessOrigin: "Qobuz"
+                losslessOrigin: "Monochrome"
             )
         )
         let ytWritten = cache.writeSync(
@@ -293,7 +274,7 @@ final class LosslessCoreTests: XCTestCase {
         let latestYT = cache.latestFullyCachedEntrySync(source: AudioDiskCache.defaultSource, videoId: "vid123")
         XCTAssertEqual(latestFlac?.source, "flac")
         XCTAssertEqual(latestFlac?.bitDepth, 24)
-        XCTAssertEqual(latestFlac?.losslessOrigin, "Qobuz")
+        XCTAssertEqual(latestFlac?.losslessOrigin, "Monochrome")
         XCTAssertEqual(latestYT?.source, "yt")
         XCTAssertEqual(latestYT?.itag, 140)
     }
@@ -414,14 +395,14 @@ final class LosslessCoreTests: XCTestCase {
             expiresAtMs: 0,
             bitsPerSample: 24,
             sampleRateHz: 96_000,
-            origin: "Qobuz"
+            origin: "Monochrome"
         ).toResolvedAudioStream()
 
         XCTAssertTrue(hiRes.isFLAC)
         XCTAssertTrue(hiRes.isLosslessStream)
         XCTAssertTrue(hiRes.isHiResStream)
         XCTAssertEqual(hiRes.cacheSource, "flac")
-        XCTAssertEqual(hiRes.displayQualityLine, "Hi-Res FLAC · 24-bit / 96 kHz · Qobuz")
+        XCTAssertEqual(hiRes.displayQualityLine, "Hi-Res FLAC · 24-bit / 96 kHz · Monochrome")
 
         let cd = FlacStreamUrl(
             url: URL(string: "https://tracks.monochrome.st/track/42")!,

@@ -8,14 +8,12 @@ import SwiftUI
 
 private enum ProviderConfigSheetRoute: Identifiable, Equatable {
     case monochrome
-    case qobuz
     case addon(String)
     case addHttpAddon
 
     var id: String {
         switch self {
         case .monochrome: return "monochrome"
-        case .qobuz: return "qobuz"
         case .addon(let addonID): return "addon:\(addonID)"
         case .addHttpAddon: return "add_http_addon"
         }
@@ -29,14 +27,13 @@ struct AudioQualitySourcesView: View {
     @State private var losslessPrefs = LosslessPreferencesStore.shared
     @State private var monochromeServers = MonochromeServerStore.shared
     @State private var monochromeSession = MonochromeSessionStore.shared
-    @State private var qobuzStore = QobuzCredentialStore.shared
     @State private var addonStore = BitChordAddonStore.shared
     @State private var activeSheet: ProviderConfigSheetRoute?
     @State private var editMode: EditMode = .inactive
     @Environment(\.rechordPalette) private var palette
 
     private var availableProviderIDs: [String] {
-        [LosslessProviderID.monochrome, LosslessProviderID.qobuz] + addonStore.addons.map(\.providerID)
+        [LosslessProviderID.monochrome] + addonStore.addons.map(\.providerID)
     }
 
     private var orderedProviderIDs: [String] {
@@ -185,12 +182,6 @@ struct AudioQualitySourcesView: View {
                     sessionStore: monochromeSession
                 )
                 .environment(\.rechordPalette, palette)
-            case .qobuz:
-                QobuzConfigSheet(
-                    losslessPrefs: losslessPrefs,
-                    credentialStore: qobuzStore
-                )
-                .environment(\.rechordPalette, palette)
             case .addon(let addonID):
                 if let addon = addonStore.addons.first(where: { $0.id == addonID }) {
                     HttpAddonConfigSheet(
@@ -216,8 +207,6 @@ struct AudioQualitySourcesView: View {
     private func openSheet(for providerID: String) {
         if providerID == LosslessProviderID.monochrome {
             activeSheet = .monochrome
-        } else if providerID == LosslessProviderID.qobuz {
-            activeSheet = .qobuz
         } else if providerID.hasPrefix("addon:") {
             let addonID = String(providerID.dropFirst("addon:".count))
             activeSheet = .addon(addonID)
@@ -265,19 +254,6 @@ struct AudioQualitySourcesView: View {
             }
             let suffix = monochromeSession.hasVerifiedSession ? " · Session active" : ""
             return ("Monochrome", baseText + suffix, losslessOn ? .green : .secondary)
-
-        case LosslessProviderID.qobuz:
-            if !losslessPrefs.qobuzEnabled {
-                return ("Qobuz", "Disabled", .secondary)
-            }
-            if qobuzStore.isConnected {
-                if qobuzStore.needsReauth {
-                    return ("Qobuz", "Session expired — tap to reconnect", .orange)
-                }
-                let acct = qobuzStore.accountEmail ?? "Connected"
-                return ("Qobuz", "Ready · \(acct)", losslessOn ? .green : .secondary)
-            }
-            return ("Qobuz", "Not signed in — tap to connect paid account", .secondary)
 
         default:
             let addonID = providerID.hasPrefix("addon:") ? String(providerID.dropFirst("addon:".count)) : providerID
@@ -506,185 +482,6 @@ private struct MonochromeConfigSheet: View {
                     }
                 }
                 isProbing = false
-            }
-        }
-    }
-}
-
-// MARK: - Qobuz Config Sheet
-
-private struct QobuzConfigSheet: View {
-    @Bindable var losslessPrefs: LosslessPreferencesStore
-    var credentialStore: QobuzCredentialStore
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var authMode = 0 // 0 = Email/Password, 1 = Auth Token, 2 = Manual (App ID + Secret + Token)
-    @State private var email = ""
-    @State private var password = ""
-    @State private var authToken = ""
-    @State private var manualAppId = ""
-    @State private var manualAppSecret = ""
-    @State private var isSubmitting = false
-    @State private var feedbackMessage: String?
-    @State private var feedbackIsError = false
-
-    private var canSubmit: Bool {
-        guard !isSubmitting else { return false }
-        switch authMode {
-        case 0:
-            return !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
-        case 1:
-            return !authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        default:
-            return !manualAppId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !manualAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Toggle("Enable Qobuz", isOn: $losslessPrefs.qobuzEnabled)
-                }
-
-                if credentialStore.isConnected {
-                    Section {
-                        LabeledContent("Account", value: credentialStore.accountEmail ?? "Connected via Token")
-                        LabeledContent(
-                            "Status",
-                            value: credentialStore.needsReauth ? "Expired — Reconnect Required" : "Ready"
-                        )
-                        Button(role: .destructive) {
-                            credentialStore.disconnect()
-                            feedbackMessage = nil
-                        } label: {
-                            Label("Disconnect Qobuz", systemImage: "rectangle.portrait.and.arrow.right")
-                        }
-                    } header: {
-                        Text("Connected Account")
-                    } footer: {
-                        Text("Your Qobuz credentials are stored exclusively in the iOS Keychain on this device.")
-                    }
-                }
-
-                if !credentialStore.isConnected || credentialStore.needsReauth {
-                    Section {
-                        Picker("Sign-In Method", selection: $authMode) {
-                            Text("Email").tag(0)
-                            Text("Token").tag(1)
-                            Text("Manual").tag(2)
-                        }
-                        .pickerStyle(.segmented)
-
-                        if authMode == 0 {
-                            TextField("Qobuz Email", text: $email)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.emailAddress)
-                            SecureField("Password", text: $password)
-                        } else if authMode == 1 {
-                            SecureField("X-User-Auth-Token", text: $authToken)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        } else {
-                            TextField("App ID (9 digits)", text: $manualAppId)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.numberPad)
-                            SecureField("App Secret (32-char hex)", text: $manualAppSecret)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            SecureField("X-User-Auth-Token", text: $authToken)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        }
-
-                        if let feedbackMessage {
-                            Text(feedbackMessage)
-                                .font(.caption)
-                                .foregroundStyle(feedbackIsError ? .red : .green)
-                        }
-
-                        Button {
-                            submitLogin()
-                        } label: {
-                            HStack {
-                                if isSubmitting {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                }
-                                Text(authMode == 0
-                                     ? "Sign In to Qobuz"
-                                     : (authMode == 1 ? "Verify & Connect Token" : "Verify & Connect Manual Credentials"))
-                            }
-                        }
-                        .disabled(!canSubmit)
-                    } header: {
-                        Text("Connect Paid Qobuz Account")
-                    } footer: {
-                        Text("Requires an active paid Qobuz subscription (Studio or Sublime) for lossless FLAC and Hi-Res streaming. Use Manual if automatic web-credential lookup is unavailable.")
-                    }
-                }
-            }
-            .navigationTitle("Qobuz")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-    }
-
-    private func submitLogin() {
-        isSubmitting = true
-        feedbackMessage = nil
-        feedbackIsError = false
-        let mode = authMode
-        let enteredEmail = email
-        let enteredPassword = password
-        let enteredToken = authToken
-        let enteredAppId = manualAppId
-        let enteredAppSecret = manualAppSecret
-
-        Task {
-            let client = QobuzLoginClient()
-            let result: QobuzLoginResult
-            if mode == 0 {
-                result = await client.login(email: enteredEmail, password: enteredPassword)
-            } else if mode == 1 {
-                result = await client.loginWithToken(enteredToken)
-            } else {
-                result = await client.loginWithManualCredentials(
-                    appId: enteredAppId,
-                    appSecret: enteredAppSecret,
-                    token: enteredToken
-                )
-            }
-            await MainActor.run {
-                isSubmitting = false
-                switch result {
-                case .success(let creds):
-                    credentialStore.save(creds)
-                    password = ""
-                    authToken = ""
-                    manualAppSecret = ""
-                    feedbackIsError = false
-                    feedbackMessage = "Connected Qobuz account."
-                case .invalidCredentials:
-                    feedbackIsError = true
-                    feedbackMessage = mode == 0
-                        ? "Invalid Qobuz email or password."
-                        : (mode == 1 ? "Invalid or expired Qobuz auth token." : "Invalid App ID, App Secret, or auth token.")
-                case .freeAccount:
-                    feedbackIsError = true
-                    feedbackMessage = "This Qobuz account does not include lossless streaming. A paid Qobuz subscription is required."
-                case .error(let message):
-                    feedbackIsError = true
-                    feedbackMessage = message
-                }
             }
         }
     }

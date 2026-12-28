@@ -2,7 +2,6 @@
 // See LICENSE and NOTICE for full license text and upstream credits.
 // Fuzzy lossless track matching adapted from MuwMx/YumaPlayer (GNU GPL-3.0):
 //   - flaccore/src/re/muwmix/yuma/flaccore/match/TrackMatcher.kt
-//   - flaccore/src/re/muwmix/yuma/flaccore/qobuz/QobuzCandidateMatcher.kt
 
 import Foundation
 
@@ -325,93 +324,5 @@ public enum FlacTrackMatcher {
         }
         parts.append(String(text[cursor...]))
         return parts
-    }
-}
-
-/// Confidence scorer for Qobuz catalog candidates (adapted from YumaPlayer `QobuzCandidateMatcher.kt`).
-public enum QobuzCandidateMatcher {
-    public static let minConfidence: Float = 0.50
-
-    private static let parensRegex = try! NSRegularExpression(pattern: #"\([^)]*\)"#, options: [])
-    private static let bracketsRegex = try! NSRegularExpression(pattern: #"\[[^\]]*\]"#, options: [])
-    private static let featRegex = try! NSRegularExpression(pattern: #"(?i)\b(feat\.?|ft\.?|featuring)\b.*"#, options: [])
-    private static let apostropheRegex = try! NSRegularExpression(pattern: #"['’`]"#, options: [])
-    private static let keepAlphaNumSymRegex = try! NSRegularExpression(pattern: #"[^\p{L}\p{N}\p{S}\s]"#, options: [])
-    private static let multiSpaceRegex = try! NSRegularExpression(pattern: #"\s+"#, options: [])
-
-    public static func confidence(
-        query: TrackQuery,
-        candTitle: String,
-        candArtist: String,
-        candIsrc: String?,
-        candDurationSec: Int,
-        candStreamable: Bool
-    ) -> Float {
-        guard candStreamable else { return 0 }
-
-        if let queryIsrc = query.isrc?.trimmingCharacters(in: .whitespacesAndNewlines), !queryIsrc.isEmpty,
-           let candidateIsrc = candIsrc?.trimmingCharacters(in: .whitespacesAndNewlines), !candidateIsrc.isEmpty,
-           queryIsrc.caseInsensitiveCompare(candidateIsrc) == .orderedSame {
-            return 0.95
-        }
-
-        let titleSim = jaccard(normalize(query.title), normalize(candTitle))
-        let artistSim = artistSimilarity(normalize(query.artist), normalize(candArtist))
-
-        let durationFactor: Float = {
-            guard let queryMs = query.durationMs, queryMs > 0, candDurationSec > 0 else { return 1.0 }
-            let candidateMs = Int64(candDurationSec) * 1000
-            let drift = Double(abs(queryMs - candidateMs)) / Double(queryMs)
-            if drift < 0.05 { return 1.0 }
-            if drift < 0.10 { return 0.85 }
-            if drift < 0.20 { return 0.60 }
-            return 0.30
-        }()
-
-        return titleSim * artistSim * durationFactor
-    }
-
-    public static func normalize(_ s: String) -> String {
-        var text = s.lowercased()
-        text = replace(parensRegex, in: text, with: " ")
-        text = replace(bracketsRegex, in: text, with: " ")
-        text = replace(featRegex, in: text, with: " ")
-        text = replace(apostropheRegex, in: text, with: "")
-        text = replace(keepAlphaNumSymRegex, in: text, with: " ")
-        text = replace(multiSpaceRegex, in: text, with: " ")
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public static func jaccard(_ a: String, _ b: String) -> Float {
-        let setA = Set(a.split(separator: " ").map(String.init))
-        let setB = Set(b.split(separator: " ").map(String.init))
-        guard !setA.isEmpty, !setB.isEmpty else { return 0 }
-        let inter = Float(setA.intersection(setB).count)
-        let union = Float(setA.union(setB).count)
-        return inter / union
-    }
-
-    public static func artistSimilarity(_ a: String, _ b: String) -> Float {
-        let setA = Set(a.split(separator: " ").map(String.init))
-        let setB = Set(b.split(separator: " ").map(String.init))
-        guard !setA.isEmpty, !setB.isEmpty else { return 0 }
-
-        let inter = setA.intersection(setB)
-        let union = setA.union(setB)
-        let jaccardScore = Float(inter.count) / Float(union.count)
-
-        let smallerSize = min(setA.count, setB.count)
-        let smallerFullyCovered = inter.count == smallerSize
-        let hasDistinctiveOverlap = inter.contains { token in
-            token.count > 3 || token.contains { ch in !ch.isLetter && !ch.isNumber }
-        }
-
-        let coverageScore: Float = (smallerFullyCovered && hasDistinctiveOverlap) ? 1.0 : 0.0
-        return max(jaccardScore, coverageScore)
-    }
-
-    private static func replace(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }
 }

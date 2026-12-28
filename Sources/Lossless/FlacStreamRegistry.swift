@@ -12,7 +12,6 @@ public typealias FlacProviderResolver = @Sendable (TrackQuery, FlacQuality) asyn
 /// slower lower-priority tasks immediately.
 public final class FlacStreamRegistry: @unchecked Sendable {
     private let monochrome: FlacProviderResolver?
-    private let qobuz: FlacProviderResolver?
     private let providerOrder: @Sendable () -> [String]
     private let dynamicResolvers: @Sendable () -> [String: FlacProviderResolver]
     private let isInteractiveVerificationActive: @Sendable () -> Bool
@@ -22,7 +21,6 @@ public final class FlacStreamRegistry: @unchecked Sendable {
 
     public init(
         monochrome: FlacProviderResolver? = nil,
-        qobuz: FlacProviderResolver? = nil,
         providerOrder: @escaping @Sendable () -> [String] = { LosslessProviderID.defaultOrder },
         dynamicResolvers: @escaping @Sendable () -> [String: FlacProviderResolver] = { [:] },
         timeoutNanoseconds: UInt64 = 12_000_000_000,
@@ -31,7 +29,6 @@ public final class FlacStreamRegistry: @unchecked Sendable {
         postInteractionGraceNanoseconds: UInt64 = 6_000_000_000
     ) {
         self.monochrome = monochrome
-        self.qobuz = qobuz
         self.providerOrder = providerOrder
         self.dynamicResolvers = dynamicResolvers
         self.timeoutNanoseconds = timeoutNanoseconds
@@ -44,9 +41,6 @@ public final class FlacStreamRegistry: @unchecked Sendable {
         var available: [String: FlacProviderResolver] = dynamicResolvers()
         if let monochrome {
             available[LosslessProviderID.monochrome] = monochrome
-        }
-        if let qobuz {
-            available[LosslessProviderID.qobuz] = qobuz
         }
         guard !available.isEmpty else { return nil }
 

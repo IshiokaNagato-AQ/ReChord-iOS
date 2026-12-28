@@ -26,16 +26,16 @@ final class AudioOutputIndicatorTests: XCTestCase {
     func testHiResFlacOnMatchingUsbDacShowsNativeMatch() {
         let track = makeOnlineTrack()
         let stream = ResolvedAudioStream(
-            url: URL(string: "https://cdn.qobuz.com/track.flac")!,
+            url: URL(string: "https://tracks.monochrome.st/track/96k")!,
             headers: [:],
             mimeType: "audio/flac",
             bitrateKbps: nil,
             sampleRateHz: 96_000,
-            clientName: "Qobuz",
+            clientName: "Monochrome",
             isHLS: false,
             durationSeconds: 429,
             bitDepth: 24,
-            losslessOrigin: "Qobuz",
+            losslessOrigin: "Monochrome",
             cacheSource: AudioDiskCache.flacSource,
             cacheFormatId: FlacQuality.hiRes.rawValue
         )
@@ -56,12 +56,12 @@ final class AudioOutputIndicatorTests: XCTestCase {
 
         XCTAssertEqual(model.tier, .hiResLossless)
         XCTAssertEqual(model.miniBadgeText, "HI-RES 24/96")
-        XCTAssertEqual(model.sourcePillText, "Hi-Res FLAC · 24-bit / 96 kHz · Qobuz")
+        XCTAssertEqual(model.sourcePillText, "Hi-Res FLAC · 24-bit / 96 kHz · Monochrome")
         XCTAssertEqual(model.rateStatus, .nativeMatch)
         XCTAssertEqual(model.outputSymbolName, "cable.connector")
         XCTAssertEqual(model.outputPillText, "USB-C DAC · 96 kHz · Native")
         XCTAssertFalse(model.isFromDiskCache)
-        XCTAssertEqual(model.sourceOriginLabel, "Qobuz")
+        XCTAssertEqual(model.sourceOriginLabel, "Monochrome")
     }
 
     func testHiResFlacOnBuiltInSpeakerShowsResampledOutput() {

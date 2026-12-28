@@ -16,7 +16,7 @@ public enum PlaybackSource: String, Codable, Equatable, Sendable {
     case flac = "flac"
 }
 
-/// Lossless FLAC quality tiers matching Qobuz `format_id` values.
+/// Lossless FLAC quality tiers.
 public enum FlacQuality: Int, CaseIterable, Codable, Identifiable, Sendable {
     /// CD Quality — 16-bit / 44.1 kHz FLAC.
     case cd = 6
@@ -295,16 +295,14 @@ public struct FlacStreamUrl: Equatable, Sendable {
     }
 }
 
-/// Built-in lossless provider identifiers matching YumaPlayer (`monochrome`, `qbdlx`).
+/// Built-in lossless provider identifiers.
 public enum LosslessProviderID {
     public static let monochrome = "monochrome"
-    public static let qobuz = "qbdlx"
-    public static let defaultOrder: [String] = [monochrome, qobuz]
+    public static let defaultOrder: [String] = [monochrome]
 
     public static func displayName(for id: String, addonNameLookup: ((String) -> String?)? = nil) -> String {
         switch id {
         case monochrome: return "Monochrome"
-        case qobuz: return "Qobuz"
         default:
             if let name = addonNameLookup?(id), !name.isEmpty {
                 return name
@@ -333,7 +331,6 @@ public struct LosslessPreferencesSnapshot: Equatable, Sendable {
     public let flacQuality: FlacQuality
     public let providerOrder: [String]
     public let monochromeEnabled: Bool
-    public let qobuzEnabled: Bool
 
     public init(
         enableLossless: Bool = false,
@@ -341,8 +338,7 @@ public struct LosslessPreferencesSnapshot: Equatable, Sendable {
         bypassOnMetered: Bool = true,
         flacQuality: FlacQuality = .hiRes,
         providerOrder: [String] = LosslessProviderID.defaultOrder,
-        monochromeEnabled: Bool = true,
-        qobuzEnabled: Bool = true
+        monochromeEnabled: Bool = true
     ) {
         self.enableLossless = enableLossless
         self.losslessOnlyMode = losslessOnlyMode
@@ -350,7 +346,6 @@ public struct LosslessPreferencesSnapshot: Equatable, Sendable {
         self.flacQuality = flacQuality
         self.providerOrder = providerOrder
         self.monochromeEnabled = monochromeEnabled
-        self.qobuzEnabled = qobuzEnabled
     }
 
     public func shouldAttemptLossless(isMetered: Bool) -> Bool {
@@ -377,7 +372,7 @@ public struct LosslessPreferencesSnapshot: Equatable, Sendable {
         let parsedOrder = orderRaw
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && $0 != "qbdlx" }
         let order = parsedOrder.isEmpty ? LosslessProviderID.defaultOrder : parsedOrder
 
         let monochromeEnabled: Bool = {
@@ -386,12 +381,6 @@ public struct LosslessPreferencesSnapshot: Equatable, Sendable {
             }
             return defaults.bool(forKey: LosslessPreferencesStore.monochromeEnabledKey)
         }()
-        let qobuzEnabled: Bool = {
-            if defaults.object(forKey: LosslessPreferencesStore.qobuzEnabledKey) == nil {
-                return true
-            }
-            return defaults.bool(forKey: LosslessPreferencesStore.qobuzEnabledKey)
-        }()
 
         return LosslessPreferencesSnapshot(
             enableLossless: enableLossless,
@@ -399,8 +388,7 @@ public struct LosslessPreferencesSnapshot: Equatable, Sendable {
             bypassOnMetered: bypassOnMetered,
             flacQuality: flacQuality,
             providerOrder: order,
-            monochromeEnabled: monochromeEnabled,
-            qobuzEnabled: qobuzEnabled
+            monochromeEnabled: monochromeEnabled
         )
     }
 }
@@ -416,7 +404,6 @@ public final class LosslessPreferencesStore: @unchecked Sendable {
     public static let flacQualityKey = "rechord.lossless.quality"
     public static let providerOrderKey = "rechord.lossless.providerOrder"
     public static let monochromeEnabledKey = "rechord.lossless.monochrome.enabled"
-    public static let qobuzEnabledKey = "rechord.lossless.qobuz.enabled"
 
     private let defaults: UserDefaults
 
@@ -450,10 +437,6 @@ public final class LosslessPreferencesStore: @unchecked Sendable {
         didSet { defaults.set(monochromeEnabled, forKey: Self.monochromeEnabledKey) }
     }
 
-    public var qobuzEnabled: Bool {
-        didSet { defaults.set(qobuzEnabled, forKey: Self.qobuzEnabledKey) }
-    }
-
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let snap = LosslessPreferencesSnapshot.current(defaults: defaults)
@@ -463,7 +446,6 @@ public final class LosslessPreferencesStore: @unchecked Sendable {
         self.flacQuality = snap.flacQuality
         self.providerOrder = snap.providerOrder
         self.monochromeEnabled = snap.monochromeEnabled
-        self.qobuzEnabled = snap.qobuzEnabled
     }
 
     public var snapshot: LosslessPreferencesSnapshot {
@@ -473,8 +455,7 @@ public final class LosslessPreferencesStore: @unchecked Sendable {
             bypassOnMetered: bypassOnMetered,
             flacQuality: flacQuality,
             providerOrder: providerOrder,
-            monochromeEnabled: monochromeEnabled,
-            qobuzEnabled: qobuzEnabled
+            monochromeEnabled: monochromeEnabled
         )
     }
 

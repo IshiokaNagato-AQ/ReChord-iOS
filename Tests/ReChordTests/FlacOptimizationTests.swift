@@ -266,13 +266,16 @@ final class FlacOptimizationTests: XCTestCase {
         XCTAssertEqual(cache.count, 1)
     }
 
-    func testStreamUrlCacheParsesExpireAndEtspQueryParameters() {
+    func testStreamUrlCacheParsesExpireQueryParameterAndFallbackTTL() {
         let nowMs: Int64 = 1_700_000_000_000
         let ytURL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?expire=1700009999&itag=140")!
         XCTAssertEqual(StreamUrlCache.computeExpiresAtMs(url: ytURL, nowMs: nowMs), 1_700_009_999_000)
 
-        let qobuzURL = URL(string: "https://streaming-qobuz.cdn/file.flac?etsp=1700012345&hmac=abc")!
-        XCTAssertEqual(StreamUrlCache.computeExpiresAtMs(url: qobuzURL, nowMs: nowMs), 1_700_012_345_000)
+        let plainURL = URL(string: "https://tracks.monochrome.st/track/42")!
+        XCTAssertEqual(
+            StreamUrlCache.computeExpiresAtMs(url: plainURL, nowMs: nowMs),
+            nowMs + StreamUrlCache.defaultFallbackTTLMs
+        )
     }
 
     // MARK: - 3. AggregatorRateLimiter (Token Bucket, 429 Auto-Backoff, Circuit Breaker)

@@ -112,8 +112,8 @@ public final class StreamUrlCache: @unchecked Sendable {
         return entries.count
     }
 
-    /// Extracts expiry timestamp in milliseconds from explicit provider metadata, YouTube `expire=`,
-    /// or Qobuz `etsp=`, falling back to `nowMs + defaultFallbackTTLMs`.
+    /// Extracts expiry timestamp in milliseconds from explicit provider metadata or YouTube
+    /// `expire=` query parameters, falling back to `nowMs + defaultFallbackTTLMs`.
     public static func computeExpiresAtMs(
         url: URL,
         explicitExpiresAtMs: Int64? = nil,
@@ -123,13 +123,10 @@ public final class StreamUrlCache: @unchecked Sendable {
             return explicit
         }
         if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let items = comps.queryItems {
-            for name in ["expire", "etsp"] {
-                if let raw = items.first(where: { $0.name == name })?.value,
-                   let secs = Int64(raw), secs > 0 {
-                    return secs > 10_000_000_000 ? secs : secs * 1000
-                }
-            }
+           let items = comps.queryItems,
+           let raw = items.first(where: { $0.name == "expire" })?.value,
+           let secs = Int64(raw), secs > 0 {
+            return secs > 10_000_000_000 ? secs : secs * 1000
         }
         return nowMs + defaultFallbackTTLMs
     }

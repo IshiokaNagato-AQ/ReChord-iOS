@@ -43,7 +43,6 @@ public struct AggregatorRateLimitState: Equatable, Sendable {
 public actor AggregatorRateLimiter {
     public static let shared = AggregatorRateLimiter()
 
-    public static let qobuzSourceId = "qbdlx_qobuz"
     public static let monochromeSourceId = "monochrome"
 
     private struct Bucket {
@@ -68,14 +67,6 @@ public actor AggregatorRateLimiter {
     ) {
         self.nowMsProvider = nowMs
         self.sleepProvider = sleepNs
-        self.configs[Self.qobuzSourceId] = AggregatorRateLimitConfig(
-            tokensPerSecond: 1.0 / 3.0,
-            burstCapacity: 2.0,
-            backoff429Ms: 60_000,
-            circuitBreakAfter: 5,
-            circuitBreakDurationMs: 10 * 60_000,
-            rateLimitTripsBreaker: false
-        )
         self.configs[Self.monochromeSourceId] = AggregatorRateLimitConfig(
             tokensPerSecond: 1.0 / 1.5,
             burstCapacity: 3.0,
