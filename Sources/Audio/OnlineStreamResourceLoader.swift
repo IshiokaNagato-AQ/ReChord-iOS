@@ -90,9 +90,10 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         var bytesReceivedInCurrentChunk: Int64 = 0
         var bytesDelivered: Int64 = 0
 
-        // Write-through chunk buffer bound to the exact stream identity (key, itag, totalLength)
+        // Write-through chunk buffer bound to the exact stream identity (source, key, itag, totalLength)
         // active when this chunk was issued so B2 re-resolve never splices bytes across entries.
         var chunkStartOffset: Int64 = 0
+        var chunkSource: String = AudioDiskCache.defaultSource
         var chunkCacheKey: String?
         var chunkItag: Int = 0
         var chunkTotalLength: Int64 = 0
@@ -113,12 +114,14 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
         func resetChunkBuffer(
             startOffset: Int64,
+            source: String,
             cacheKey: String?,
             itag: Int,
             totalLength: Int64,
             metadata: AudioCacheStreamMetadata?
         ) {
             self.chunkStartOffset = startOffset
+            self.chunkSource = source
             self.chunkCacheKey = cacheKey
             self.chunkItag = itag
             self.chunkTotalLength = totalLength
@@ -137,6 +140,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private var statesByTaskID: [Int: ChunkedRequestState] = [:]
     private var statesByRequestID: [ObjectIdentifier: ChunkedRequestState] = [:]
     private var knownContentLength: Int64?
+    private var currentSource: String
     private var currentItag: Int
     private var pinnedCacheKey: String?
     private var loggedFirstChunk = false
@@ -168,7 +172,11 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             sampleRateHz: entry.sampleRateHz,
             clientName: entry.clientName ?? "DISK_CACHE",
             isHLS: false,
-            durationSeconds: entry.durationSeconds ?? fallbackDuration
+            durationSeconds: entry.durationSeconds ?? fallbackDuration,
+            bitDepth: entry.bitDepth,
+            losslessOrigin: entry.losslessOrigin,
+            cacheSource: entry.source,
+            cacheFormatId: entry.itag
         )
     }
 
@@ -185,7 +193,8 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         self.diskCache = diskCache
         self.onReResolve = onReResolve
         self.knownContentLength = Self.parseClen(from: stream.url)
-        self.currentItag = AudioDiskCache.parseItag(from: stream.url) ?? 0
+        self.currentSource = stream.cacheSource
+        self.currentItag = stream.cacheFormatId ?? AudioDiskCache.parseItag(from: stream.url) ?? 0
         super.init()
         let config = sessionConfiguration ?? {
             let cfg = URLSessionConfiguration.ephemeral
@@ -418,7 +427,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return nil
         }
         return AudioDiskCache.makeKey(
-            source: AudioDiskCache.defaultSource,
+            source: currentSource,
             videoId: videoId,
             itag: currentItag,
             totalLength: total
@@ -431,7 +440,9 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             bitrateKbps: stream.bitrateKbps,
             sampleRateHz: stream.sampleRateHz,
             durationSeconds: stream.durationSeconds,
-            clientName: stream.clientName
+            clientName: stream.clientName,
+            bitDepth: stream.bitDepth,
+            losslessOrigin: stream.losslessOrigin
         )
     }
 
@@ -459,6 +470,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         let data = state.chunkBuffer
         let start = state.chunkStartOffset
         let end = start + Int64(data.count)
+        let source = state.chunkSource
         let key = state.chunkCacheKey
         let itag = state.chunkItag
         let totalLength = state.chunkTotalLength
@@ -480,7 +492,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
         diskCache.writeAsync(
             key: key,
-            source: AudioDiskCache.defaultSource,
+            source: source,
             videoId: videoId,
             itag: itag,
             totalLength: totalLength,
@@ -597,6 +609,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         state.bytesReceivedInCurrentChunk = 0
         state.resetChunkBuffer(
             startOffset: start,
+            source: currentSource,
             cacheKey: activeCacheKey(),
             itag: currentItag,
             totalLength: knownContentLength ?? 0,
@@ -657,15 +670,17 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 let refreshed = try await onReResolve()
                 self?.delegateQueue.async { [weak self] in
                     guard let self, !self.isInvalidated else { return }
+                    let previousSource = self.currentSource
                     let previousItag = self.currentItag
-                    let refreshedItag = AudioDiskCache.parseItag(from: refreshed.url) ?? 0
+                    let refreshedItag = refreshed.cacheFormatId ?? AudioDiskCache.parseItag(from: refreshed.url) ?? 0
                     self.stream = refreshed
                     self.isSyntheticCacheOnlyStream = (refreshed.url.host?.lowercased() == Self.cachedOnlySyntheticHost)
+                    self.currentSource = refreshed.cacheSource
                     self.currentItag = refreshedItag
                     if let clen = Self.parseClen(from: refreshed.url), clen > 0 {
                         self.knownContentLength = clen
-                    } else if refreshedItag != previousItag {
-                        // Do not carry the old format's content length onto a different itag;
+                    } else if refreshedItag != previousItag || refreshed.cacheSource != previousSource {
+                        // Do not carry the old format's content length onto a different source/itag;
                         // wait for the refreshed stream's Content-Range header before caching.
                         self.knownContentLength = nil
                     }
@@ -895,12 +910,19 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         return comps.url
     }
 
-    private func resolvedUTType() -> String {
-        let lower = stream.mimeType.lowercased()
+    internal static func resolvedUTType(for mimeType: String) -> String {
+        let lower = mimeType.lowercased()
+        if lower.contains("flac") {
+            return UTType("org.xiph.flac")?.identifier ?? "org.xiph.flac"
+        }
         if lower.hasPrefix("video/mp4") {
             return UTType.mpeg4Movie.identifier
         }
         return UTType.mpeg4Audio.identifier
+    }
+
+    private func resolvedUTType() -> String {
+        Self.resolvedUTType(for: stream.mimeType)
     }
 
     private static func chunkSize(for url: URL) -> Int64 {

@@ -71,19 +71,25 @@ public struct AudioCacheStreamMetadata: Codable, Equatable, Sendable {
     public let sampleRateHz: Int?
     public let durationSeconds: Double?
     public let clientName: String?
+    public let bitDepth: Int?
+    public let losslessOrigin: String?
 
     public init(
         mimeType: String,
         bitrateKbps: Int? = nil,
         sampleRateHz: Int? = nil,
         durationSeconds: Double? = nil,
-        clientName: String? = nil
+        clientName: String? = nil,
+        bitDepth: Int? = nil,
+        losslessOrigin: String? = nil
     ) {
         self.mimeType = mimeType
         self.bitrateKbps = bitrateKbps
         self.sampleRateHz = sampleRateHz
         self.durationSeconds = durationSeconds
         self.clientName = clientName
+        self.bitDepth = bitDepth
+        self.losslessOrigin = losslessOrigin
     }
 }
 
@@ -105,6 +111,8 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
     public let sampleRateHz: Int?
     public let durationSeconds: Double?
     public let clientName: String?
+    public let bitDepth: Int?
+    public let losslessOrigin: String?
 
     public var cachedBytes: Int64 {
         ranges.reduce(0) { $0 + $1.length }
@@ -128,7 +136,9 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
         bitrateKbps: Int? = nil,
         sampleRateHz: Int? = nil,
         durationSeconds: Double? = nil,
-        clientName: String? = nil
+        clientName: String? = nil,
+        bitDepth: Int? = nil,
+        losslessOrigin: String? = nil
     ) {
         self.version = version
         self.key = key
@@ -144,6 +154,8 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
         self.sampleRateHz = sampleRateHz
         self.durationSeconds = durationSeconds
         self.clientName = clientName
+        self.bitDepth = bitDepth
+        self.losslessOrigin = losslessOrigin
     }
 }
 
@@ -190,6 +202,7 @@ public final class AudioDiskCache: @unchecked Sendable {
     public static let unlimitedCapMB = -1
     public static let supportedCapOptionsMB: [Int] = [0, 128, 256, 512, 1024, 2048, 4096, 8192, -1]
     public static let defaultSource = "yt"
+    public static let flacSource = "flac"
 
     private static let bytesPerMB: Int64 = 1024 * 1024
     private static let headerProbeLength = 12
@@ -729,7 +742,9 @@ public final class AudioDiskCache: @unchecked Sendable {
                 bitrateKbps: metadata.bitrateKbps,
                 sampleRateHz: metadata.sampleRateHz,
                 durationSeconds: metadata.durationSeconds,
-                clientName: metadata.clientName
+                clientName: metadata.clientName,
+                bitDepth: metadata.bitDepth,
+                losslessOrigin: metadata.losslessOrigin
             )
         }
 

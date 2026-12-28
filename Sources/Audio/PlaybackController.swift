@@ -37,6 +37,8 @@ public final class PlaybackController {
     private let audioDiskCache: AudioDiskCache
     private let radioFetcher: (@Sendable (_ videoId: String, _ mode: String, _ seedArtist: String?) async throws -> [Track])?
     private let streamResolver: (@Sendable (_ videoId: String) async throws -> ResolvedAudioStream)?
+    private let losslessResolver: (@Sendable (_ track: Track, _ preferences: LosslessPreferencesSnapshot) async -> FlacStreamUrl?)?
+    private let networkPathSnapshotProvider: @Sendable () -> NetworkPathSnapshot
     private let radioRetryDelayNanoseconds: UInt64
     private var lastNotifiedTrackId: UUID?
 
@@ -117,6 +119,8 @@ public final class PlaybackController {
         audioDiskCache: AudioDiskCache = .shared,
         radioFetcher: (@Sendable (_ videoId: String, _ mode: String, _ seedArtist: String?) async throws -> [Track])? = nil,
         streamResolver: (@Sendable (_ videoId: String) async throws -> ResolvedAudioStream)? = nil,
+        losslessResolver: (@Sendable (_ track: Track, _ preferences: LosslessPreferencesSnapshot) async -> FlacStreamUrl?)? = nil,
+        networkPathSnapshotProvider: @escaping @Sendable () -> NetworkPathSnapshot = { NetworkPathMonitor.shared.snapshot },
         radioRetryDelayNanoseconds: UInt64 = 250_000_000
     ) {
         self.libraryStore = libraryStore
@@ -125,6 +129,8 @@ public final class PlaybackController {
         self.audioDiskCache = audioDiskCache
         self.radioFetcher = radioFetcher
         self.streamResolver = streamResolver
+        self.losslessResolver = losslessResolver
+        self.networkPathSnapshotProvider = networkPathSnapshotProvider
         self.radioRetryDelayNanoseconds = radioRetryDelayNanoseconds
         self.audioSnapshot = AudioSessionSnapshot.captureCurrent()
         engine.attach(playerNode)
@@ -634,27 +640,90 @@ public final class PlaybackController {
 
             AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
             do {
-                // B8.3: Cache-first full-track lookup so fully cached songs replay instantly
-                // with zero network calls (including in airplane mode).
+                let losslessPrefs = LosslessPreferencesSnapshot.current(defaults: self.userDefaults)
+                let netSnapshot = self.networkPathSnapshotProvider()
+                let wantLossless = losslessPrefs.shouldAttemptLossless(isMetered: netSnapshot.isMetered)
+                let flacOnly = losslessPrefs.shouldSkipLossyFallback(isMetered: netSnapshot.isMetered)
+                let preferredCacheSource = wantLossless ? AudioDiskCache.flacSource : AudioDiskCache.defaultSource
+                let fallbackCacheSource = wantLossless ? AudioDiskCache.defaultSource : AudioDiskCache.flacSource
+                let fallbackDuration = track.durationSeconds > 0 ? track.durationSeconds : nil
+
+                // B8.3 + L2: Cache-first full-track lookup checks preferred source ("flac" when lossless active,
+                // else "yt"), with opposite-source fallback when offline so airplane-mode playback still works.
                 let stream: ResolvedAudioStream
-                if let cachedEntry = await self.audioDiskCache.latestFullyCachedEntry(videoId: videoId) {
+                if let cachedPreferred = await self.audioDiskCache.latestFullyCachedEntry(
+                    source: preferredCacheSource,
+                    videoId: videoId
+                ) {
                     guard self.generation == expectedGen, !Task.isCancelled else { return }
                     AppLog.log(
                         "Cache",
-                        "Cache hit (full track) videoId=\(videoId) itag=\(cachedEntry.itag) bytes=\(cachedEntry.totalLength)",
+                        "Cache hit (full track, source=\(preferredCacheSource)) videoId=\(videoId) itag=\(cachedPreferred.itag) bytes=\(cachedPreferred.totalLength)",
                         level: .info
                     )
                     stream = OnlineStreamResourceLoader.makeCachedStream(
-                        for: cachedEntry,
-                        fallbackDuration: track.durationSeconds > 0 ? track.durationSeconds : nil
+                        for: cachedPreferred,
+                        fallbackDuration: fallbackDuration
+                    )
+                } else if netSnapshot.isOffline,
+                          !flacOnly,
+                          let cachedFallback = await self.audioDiskCache.latestFullyCachedEntry(
+                              source: fallbackCacheSource,
+                              videoId: videoId
+                          ) {
+                    guard self.generation == expectedGen, !Task.isCancelled else { return }
+                    AppLog.log(
+                        "Cache",
+                        "Cache hit (offline fallback source=\(fallbackCacheSource)) videoId=\(videoId) itag=\(cachedFallback.itag) bytes=\(cachedFallback.totalLength)",
+                        level: .info
+                    )
+                    stream = OnlineStreamResourceLoader.makeCachedStream(
+                        for: cachedFallback,
+                        fallbackDuration: fallbackDuration
                     )
                 } else {
                     AppLog.log(
                         "Cache",
-                        "Cache miss (full track) videoId=\(videoId) itag=0 bytes=0",
+                        "Cache miss (full track, source=\(preferredCacheSource)) videoId=\(videoId) itag=0 bytes=0",
                         level: .info
                     )
-                    if let customResolver = self.streamResolver {
+                    var resolvedLossless: ResolvedAudioStream?
+                    if wantLossless {
+                        let flacHit: FlacStreamUrl?
+                        if let customLossless = self.losslessResolver {
+                            flacHit = await customLossless(track, losslessPrefs)
+                        } else {
+                            flacHit = await LosslessStreamService.shared.resolve(track: track, preferences: losslessPrefs)
+                        }
+                        guard self.generation == expectedGen, !Task.isCancelled else { return }
+                        if let flacHit {
+                            resolvedLossless = flacHit.toResolvedAudioStream(
+                                fallbackDuration: fallbackDuration,
+                                requestedQuality: losslessPrefs.flacQuality
+                            )
+                        } else if flacOnly {
+                            throw LosslessPlaybackError.noLosslessStreamAvailable
+                        }
+                    }
+
+                    if let resolvedLossless {
+                        stream = resolvedLossless
+                    } else if wantLossless,
+                              let cachedYT = await self.audioDiskCache.latestFullyCachedEntry(
+                                  source: AudioDiskCache.defaultSource,
+                                  videoId: videoId
+                              ) {
+                        guard self.generation == expectedGen, !Task.isCancelled else { return }
+                        AppLog.log(
+                            "Cache",
+                            "Cache hit (lossy fallback after FLAC miss) videoId=\(videoId) itag=\(cachedYT.itag) bytes=\(cachedYT.totalLength)",
+                            level: .info
+                        )
+                        stream = OnlineStreamResourceLoader.makeCachedStream(
+                            for: cachedYT,
+                            fallbackDuration: fallbackDuration
+                        )
+                    } else if let customResolver = self.streamResolver {
                         stream = try await customResolver(videoId)
                     } else {
                         stream = try await self.youtubeClient.resolveAudioStream(videoId: videoId)
@@ -662,7 +731,7 @@ public final class PlaybackController {
                 }
                 guard self.generation == expectedGen, !Task.isCancelled else { return }
 
-                AppLog.log("Playback", "Stream ready: \(stream.mimeType) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")")
+                AppLog.log("Playback", "Stream ready: \(stream.mimeType) source=\(stream.cacheSource) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")")
                 self.activeStreamInfo = stream
                 if let streamDuration = stream.durationSeconds, streamDuration > 0 {
                     self.durationSeconds = streamDuration
@@ -680,11 +749,33 @@ public final class PlaybackController {
                 } else {
                     let client = self.youtubeClient
                     let customResolver = self.streamResolver
+                    let customLossless = self.losslessResolver
+                    let reResolveTrack = track
+                    let reResolvePrefs = losslessPrefs
+                    let reResolveWantLossless = stream.isFLAC || wantLossless
+                    let reResolveFlacOnly = flacOnly
                     let loader = OnlineStreamResourceLoader(
                         stream: stream,
                         videoId: videoId,
                         diskCache: self.audioDiskCache,
                         onReResolve: {
+                            if reResolveWantLossless {
+                                let flacHit: FlacStreamUrl?
+                                if let customLossless {
+                                    flacHit = await customLossless(reResolveTrack, reResolvePrefs)
+                                } else {
+                                    flacHit = await LosslessStreamService.shared.resolve(track: reResolveTrack, preferences: reResolvePrefs)
+                                }
+                                if let flacHit {
+                                    return flacHit.toResolvedAudioStream(
+                                        fallbackDuration: fallbackDuration,
+                                        requestedQuality: reResolvePrefs.flacQuality
+                                    )
+                                }
+                                if reResolveFlacOnly {
+                                    throw LosslessPlaybackError.noLosslessStreamAvailable
+                                }
+                            }
                             if let customResolver {
                                 return try await customResolver(videoId)
                             }

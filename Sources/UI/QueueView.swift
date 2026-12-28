@@ -732,10 +732,18 @@ struct QueueView: View {
             ReChordVolumeRow(tint: foregroundPrimary)
 
             // Centered Lossless shimmer badge
+            let activeIsLossless = track.format.isLossless || (playback.activeStreamInfo?.isLosslessStream == true)
+            let activeIsHiRes = track.isHiRes || (playback.activeStreamInfo?.isHiResStream == true)
+            let badgeLabel: String = {
+                if activeIsHiRes { return "Hi-Res Lossless" }
+                if activeIsLossless { return "Lossless" }
+                if playback.activeStreamInfo?.isHLS == true { return "HLS" }
+                return track.format.displayBadge
+            }()
             ReChordLosslessBadge(
-                label: track.format.isLossless ? "Lossless" : (playback.activeStreamInfo?.isHLS == true ? "HLS" : track.format.displayBadge),
-                systemImage: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform",
-                isLossless: track.format.isLossless,
+                label: badgeLabel,
+                systemImage: activeIsLossless ? "waveform" : (track.isOnline ? "dot.radiowaves.left.and.right" : "waveform"),
+                isLossless: activeIsLossless,
                 tint: foregroundSecondary
             )
 
@@ -869,11 +877,7 @@ struct QueueView: View {
 
     private func specLine(for track: Track) -> String {
         if let stream = playback.activeStreamInfo {
-            var parts = [stream.isHLS ? "HLS" : "AAC"]
-            if let kbps = stream.bitrateKbps { parts.append("\(kbps) kbps") }
-            if let sr = stream.sampleRateHz { parts.append(AudioSessionSnapshot.formatSampleRateHz(Double(sr))) }
-            parts.append("Stereo")
-            return parts.joined(separator: " · ")
+            return stream.displayQualityLine
         }
         return "\(track.qualitySummary) · \(playback.audioSnapshot.formattedSampleRate)"
     }

@@ -693,7 +693,15 @@ struct NowPlayingView: View {
     }
 
     private func scrubberSection(track: Track) -> some View {
-        VStack(spacing: 4) {
+        let activeIsLossless = track.format.isLossless || (playback.activeStreamInfo?.isLosslessStream == true)
+        let activeIsHiRes = track.isHiRes || (playback.activeStreamInfo?.isHiResStream == true)
+        let badgeLabel: String = {
+            if activeIsHiRes { return "Hi-Res Lossless" }
+            if activeIsLossless { return "Lossless" }
+            if playback.activeStreamInfo?.isHLS == true { return "HLS" }
+            return track.format.displayBadge
+        }()
+        return VStack(spacing: 4) {
             ReChordThinSlider(
                 value: Binding(
                     get: { displayedTime },
@@ -715,9 +723,9 @@ struct NowPlayingView: View {
                 Text(TimeFormatting.mmss(displayedTime))
                 Spacer()
                 ReChordLosslessBadge(
-                    label: track.format.isLossless ? "Lossless" : (playback.activeStreamInfo?.isHLS == true ? "HLS" : track.format.displayBadge),
-                    systemImage: track.isOnline ? "dot.radiowaves.left.and.right" : "waveform",
-                    isLossless: track.format.isLossless,
+                    label: badgeLabel,
+                    systemImage: activeIsLossless ? "waveform" : (track.isOnline ? "dot.radiowaves.left.and.right" : "waveform"),
+                    isLossless: activeIsLossless,
                     tint: style.secondaryForeground
                 )
                 Spacer()
@@ -794,11 +802,7 @@ struct NowPlayingView: View {
 
     private func pipelineSummary(for track: Track) -> String {
         if let stream = playback.activeStreamInfo {
-            var parts = [stream.isHLS ? "HLS" : "AAC"]
-            if let kbps = stream.bitrateKbps { parts.append("\(kbps) kbps") }
-            if let sr = stream.sampleRateHz { parts.append(AudioSessionSnapshot.formatSampleRateHz(Double(sr))) }
-            parts.append("Stereo")
-            return parts.joined(separator: " · ")
+            return stream.displayQualityLine
         }
         return "\(track.qualitySummary) · \(playback.audioSnapshot.formattedSampleRate)"
     }
@@ -853,8 +857,17 @@ private struct AudioPipelineSheet: View {
             List {
                 Section(track.isOnline ? "Online Stream" : "Source File") {
                     if let streamInfo {
-                        LabeledContent("Source", value: "YouTube Music (\(streamInfo.clientName))")
-                        LabeledContent("Transport", value: streamInfo.isHLS ? "HLS Manifest" : "Direct M4A/AAC")
+                        if streamInfo.isLosslessStream {
+                            let originLabel = streamInfo.losslessOrigin ?? streamInfo.clientName
+                            LabeledContent("Source", value: "\(originLabel) (Lossless)")
+                            LabeledContent("Transport", value: streamInfo.isFLAC ? "Direct FLAC" : "Direct Lossless")
+                            if let depth = streamInfo.bitDepth, depth > 0 {
+                                LabeledContent("Bit Depth", value: "\(depth)-bit")
+                            }
+                        } else {
+                            LabeledContent("Source", value: "YouTube Music (\(streamInfo.clientName))")
+                            LabeledContent("Transport", value: streamInfo.isHLS ? "HLS Manifest" : "Direct M4A/AAC")
+                        }
                         if let kbps = streamInfo.bitrateKbps {
                             LabeledContent("Bitrate", value: "\(kbps) kbps")
                         }

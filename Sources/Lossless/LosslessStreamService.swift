@@ -1,0 +1,68 @@
+// ReChord for iOS/iPadOS — GNU GPL-3.0
+// See LICENSE and NOTICE for full license text and upstream credits.
+
+import Foundation
+
+/// High-level coordinator that resolves lossless FLAC streams across all enabled providers
+/// according to `LosslessPreferencesSnapshot`.
+public final class LosslessStreamService: @unchecked Sendable {
+    public static let shared = LosslessStreamService()
+
+    private let lock = NSLock()
+    private var monochromeResolver: FlacProviderResolver?
+    private var qobuzResolver: FlacProviderResolver?
+    private var dynamicResolversProvider: (@Sendable () -> [String: FlacProviderResolver])?
+    public let timeoutNanoseconds: UInt64
+
+    public init(
+        monochrome: FlacProviderResolver? = nil,
+        qobuz: FlacProviderResolver? = nil,
+        dynamicResolvers: (@Sendable () -> [String: FlacProviderResolver])? = nil,
+        timeoutNanoseconds: UInt64 = 12_000_000_000
+    ) {
+        self.monochromeResolver = monochrome
+        self.qobuzResolver = qobuz
+        self.dynamicResolversProvider = dynamicResolvers
+        self.timeoutNanoseconds = timeoutNanoseconds
+    }
+
+    public func registerProviders(
+        monochrome: FlacProviderResolver? = nil,
+        qobuz: FlacProviderResolver? = nil,
+        dynamicResolvers: (@Sendable () -> [String: FlacProviderResolver])? = nil
+    ) {
+        lock.lock()
+        if let monochrome { self.monochromeResolver = monochrome }
+        if let qobuz { self.qobuzResolver = qobuz }
+        if let dynamicResolvers { self.dynamicResolversProvider = dynamicResolvers }
+        lock.unlock()
+    }
+
+    public func resolve(
+        track: Track,
+        preferences: LosslessPreferencesSnapshot = LosslessPreferencesSnapshot.current()
+    ) async -> FlacStreamUrl? {
+        let query = TrackQuery(track: track)
+        return await resolve(query: query, preferences: preferences)
+    }
+
+    public func resolve(
+        query: TrackQuery,
+        preferences: LosslessPreferencesSnapshot = LosslessPreferencesSnapshot.current()
+    ) async -> FlacStreamUrl? {
+        lock.lock()
+        let mono = preferences.monochromeEnabled ? monochromeResolver : nil
+        let qobuz = preferences.qobuzEnabled ? qobuzResolver : nil
+        let dynProvider = dynamicResolversProvider
+        lock.unlock()
+
+        let registry = FlacStreamRegistry(
+            monochrome: mono,
+            qobuz: qobuz,
+            providerOrder: { preferences.providerOrder },
+            dynamicResolvers: { dynProvider?() ?? [:] },
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        return await registry.resolve(query: query, requestedQuality: preferences.flacQuality)
+    }
+}
