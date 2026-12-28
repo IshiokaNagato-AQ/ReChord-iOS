@@ -125,32 +125,76 @@ public enum BitChordAddonError: Error, LocalizedError, Equatable, Sendable {
 
 /// Pure `URLSession` client for BitChord-compatible HTTP addons (discovery, search, and stream).
 public final class BitChordHttpAddonClient: @unchecked Sendable {
+    public static let shared = BitChordHttpAddonClient()
+
     private static let khzRegex = try! NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)\s*kHz"#, options: [.caseInsensitive])
     private static let bitDepthRegex = try! NSRegularExpression(pattern: #"(\d+)\s*bit"#, options: [.caseInsensitive])
     private static let kbpsRegex = try! NSRegularExpression(pattern: #"(\d+)\s*kbps"#, options: [.caseInsensitive])
+    private static let strictPathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/\\;")
+        return set
+    }()
 
     private let urlSession: URLSession
+    private let ownsSession: Bool
 
     public init(urlSession: URLSession? = nil) {
         if let urlSession {
             self.urlSession = urlSession
+            self.ownsSession = false
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.httpCookieStorage = nil
             cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 12
             self.urlSession = URLSession(configuration: cfg)
+            self.ownsSession = true
         }
+    }
+
+    deinit {
+        if ownsSession {
+            urlSession.finishTasksAndInvalidate()
+        }
+    }
+
+    /// Validates that a URL string uses `http` or `https` and has a non-empty host.
+    public static func validatedHTTPURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return url
+    }
+
+    /// Strictly encodes a single URL path segment (excluding `/`, `\`, `;`, and control chars; rejecting `.` and `..`).
+    public static func encodePathSegment(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw != ".", raw != ".." else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else {
+            return nil
+        }
+        if raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return nil
+        }
+        return raw.addingPercentEncoding(withAllowedCharacters: strictPathSegmentAllowed)
     }
 
     // MARK: - Discovery & Manifest Parsing
 
     public func identify(rawURL: String) async throws -> BitChordHttpAddon {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = URL(string: trimmed),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = parsed.host, !host.isEmpty
+        guard let parsed = Self.validatedHTTPURL(trimmed),
+              let host = parsed.host
         else {
             throw BitChordAddonError.invalidURL
         }
@@ -324,7 +368,7 @@ public final class BitChordHttpAddonClient: @unchecked Sendable {
                 return resolved
             }
 
-            if let direct = matched.streamUrl, let url = URL(string: direct) {
+            if let direct = matched.streamUrl, let url = Self.validatedHTTPURL(direct) {
                 return FlacStreamUrl(
                     url: url,
                     expiresAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 30 * 60 * 1000,
@@ -408,8 +452,9 @@ public final class BitChordHttpAddonClient: @unchecked Sendable {
         requestedQuality: FlacQuality = .hiRes
     ) async throws -> FlacStreamUrl? {
         let base = addon.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
-        guard var comps = URLComponents(string: "\(base)/stream/\(encodedId)") else {
+        guard let encodedId = Self.encodePathSegment(trackId),
+              var comps = URLComponents(string: "\(base)/stream/\(encodedId)")
+        else {
             throw BitChordAddonError.invalidURL
         }
         var items: [URLQueryItem] = addon.defaultSettings.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -461,8 +506,9 @@ public final class BitChordHttpAddonClient: @unchecked Sendable {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"),
-           let directURL = URL(string: trimmed) {
+        let lowerTrimmed = trimmed.lowercased()
+        if (lowerTrimmed.hasPrefix("http://") || lowerTrimmed.hasPrefix("https://")),
+           let directURL = Self.validatedHTTPURL(trimmed) {
             return FlacStreamUrl(
                 url: directURL,
                 expiresAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 30 * 60 * 1000,
@@ -488,7 +534,7 @@ public final class BitChordHttpAddonClient: @unchecked Sendable {
             return nil
         }
 
-        guard let rawURL, !rawURL.isEmpty, let url = URL(string: rawURL) else {
+        guard let rawURL, let url = Self.validatedHTTPURL(rawURL) else {
             return nil
         }
 
@@ -570,7 +616,7 @@ public final class BitChordHttpAddonClient: @unchecked Sendable {
     }
 
     private func fetchJSON(urlString: String) async throws -> Data {
-        guard let url = URL(string: urlString) else { throw BitChordAddonError.invalidURL }
+        guard let url = Self.validatedHTTPURL(urlString) else { throw BitChordAddonError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -698,14 +744,16 @@ public final class BitChordAddonStore: @unchecked Sendable {
     private let lock = NSLock()
     private let defaults: UserDefaults
     private let client: BitChordHttpAddonClient
+    @ObservationIgnored private var storedAddons: [BitChordHttpAddon] = []
 
     public private(set) var addons: [BitChordHttpAddon] = []
 
-    public init(defaults: UserDefaults = .standard, client: BitChordHttpAddonClient = BitChordHttpAddonClient()) {
+    public init(defaults: UserDefaults = .standard, client: BitChordHttpAddonClient = .shared) {
         self.defaults = defaults
         self.client = client
         if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode([BitChordHttpAddon].self, from: data) {
+            self.storedAddons = decoded
             self.addons = decoded
         }
     }
@@ -713,36 +761,40 @@ public final class BitChordAddonStore: @unchecked Sendable {
     public func currentAddons() -> [BitChordHttpAddon] {
         lock.lock()
         defer { lock.unlock() }
-        return addons
+        return storedAddons
     }
 
     public func addAddon(from rawURL: String) async throws -> BitChordHttpAddon {
         let descriptor = try await client.identify(rawURL: rawURL)
-        upsert(descriptor)
+        await MainActor.run {
+            self.upsert(descriptor)
+        }
         return descriptor
     }
 
     public func upsert(_ addon: BitChordHttpAddon) {
         lock.lock()
-        var next = addons
+        var next = storedAddons
         if let idx = next.firstIndex(where: { $0.id == addon.id || $0.baseUrl == addon.baseUrl }) {
             next[idx] = addon
         } else {
             next.append(addon)
         }
-        addons = next
+        storedAddons = next
         lock.unlock()
         persist(next)
+        publishAddonsOnMainActor(next)
     }
 
     public func setEnabled(_ enabled: Bool, forAddonID id: String) {
         lock.lock()
-        var next = addons
+        var next = storedAddons
         if let idx = next.firstIndex(where: { $0.id == id }) {
             next[idx].isEnabled = enabled
-            addons = next
+            storedAddons = next
             lock.unlock()
             persist(next)
+            publishAddonsOnMainActor(next)
             return
         }
         lock.unlock()
@@ -750,12 +802,13 @@ public final class BitChordAddonStore: @unchecked Sendable {
 
     public func setSelectedQuality(_ quality: String?, forAddonID id: String) {
         lock.lock()
-        var next = addons
+        var next = storedAddons
         if let idx = next.firstIndex(where: { $0.id == id }) {
             next[idx].selectedQuality = quality
-            addons = next
+            storedAddons = next
             lock.unlock()
             persist(next)
+            publishAddonsOnMainActor(next)
             return
         }
         lock.unlock()
@@ -763,10 +816,23 @@ public final class BitChordAddonStore: @unchecked Sendable {
 
     public func remove(id: String) {
         lock.lock()
-        let next = addons.filter { $0.id != id }
-        addons = next
+        let next = storedAddons.filter { $0.id != id }
+        storedAddons = next
         lock.unlock()
         persist(next)
+        publishAddonsOnMainActor(next)
+    }
+
+    private func publishAddonsOnMainActor(_ next: [BitChordHttpAddon]) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.addons = next
+            }
+        } else {
+            Task { @MainActor in
+                self.addons = self.currentAddons()
+            }
+        }
     }
 
     public func dynamicResolvers() -> [String: FlacProviderResolver] {

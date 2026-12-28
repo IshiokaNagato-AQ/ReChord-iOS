@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - develop
-      - ui-parity
+      - feat/cache-and-download-implementation
     paths:
       - 'Tests/ReChordUITests/**'
   workflow_dispatch:
@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install XcodeGen and generate Xcode project
         run: |
@@ -125,7 +125,7 @@ jobs:
 
       - name: Upload screenshots and logs (lightweight)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rechord-simulator-screenshots-${{ github.run_number }}
           path: |
@@ -136,7 +136,7 @@ jobs:
 
       - name: Upload simulator recording
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rechord-simulator-video-${{ github.run_number }}
           path: sim-artifacts/simulator-recording.mp4

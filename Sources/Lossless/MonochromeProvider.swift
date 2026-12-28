@@ -131,17 +131,20 @@ public final class MonochromeSessionStore: @unchecked Sendable {
     private let useKeychain: Bool
     private let allowInteractivePrompt: Bool
     private let session: URLSession
+    private let ownsSession: Bool
     private let nowSecProvider: @Sendable () -> Int64
     private let isAppActiveProvider: (@MainActor @Sendable () -> Bool)?
-    private var cachedSession: StoredSession?
-    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
-    private var activeRequestID: UUID?
-    private var completedOutcomes: [UUID: Bool] = [:]
-    private var failedCheckCount: Int = 0
-    private var lastFailedCheckSec: Int64 = 0
+    @ObservationIgnored private var cachedSession: StoredSession?
+    @ObservationIgnored private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    @ObservationIgnored private var activeRequestID: UUID?
+    @ObservationIgnored private var completedOutcomes: [UUID: Bool] = [:]
+    @ObservationIgnored private var failedCheckCount: Int = 0
+    @ObservationIgnored private var lastFailedCheckSec: Int64 = 0
 
     public private(set) var sessionRequiredNotice: Bool = false
     public private(set) var pendingVerificationRequest: MonochromeVerificationRequest?
+    /// Incremented on `@MainActor` whenever session state changes so SwiftUI rows live-refresh.
+    public private(set) var sessionRevision: Int = 0
 
     public init(
         useKeychain: Bool = true,
@@ -156,20 +159,29 @@ public final class MonochromeSessionStore: @unchecked Sendable {
         self.isAppActiveProvider = isAppActive
         if let urlSession {
             self.session = urlSession
+            self.ownsSession = false
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.httpCookieStorage = nil
             cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 15
             self.session = URLSession(configuration: cfg)
+            self.ownsSession = true
         }
         if useKeychain {
             self.cachedSession = Self.readFromKeychain()
         }
     }
 
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
     public var hasActiveSession: Bool {
-        currentValidToken() != nil
+        _ = sessionRevision
+        return currentValidToken() != nil
     }
 
     public var hasVerifiedSession: Bool {
@@ -184,6 +196,7 @@ public final class MonochromeSessionStore: @unchecked Sendable {
     }
 
     public var activeSessionExpiryDate: Date? {
+        _ = sessionRevision
         lock.lock()
         defer { lock.unlock() }
         guard let stored = cachedSession, stored.expiresAtSec > nowSecProvider() else { return nil }
@@ -221,9 +234,7 @@ public final class MonochromeSessionStore: @unchecked Sendable {
         if useKeychain {
             Self.writeToKeychain(stored)
         }
-        Task { @MainActor in
-            self.sessionRequiredNotice = false
-        }
+        bumpSessionRevision(clearRequiredNotice: true)
     }
 
     public func markSessionRequired() {
@@ -246,7 +257,26 @@ public final class MonochromeSessionStore: @unchecked Sendable {
         if useKeychain {
             Self.clearKeychain()
         }
+        bumpSessionRevision(clearRequiredNotice: false)
         AppLog.log("Lossless", "Monochrome session cleared")
+    }
+
+    private func bumpSessionRevision(clearRequiredNotice: Bool) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if clearRequiredNotice {
+                    self.sessionRequiredNotice = false
+                }
+                self.sessionRevision &+= 1
+            }
+        } else {
+            Task { @MainActor in
+                if clearRequiredNotice {
+                    self.sessionRequiredNotice = false
+                }
+                self.sessionRevision &+= 1
+            }
+        }
     }
 
     /// Requests an interactive user verification sheet when the app is active in the foreground
@@ -473,7 +503,7 @@ public final class MonochromeServerStore: @unchecked Sendable {
     private let lock = NSLock()
     private let defaults: UserDefaults
     private let nowProvider: @Sendable () -> Date
-    private var downEntries: [String: (reason: String, markedAt: Date)] = [:]
+    @ObservationIgnored private var downEntries: [String: (reason: String, markedAt: Date)] = [:]
 
     public private(set) var customServers: [MonochromeServer] = []
     /// Incremented on `@MainActor` when down-state changes so SwiftUI server rows live-refresh.
@@ -588,14 +618,22 @@ public final class MonochromeServerStore: @unchecked Sendable {
         guard let url = comps.url else { return .unreachable("Invalid URL") }
 
         let session: URLSession
+        let ownsSession: Bool
         if let urlSession {
             session = urlSession
+            ownsSession = false
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.httpCookieStorage = nil
             cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 8
             session = URLSession(configuration: cfg)
+            ownsSession = true
+        }
+        defer {
+            if ownsSession {
+                session.finishTasksAndInvalidate()
+            }
         }
 
         var req = URLRequest(url: url)
@@ -681,10 +719,16 @@ public final class MonochromeProvider: @unchecked Sendable {
     private static let maxProbeBytes = 42
     private static let maxCandidatesToProbe = 2
     private static let relayArtistSplitRegex = try! NSRegularExpression(pattern: #"(?<! )&(?! )"#, options: [])
+    private static let strictPathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/\\;")
+        return set
+    }()
 
     private let serverStore: MonochromeServerStore
     private let sessionStore: MonochromeSessionStore
     private let urlSession: URLSession
+    private let ownsSession: Bool
     private let nowProvider: @Sendable () -> Date
     private let rateLimitDelayOverrideNs: UInt64?
     private let rateLimiter: AggregatorRateLimiter?
@@ -707,13 +751,36 @@ public final class MonochromeProvider: @unchecked Sendable {
         self.rateLimiter = rateLimiter
         if let urlSession {
             self.urlSession = urlSession
+            self.ownsSession = false
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.httpCookieStorage = nil
             cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 12
             self.urlSession = URLSession(configuration: cfg)
+            self.ownsSession = true
         }
+    }
+
+    deinit {
+        if ownsSession {
+            urlSession.finishTasksAndInvalidate()
+        }
+    }
+
+    /// Strictly encodes a single URL path segment (excluding `/`, `\`, `;`, and control chars; rejecting `.` and `..`).
+    public static func encodePathSegment(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw != ".", raw != ".." else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else {
+            return nil
+        }
+        if raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return nil
+        }
+        return raw.addingPercentEncoding(withAllowedCharacters: strictPathSegmentAllowed)
     }
 
     public func resolveStream(
@@ -970,8 +1037,11 @@ public final class MonochromeProvider: @unchecked Sendable {
                 allowInteractiveVerification: allowInteractiveVerification
             )
         case .relay:
-            let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
-            guard let probeURL = URL(string: "\(server.url)/s/\(encodedId)?q=flac") else { return .unavailable }
+            guard let encodedId = Self.encodePathSegment(trackId),
+                  let probeURL = URL(string: "\(server.url)/s/\(encodedId)?q=flac")
+            else {
+                return .unavailable
+            }
             var req = URLRequest(url: probeURL)
             req.httpMethod = "GET"
             req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -987,9 +1057,12 @@ public final class MonochromeProvider: @unchecked Sendable {
                 }
                 guard (200..<300).contains(http.statusCode),
                       http.statusCode != 416,
-                      let relayLink = http.value(forHTTPHeaderField: "X-Relay-Stream"),
-                      let origin = Self.origin(of: server.url),
-                      relayLink.hasPrefix("\(origin)/"),
+                      let rawRelayLink = http.value(forHTTPHeaderField: "X-Relay-Stream")
+                else {
+                    return .unavailable
+                }
+                let relayLink = rawRelayLink.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard Self.isSameRelayOrigin(streamURLString: relayLink, serverURLString: server.url),
                       let streamURL = URL(string: relayLink)
                 else {
                     return .unavailable
@@ -1016,7 +1089,9 @@ public final class MonochromeProvider: @unchecked Sendable {
         trackId: String,
         allowInteractiveVerification: Bool
     ) async -> ProbeOutcome {
-        let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
+        guard let encodedId = Self.encodePathSegment(trackId) else {
+            return .unavailable
+        }
         let baseString = "\(server.url)/track/\(encodedId)"
         let needsSession = sessionStore.needsSession(for: server.url)
 
@@ -1204,16 +1279,33 @@ public final class MonochromeProvider: @unchecked Sendable {
         return nil
     }
 
-    private static func origin(of urlString: String) -> String? {
+    public static func origin(of urlString: String) -> String? {
         guard let comps = URLComponents(string: urlString),
-              let scheme = comps.scheme,
-              let host = comps.host
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = comps.host?.lowercased(),
+              !host.isEmpty
         else {
             return nil
         }
+        if comps.user != nil || comps.password != nil {
+            return nil
+        }
         if let port = comps.port {
-            return "\(scheme)://\(host):\(port)"
+            let isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+            if !isDefaultPort {
+                return "\(scheme)://\(host):\(port)"
+            }
         }
         return "\(scheme)://\(host)"
+    }
+
+    public static func isSameRelayOrigin(streamURLString: String, serverURLString: String) -> Bool {
+        guard let serverOrigin = origin(of: serverURLString),
+              let streamOrigin = origin(of: streamURLString)
+        else {
+            return false
+        }
+        return streamOrigin.lowercased() == serverOrigin.lowercased()
     }
 }

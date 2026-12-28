@@ -287,6 +287,7 @@ private struct MonochromeConfigSheet: View {
 
     var body: some View {
         let _ = serverStore.statusRevision
+        let _ = sessionStore.sessionRevision
         return NavigationStack {
             List {
                 Section {
@@ -594,8 +595,7 @@ private struct HttpAddonConfigSheet: View {
         testStatus = nil
         let targetAddon = addon
         Task {
-            let client = BitChordHttpAddonClient()
-            let result = await client.testConnection(addon: targetAddon)
+            let result = await BitChordHttpAddonClient.shared.testConnection(addon: targetAddon)
             await MainActor.run {
                 isTesting = false
                 testStatus = result.message

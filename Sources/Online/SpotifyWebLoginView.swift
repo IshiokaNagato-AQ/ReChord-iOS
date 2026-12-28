@@ -33,6 +33,13 @@ struct SpotifyWebLoginView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidate()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+        uiView.stopLoading()
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let parent: SpotifyWebLoginView
         private var finished = false
@@ -44,6 +51,10 @@ struct SpotifyWebLoginView: UIViewRepresentable {
             self.parent = parent
         }
 
+        func invalidate() {
+            finished = true
+        }
+
         private func isSpotifyHost(_ url: URL?) -> Bool {
             guard let host = url?.host?.lowercased() else { return false }
             return host == "spotify.com" || host.hasSuffix(".spotify.com")
@@ -51,15 +62,17 @@ struct SpotifyWebLoginView: UIViewRepresentable {
 
         private func checkForSessionCookie(in webView: WKWebView) {
             guard !finished else { return }
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                guard !self.finished else { return }
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self, weak webView] cookies in
+                guard let self, !self.finished else { return }
                 guard let cookie = cookies.first(where: { SpotifyWebSupport.isValidSpotifySessionCookie($0) }) else {
                     return
                 }
                 self.finished = true
+                let onConnected = self.parent.onConnected
+                let redactedURL = SpotifyWebSupport.redactedURLSummary(webView?.url)
                 DispatchQueue.main.async {
-                    AppLog.log("Spotify-Auth", "Captured sp_dc cookie (\(SpotifyWebSupport.redactedURLSummary(webView.url)))")
-                    self.parent.onConnected(cookie.value)
+                    AppLog.log("Spotify-Auth", "Captured sp_dc cookie (\(redactedURL))")
+                    onConnected(cookie.value)
                 }
             }
         }
@@ -104,7 +117,8 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.finished else { return }
                 self.parent.isLoading = true
                 self.parent.errorMessage = nil
             }
@@ -118,7 +132,8 @@ struct SpotifyWebLoginView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.finished else { return }
                 self.parent.isLoading = false
             }
             AppLog.log("Spotify-Auth", "Login loaded (\(SpotifyWebSupport.redactedURLSummary(webView.url)))")
@@ -140,7 +155,8 @@ struct SpotifyWebLoginView: UIViewRepresentable {
             if SpotifyWebSupport.isIgnorableWebViewError(error) { return }
             let ns = error as NSError
             AppLog.log("Spotify-Auth", "Login navigation error [\(ns.domain) \(ns.code)]")
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.finished else { return }
                 self.parent.isLoading = false
                 self.parent.errorMessage = "Could not load Spotify. Check your internet connection and try again."
             }

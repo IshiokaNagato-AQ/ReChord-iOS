@@ -22,10 +22,13 @@ public final class StreamPrefetcher: @unchecked Sendable {
     private let urlCache: StreamUrlCache
     private let userDefaults: UserDefaults
     private let urlSession: URLSession
+    private let ownsURLSession: Bool
     private let losslessResolver: LosslessResolveFn
     private let youtubeResolver: YouTubeResolveFn
     private let networkSnapshotProvider: @Sendable () -> NetworkPathSnapshot
     private let startupDelayNanoseconds: UInt64
+    private let chunkBytes: Int64
+    private let maxPrefetchBytesPerTrack: Int64
 
     private let lock = NSLock()
     private var generation: UInt64 = 0
@@ -47,7 +50,9 @@ public final class StreamPrefetcher: @unchecked Sendable {
             try await YouTubeMusicClient.shared.resolveAudioStream(videoId: videoId)
         },
         networkSnapshotProvider: @escaping @Sendable () -> NetworkPathSnapshot = { NetworkPathMonitor.shared.snapshot },
-        startupDelayNanoseconds: UInt64 = StreamPrefetcher.defaultStartupDelayNanoseconds
+        startupDelayNanoseconds: UInt64 = StreamPrefetcher.defaultStartupDelayNanoseconds,
+        chunkBytes: Int64 = StreamPrefetcher.defaultChunkBytes,
+        maxPrefetchBytesPerTrack: Int64 = StreamPrefetcher.maxPrefetchBytesPerTrack
     ) {
         self.diskCache = diskCache
         self.urlCache = urlCache
@@ -56,8 +61,11 @@ public final class StreamPrefetcher: @unchecked Sendable {
         self.youtubeResolver = youtubeResolver
         self.networkSnapshotProvider = networkSnapshotProvider
         self.startupDelayNanoseconds = startupDelayNanoseconds
+        self.chunkBytes = max(1, chunkBytes)
+        self.maxPrefetchBytesPerTrack = max(1, maxPrefetchBytesPerTrack)
         if let urlSession {
             self.urlSession = urlSession
+            self.ownsURLSession = false
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -65,11 +73,15 @@ public final class StreamPrefetcher: @unchecked Sendable {
             cfg.urlCache = nil
             cfg.timeoutIntervalForRequest = 20
             self.urlSession = URLSession(configuration: cfg)
+            self.ownsURLSession = true
         }
     }
 
     deinit {
         cancel()
+        if ownsURLSession {
+            urlSession.invalidateAndCancel()
+        }
     }
 
     public static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
@@ -291,6 +303,15 @@ public final class StreamPrefetcher: @unchecked Sendable {
         if let capBytes = usage.capBytes, capBytes <= 0 {
             return
         }
+        let effectiveTrackCap: Int64 = {
+            if let capBytes = usage.capBytes {
+                return min(maxPrefetchBytesPerTrack, capBytes)
+            }
+            return maxPrefetchBytesPerTrack
+        }()
+        if effectiveTrackCap <= 0 {
+            return
+        }
 
         let source = stream.cacheSource
         let itag = stream.cacheFormatId ?? AudioDiskCache.parseItag(from: stream.url) ?? 0
@@ -315,16 +336,13 @@ public final class StreamPrefetcher: @unchecked Sendable {
 
         while isCurrentGeneration(expectedGen) {
             if let total = totalLength {
-                if total <= 0 || total > Self.maxPrefetchBytesPerTrack || offset >= total {
-                    break
-                }
-                if let capBytes = usage.capBytes, total > capBytes {
+                if total <= 0 || total > effectiveTrackCap || offset >= total {
                     break
                 }
             }
 
             let chunkEnd: Int64 = {
-                let rawEnd = offset + Self.defaultChunkBytes - 1
+                let rawEnd = offset + chunkBytes - 1
                 if let total = totalLength, total > 0 {
                     return min(rawEnd, total - 1)
                 }
@@ -357,11 +375,13 @@ public final class StreamPrefetcher: @unchecked Sendable {
             req.setValue("bytes=\(offset)-\(chunkEnd)", forHTTPHeaderField: "Range")
 
             do {
-                let (data, response) = try await urlSession.data(for: req)
+                let (asyncBytes, response) = try await urlSession.bytes(for: req)
+                defer {
+                    asyncBytes.task.cancel()
+                }
                 guard isCurrentGeneration(expectedGen) else { return }
                 guard let http = response as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode),
-                      !data.isEmpty
+                      (200..<300).contains(http.statusCode)
                 else {
                     return
                 }
@@ -371,58 +391,199 @@ public final class StreamPrefetcher: @unchecked Sendable {
                 }
 
                 let parsedTotal = OnlineStreamResourceLoader.parseTotalLength(from: http)
-                let resolvedTotal: Int64
-                if parsedTotal > 0 {
-                    resolvedTotal = parsedTotal
-                } else if let known = totalLength, known > 0 {
-                    resolvedTotal = known
-                } else if http.statusCode == 200 {
-                    resolvedTotal = Int64(data.count)
+                // Abort immediately before buffering any body bytes if advertised size exceeds our cap.
+                if parsedTotal > effectiveTrackCap || http.expectedContentLength > effectiveTrackCap {
+                    return
+                }
+
+                if http.statusCode == 200 {
+                    let knownTotal: Int64? = {
+                        if parsedTotal > 0 { return parsedTotal }
+                        if let known = totalLength, known > 0 { return known }
+                        return nil
+                    }()
+
+                    if let resolvedTotal = knownTotal {
+                        guard resolvedTotal > 0, resolvedTotal <= effectiveTrackCap else {
+                            return
+                        }
+                        totalLength = resolvedTotal
+                        guard let key = AudioDiskCache.makeKey(
+                            source: source,
+                            videoId: videoId,
+                            itag: itag,
+                            totalLength: resolvedTotal
+                        ) else {
+                            return
+                        }
+                        if pinnedKey != key {
+                            if let old = pinnedKey { diskCache.unpinActiveKey(old) }
+                            diskCache.pinActiveKey(key)
+                            pinnedKey = key
+                        }
+
+                        // Stream non-range HTTP 200 in bounded chunk slices so RAM stays <= 1 chunk.
+                        let reserveCap = Int(min(chunkBytes, min(resolvedTotal, 256 * 1024)))
+                        var chunkBuffer = Data()
+                        chunkBuffer.reserveCapacity(reserveCap)
+                        var totalReceived: Int64 = 0
+
+                        for try await byte in asyncBytes {
+                            if totalReceived >= resolvedTotal {
+                                break
+                            }
+                            chunkBuffer.append(byte)
+                            totalReceived += 1
+                            if (totalReceived & 0x3FFF) == 0 && !isCurrentGeneration(expectedGen) {
+                                return
+                            }
+                            if Int64(chunkBuffer.count) >= chunkBytes || totalReceived == resolvedTotal {
+                                let writeEnd = offset + Int64(chunkBuffer.count)
+                                let ok = await diskCache.write(
+                                    key: key,
+                                    source: source,
+                                    videoId: videoId,
+                                    itag: itag,
+                                    totalLength: resolvedTotal,
+                                    range: offset..<writeEnd,
+                                    data: chunkBuffer,
+                                    metadata: metadata
+                                )
+                                guard ok else { return }
+                                offset = writeEnd
+                                chunkBuffer.removeAll(keepingCapacity: true)
+                                if offset >= resolvedTotal {
+                                    break
+                                }
+                            }
+                        }
+
+                        if !chunkBuffer.isEmpty && isCurrentGeneration(expectedGen) {
+                            let writeEnd = offset + Int64(chunkBuffer.count)
+                            guard writeEnd <= resolvedTotal else { return }
+                            let ok = await diskCache.write(
+                                key: key,
+                                source: source,
+                                videoId: videoId,
+                                itag: itag,
+                                totalLength: resolvedTotal,
+                                range: offset..<writeEnd,
+                                data: chunkBuffer,
+                                metadata: metadata
+                            )
+                            guard ok else { return }
+                            offset = writeEnd
+                        }
+                        break
+                    } else {
+                        // Unknown Content-Length on HTTP 200: strictly bound RAM to a single chunk.
+                        let unknownMax = Int(min(chunkBytes, effectiveTrackCap))
+                        guard unknownMax > 0 else { return }
+                        var chunkBuffer = Data()
+                        chunkBuffer.reserveCapacity(min(unknownMax, 64 * 1024))
+                        for try await byte in asyncBytes {
+                            if chunkBuffer.count >= unknownMax {
+                                return
+                            }
+                            chunkBuffer.append(byte)
+                            if (chunkBuffer.count & 0x3FFF) == 0 && !isCurrentGeneration(expectedGen) {
+                                return
+                            }
+                        }
+                        guard isCurrentGeneration(expectedGen), !chunkBuffer.isEmpty else { return }
+                        let resolvedTotal = Int64(chunkBuffer.count)
+                        totalLength = resolvedTotal
+                        guard let key = AudioDiskCache.makeKey(
+                            source: source,
+                            videoId: videoId,
+                            itag: itag,
+                            totalLength: resolvedTotal
+                        ) else {
+                            return
+                        }
+                        if pinnedKey != key {
+                            if let old = pinnedKey { diskCache.unpinActiveKey(old) }
+                            diskCache.pinActiveKey(key)
+                            pinnedKey = key
+                        }
+                        let ok = await diskCache.write(
+                            key: key,
+                            source: source,
+                            videoId: videoId,
+                            itag: itag,
+                            totalLength: resolvedTotal,
+                            range: 0..<resolvedTotal,
+                            data: chunkBuffer,
+                            metadata: metadata
+                        )
+                        guard ok else { return }
+                        offset = resolvedTotal
+                        break
+                    }
                 } else {
-                    return
-                }
+                    // Ranged response (e.g. HTTP 206 Partial Content).
+                    let resolvedTotal: Int64
+                    if parsedTotal > 0 {
+                        resolvedTotal = parsedTotal
+                    } else if let known = totalLength, known > 0 {
+                        resolvedTotal = known
+                    } else {
+                        return
+                    }
+                    guard resolvedTotal > 0, resolvedTotal <= effectiveTrackCap else {
+                        return
+                    }
+                    totalLength = resolvedTotal
 
-                if resolvedTotal > Self.maxPrefetchBytesPerTrack {
-                    return
-                }
-                if let capBytes = usage.capBytes, resolvedTotal > capBytes {
-                    return
-                }
-                totalLength = resolvedTotal
+                    let remaining = resolvedTotal - offset
+                    guard remaining > 0 else { break }
+                    let expectedChunkMax = Int(min(chunkEnd - offset + 1, min(chunkBytes, remaining)))
+                    guard expectedChunkMax > 0 else { break }
+                    // Abort immediately if a rogue 206 advertises more bytes than requested.
+                    if http.expectedContentLength > Int64(expectedChunkMax) {
+                        return
+                    }
 
-                guard let key = AudioDiskCache.makeKey(
-                    source: source,
-                    videoId: videoId,
-                    itag: itag,
-                    totalLength: resolvedTotal
-                ) else {
-                    return
-                }
-                if pinnedKey != key {
-                    if let old = pinnedKey { diskCache.unpinActiveKey(old) }
-                    diskCache.pinActiveKey(key)
-                    pinnedKey = key
-                }
+                    var chunkBuffer = Data()
+                    chunkBuffer.reserveCapacity(min(expectedChunkMax, 256 * 1024))
+                    for try await byte in asyncBytes {
+                        if chunkBuffer.count >= expectedChunkMax {
+                            return
+                        }
+                        chunkBuffer.append(byte)
+                        if (chunkBuffer.count & 0x3FFF) == 0 && !isCurrentGeneration(expectedGen) {
+                            return
+                        }
+                    }
+                    guard isCurrentGeneration(expectedGen), !chunkBuffer.isEmpty else { return }
 
-                let remaining = resolvedTotal - offset
-                let clampedData = Int64(data.count) > remaining ? data.prefix(Int(remaining)) : data
-                guard !clampedData.isEmpty else { break }
+                    guard let key = AudioDiskCache.makeKey(
+                        source: source,
+                        videoId: videoId,
+                        itag: itag,
+                        totalLength: resolvedTotal
+                    ) else {
+                        return
+                    }
+                    if pinnedKey != key {
+                        if let old = pinnedKey { diskCache.unpinActiveKey(old) }
+                        diskCache.pinActiveKey(key)
+                        pinnedKey = key
+                    }
 
-                let writeEnd = offset + Int64(clampedData.count)
-                let ok = await diskCache.write(
-                    key: key,
-                    source: source,
-                    videoId: videoId,
-                    itag: itag,
-                    totalLength: resolvedTotal,
-                    range: offset..<writeEnd,
-                    data: clampedData,
-                    metadata: metadata
-                )
-                guard ok else { return }
-                offset = writeEnd
-                if http.statusCode == 200 && writeEnd >= resolvedTotal {
-                    break
+                    let writeEnd = offset + Int64(chunkBuffer.count)
+                    let ok = await diskCache.write(
+                        key: key,
+                        source: source,
+                        videoId: videoId,
+                        itag: itag,
+                        totalLength: resolvedTotal,
+                        range: offset..<writeEnd,
+                        data: chunkBuffer,
+                        metadata: metadata
+                    )
+                    guard ok else { return }
+                    offset = writeEnd
                 }
             } catch {
                 return

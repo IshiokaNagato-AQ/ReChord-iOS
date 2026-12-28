@@ -362,6 +362,13 @@ struct YouTubeWebLoginView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidate()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+        uiView.stopLoading()
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate {
         private let parent: YouTubeWebLoginView
         private var finished = false
@@ -371,14 +378,19 @@ struct YouTubeWebLoginView: UIViewRepresentable {
             self.parent = parent
         }
 
+        func invalidate() {
+            finished = true
+        }
+
         private func checkCookies(in webView: WKWebView) {
             guard !finished else { return }
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                guard !self.finished else { return }
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+                guard let self, !self.finished else { return }
                 guard YouTubeAuthSupport.hasRequiredSessionCookies(cookies) else { return }
                 self.finished = true
+                let onConnected = self.parent.onConnected
                 DispatchQueue.main.async {
-                    self.parent.onConnected(cookies)
+                    onConnected(cookies)
                 }
             }
         }
@@ -398,14 +410,16 @@ struct YouTubeWebLoginView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.finished else { return }
                 self.parent.isLoading = true
                 self.parent.errorMessage = nil
             }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.finished else { return }
                 self.parent.isLoading = false
             }
             guard YouTubeAuthSupport.isYouTubeAppHost(webView.url?.host) else { return }
@@ -428,7 +442,8 @@ struct YouTubeWebLoginView: UIViewRepresentable {
         private func handleError(_ error: Error) {
             let ns = error as NSError
             if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.finished else { return }
                 self.parent.isLoading = false
                 self.parent.errorMessage = "Could not load YouTube sign-in. Check your connection and try again."
             }

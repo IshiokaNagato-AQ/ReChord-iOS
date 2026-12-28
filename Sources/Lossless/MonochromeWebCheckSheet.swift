@@ -93,7 +93,7 @@ struct MonochromeWebCheckSheet: View {
     }
 }
 
-/// Pure host allow-list helper for `MonochromeChallengeWebView` main-frame navigation guard.
+/// Pure host allow-list helper for `MonochromeChallengeWebView` main-frame navigation & script message guards.
 internal enum MonochromeChallengeNavigationPolicy {
     static func shouldAllowMainFrameNavigation(to url: URL?) -> Bool {
         guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" else {
@@ -101,6 +101,27 @@ internal enum MonochromeChallengeNavigationPolicy {
         }
         let host = url.host?.lowercased() ?? ""
         return host == "monochrome.st" || host.hasSuffix(".monochrome.st")
+    }
+
+    static func shouldAcceptScriptMessage(
+        isMainFrame: Bool,
+        frameURL: URL?,
+        securityOriginProtocol: String? = nil,
+        securityOriginHost: String? = nil
+    ) -> Bool {
+        guard isMainFrame, shouldAllowMainFrameNavigation(to: frameURL) else {
+            return false
+        }
+        if let proto = securityOriginProtocol {
+            guard proto.lowercased() == "https" else { return false }
+        }
+        if let host = securityOriginHost {
+            let normalizedHost = host.lowercased()
+            guard normalizedHost == "monochrome.st" || normalizedHost.hasSuffix(".monochrome.st") else {
+                return false
+            }
+        }
+        return true
     }
 }
 
@@ -198,6 +219,12 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.name == "rechordMonoToken",
+                  MonochromeChallengeNavigationPolicy.shouldAcceptScriptMessage(
+                      isMainFrame: message.frameInfo.isMainFrame,
+                      frameURL: message.frameInfo.request.url,
+                      securityOriginProtocol: message.frameInfo.securityOrigin.`protocol`,
+                      securityOriginHost: message.frameInfo.securityOrigin.host
+                  ),
                   let raw = message.body as? String
             else {
                 return

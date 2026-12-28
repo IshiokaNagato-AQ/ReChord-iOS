@@ -68,6 +68,7 @@ const MAX_STREAM_CACHE_ENTRIES = 500;
 const AUTH_RATE_WINDOW_MS = 60 * 1000;
 const AUTH_RATE_MAX_ATTEMPTS = 30;
 const VIDEO_ID_REGEX = /^[A-Za-z0-9_-]{6,20}$/;
+const RANGE_HEADER_REGEX = /^bytes=(?:\d+-\d*|-\d+)$/;
 
 function sanitizeHostHeader(rawHost) {
   const host = String(rawHost || '').trim();
@@ -117,8 +118,19 @@ export function createServer(options = {}) {
     }
   }
 
+  function getClientIp(req) {
+    if (config.trustProxy) {
+      const raw = req.headers['x-forwarded-for'];
+      const first = (Array.isArray(raw) ? raw[0] : String(raw || ''))
+        .split(',')[0]
+        .trim();
+      if (first) return first;
+    }
+    return req.socket?.remoteAddress || 'unknown';
+  }
+
   function enforceAuthRateLimit(req) {
-    const ip = req.socket?.remoteAddress || 'unknown';
+    const ip = getClientIp(req);
     const now = Date.now();
     const cutoff = now - AUTH_RATE_WINDOW_MS;
     const recent = (authRateWindows.get(ip) || []).filter((ts) => ts > cutoff);
@@ -217,6 +229,15 @@ export function createServer(options = {}) {
       throw new HttpError(401, 'Invalid or expired media token.');
     }
 
+    let safeRange = null;
+    if (req.headers.range !== undefined) {
+      const rawRange = String(req.headers.range).trim();
+      if (!RANGE_HEADER_REGEX.test(rawRange)) {
+        throw new HttpError(400, 'Invalid Range header.');
+      }
+      safeRange = rawRange;
+    }
+
     async function getStream(forceFresh) {
       const cached = streamCache.get(videoId);
       if (!forceFresh && cached && cached.expiresAt > Date.now()) return cached.stream;
@@ -238,7 +259,7 @@ export function createServer(options = {}) {
         stream = await getStream(attempt > 0);
         if (stream.isHLS) throw new HttpError(502, 'Only an HLS stream is available for this track.');
         const headers = { ...stream.headers };
-        if (req.headers.range) headers.Range = req.headers.range;
+        if (safeRange) headers.Range = safeRange;
         const headerTimer = setTimeout(() => abortController.abort(), 30000);
         try {
           upstream = await streamFetch(stream.url, { headers, signal: abortController.signal });
@@ -338,9 +359,20 @@ export function createServer(options = {}) {
     try {
       await route(req, res);
     } catch (error) {
-      const status = Number.isInteger(error?.status) ? error.status : 500;
+      const isClientSafeError =
+        error instanceof HttpError ||
+        error instanceof YouTubeMusicError ||
+        error instanceof SpotifyImportError ||
+        error?.name === 'YouTubeMusicError' ||
+        error?.name === 'SpotifyImportError';
+      const status = isClientSafeError && Number.isInteger(error?.status)
+        ? error.status
+        : 500;
+      const clientMessage = isClientSafeError
+        ? (error.message || 'Server error.')
+        : 'Internal server error.';
       if (!res.headersSent) {
-        sendJson(res, status, { error: error.message || 'Server error.' });
+        sendJson(res, status, { error: clientMessage });
       } else {
         res.destroy();
       }

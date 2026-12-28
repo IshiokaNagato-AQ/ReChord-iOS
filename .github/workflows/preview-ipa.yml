@@ -5,10 +5,7 @@ on:
   push:
     branches:
       - develop
-      - ui-parity
-      - backend-fixes
       - feat/cache-and-download-implementation
-      - lossless-flac
   workflow_dispatch:
 
 concurrency:
@@ -25,7 +22,7 @@ jobs:
     timeout-minutes: 80
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 15
 
@@ -112,9 +109,11 @@ jobs:
 
       - name: Write Preview Changelog Summary
         shell: bash
+        env:
+          IPA_PATH: ${{ steps.verify-preview.outputs.ipa_path }}
         run: |
           set -euo pipefail
-          ipa_name=$(basename "${{ steps.verify-preview.outputs.ipa_path }}")
+          ipa_name=$(basename "$IPA_PATH")
           commit_sha=$(git rev-parse --short HEAD)
           commit_subject=$(git log -1 --pretty=%s)
           commit_body=$(git log -1 --pretty=%b)

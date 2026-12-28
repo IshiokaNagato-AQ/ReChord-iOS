@@ -52,6 +52,15 @@ export function verifyToken(token, secret) {
   const a = Buffer.from(signature);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  let decodedHeader;
+  try {
+    decodedHeader = JSON.parse(fromB64url(header).toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!decodedHeader || typeof decodedHeader !== 'object' || decodedHeader.alg !== 'HS256') {
+    return null;
+  }
   let payload;
   try {
     payload = JSON.parse(fromB64url(body).toString('utf8'));
