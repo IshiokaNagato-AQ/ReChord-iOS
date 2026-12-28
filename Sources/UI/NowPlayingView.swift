@@ -194,10 +194,23 @@ struct NowPlayingView: View {
     @Environment(\.rechordReduceAnimation) private var reduceAnimation
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
+    private enum NowPlayingSheetRoute: Identifiable {
+        case audioPipeline(Track)
+        case monochromeVerification(MonochromeVerificationRequest)
+
+        var id: String {
+            switch self {
+            case .audioPipeline(let track): return "pipeline-\(track.id.uuidString)"
+            case .monochromeVerification(let req): return "mono-\(req.id.uuidString)"
+            }
+        }
+    }
+
     @State private var fallbackLyricsService = LyricsService()
+    @State private var monochromeSession = MonochromeSessionStore.shared
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
-    @State private var audioPipelineTrack: Track?
+    @State private var activeModalSheet: NowPlayingSheetRoute?
     @State private var showingQueue: Bool
     @State private var showingLyrics = false
     @State private var isFramedArtwork = false
@@ -276,13 +289,28 @@ struct NowPlayingView: View {
             await updatePalette(for: playback.currentTrack)
             await activeLyricsService.load(for: playback.currentTrack)
         }
-        .sheet(item: $audioPipelineTrack) { track in
-            AudioPipelineSheet(
-                track: track,
-                streamInfo: playback.activeStreamInfo,
-                snapshot: playback.audioSnapshot
-            )
-            .presentationDetents([.medium])
+        .onChange(of: monochromeSession.pendingVerificationRequest) { _, request in
+            guard let request else { return }
+            if activeModalSheet == nil {
+                activeModalSheet = .monochromeVerification(request)
+            } else {
+                monochromeSession.cancelUnpresentedVerificationRequest(id: request.id)
+            }
+        }
+        .sheet(item: $activeModalSheet) { route in
+            switch route {
+            case .audioPipeline(let track):
+                AudioPipelineSheet(
+                    track: track,
+                    streamInfo: playback.activeStreamInfo,
+                    snapshot: playback.audioSnapshot
+                )
+                .presentationDetents([.medium])
+            case .monochromeVerification:
+                MonochromeWebCheckSheet(sessionStore: monochromeSession) { ok in
+                    monochromeSession.completeInteractiveVerification(succeeded: ok)
+                }
+            }
         }
     }
 
@@ -320,7 +348,9 @@ struct NowPlayingView: View {
                     showingLyrics = true
                 },
                 onOpenAudioPipeline: {
-                    audioPipelineTrack = playback.currentTrack
+                    if let current = playback.currentTrack {
+                        activeModalSheet = .audioPipeline(current)
+                    }
                 },
                 onDismissQueue: {
                     showingQueue = false
@@ -394,7 +424,7 @@ struct NowPlayingView: View {
                         },
                         onOpenAudioPipeline: {
                             playback.refreshAudioSnapshot()
-                            audioPipelineTrack = track
+                            activeModalSheet = .audioPipeline(track)
                         },
                         onOpenLyrics: { showingLyrics = true },
                         onOpenQueue: { showingQueue = true }
@@ -589,7 +619,7 @@ struct NowPlayingView: View {
                             showingLyrics = true
                         },
                         onOpenAudioPipeline: {
-                            audioPipelineTrack = track
+                            activeModalSheet = .audioPipeline(track)
                         },
                         onDismissQueue: {
                             showingQueue = false
@@ -623,7 +653,7 @@ struct NowPlayingView: View {
                                     onToggleArtworkStyle: { isFramedArtwork.toggle() },
                                     onOpenAudioPipeline: {
                                         playback.refreshAudioSnapshot()
-                                        audioPipelineTrack = track
+                                        activeModalSheet = .audioPipeline(track)
                                     },
                                     onOpenLyrics: { showingLyrics = true },
                                     onOpenQueue: { showingQueue = true }
@@ -681,7 +711,7 @@ struct NowPlayingView: View {
     private func audioSpecButton(for track: Track) -> some View {
         Button {
             playback.refreshAudioSnapshot()
-            audioPipelineTrack = track
+            activeModalSheet = .audioPipeline(track)
         } label: {
             Text(pipelineSummary(for: track))
                 .font(.caption.weight(.medium))

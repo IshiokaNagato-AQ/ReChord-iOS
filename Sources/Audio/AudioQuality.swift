@@ -65,6 +65,34 @@ public enum AudioQuality: String, CaseIterable, Codable, Identifiable, Sendable 
             return nil
         }
     }
+
+    /// Returns whether an existing cached YouTube Music entry matches the user's current
+    /// online quality preference (preventing stale 48k entries from shadowing Highest/High,
+    /// or 256k/128k entries from shadowing Low when online).
+    public func isCachedYouTubeEntryCompatible(
+        itag: Int,
+        bitrateKbps: Int?,
+        isMetered: Bool
+    ) -> Bool {
+        let tier = effective(isMetered: isMetered)
+        switch tier {
+        case .low:
+            if itag == 139 { return true }
+            if let kbps = bitrateKbps, kbps > 0 { return kbps <= 75 }
+            return false
+        case .high:
+            if itag == 140 { return true }
+            if itag == 139 || itag == 141 { return false }
+            if let kbps = bitrateKbps, kbps > 0 { return (96...170).contains(kbps) }
+            return true
+        case .highest, .auto:
+            // Non-Premium YT tracks often top out at itag 140 (~128k), so accept 140 and 141
+            // while rejecting low-data 48k (itag 139) entries.
+            if itag == 139 { return false }
+            if let kbps = bitrateKbps, kbps > 0 { return kbps >= 96 }
+            return true
+        }
+    }
 }
 
 /// Thread-safe snapshot of the current iOS network path.

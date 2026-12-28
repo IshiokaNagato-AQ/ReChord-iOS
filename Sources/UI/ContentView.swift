@@ -88,13 +88,26 @@ enum NowPlayingPresentation: String, Identifiable, Equatable {
     }
 }
 
+enum ContentSheetRoute: Identifiable, Equatable {
+    case settings
+    case monochromeVerification(MonochromeVerificationRequest)
+
+    var id: String {
+        switch self {
+        case .settings: return "settings"
+        case .monochromeVerification(let req): return "mono-\(req.id.uuidString)"
+        }
+    }
+}
+
 struct ContentView: View {
     @State private var model = AppModel()
     @State private var appearance = AppearanceSettings.shared
+    @State private var monochromeSession = MonochromeSessionStore.shared
     @State private var selectedTab: ReChordTab = .home
     @State private var scrollToTopTokens: [ReChordTab: Int] = [:]
     @State private var nowPlayingPresentation: NowPlayingPresentation?
-    @State private var showingSettings = false
+    @State private var activeSheet: ContentSheetRoute?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
@@ -115,7 +128,7 @@ struct ContentView: View {
                     spotifyFrontStore: model.spotifyFrontStore,
                     spotifyQueue: model.spotifyQueue,
                     historyStore: model.historyStore,
-                    onOpenSettings: { showingSettings = true },
+                    onOpenSettings: { activeSheet = .settings },
                     scrollToTopToken: scrollToTopTokens[.home, default: 0]
                 )
                 .opacity(selectedTab == .home ? 1 : 0)
@@ -126,7 +139,7 @@ struct ContentView: View {
                     playback: model.playback,
                     spotify: model.spotify,
                     historyStore: model.historyStore,
-                    onOpenSettings: { showingSettings = true },
+                    onOpenSettings: { activeSheet = .settings },
                     scrollToTopToken: scrollToTopTokens[.explore, default: 0]
                 )
                 .opacity(selectedTab == .explore ? 1 : 0)
@@ -140,7 +153,7 @@ struct ContentView: View {
                     spotifyFrontStore: model.spotifyFrontStore,
                     spotifyQueue: model.spotifyQueue,
                     historyStore: model.historyStore,
-                    onOpenSettings: { showingSettings = true },
+                    onOpenSettings: { activeSheet = .settings },
                     scrollToTopToken: scrollToTopTokens[.library, default: 0]
                 )
                 .opacity(selectedTab == .library ? 1 : 0)
@@ -150,7 +163,7 @@ struct ContentView: View {
                 SearchCatalogView(
                     playback: model.playback,
                     libraryStore: model.libraryStore,
-                    onOpenSettings: { showingSettings = true },
+                    onOpenSettings: { activeSheet = .settings },
                     scrollToTopToken: scrollToTopTokens[.search, default: 0]
                 )
                 .opacity(selectedTab == .search ? 1 : 0)
@@ -199,6 +212,17 @@ struct ContentView: View {
         .environment(\.rechordPalette, palette)
         .environment(\.rechordReduceAnimation, reduceAnimation)
         .environment(\.rechordReduceBlur, appearance.reduceBlur)
+        .onChange(of: monochromeSession.pendingVerificationRequest) { _, request in
+            guard let request else { return }
+            if nowPlayingPresentation != nil {
+                return
+            }
+            if activeSheet == nil {
+                activeSheet = .monochromeVerification(request)
+            } else {
+                monochromeSession.cancelUnpresentedVerificationRequest(id: request.id)
+            }
+        }
         .fullScreenCover(item: $nowPlayingPresentation) { presentation in
             NowPlayingView(
                 libraryStore: model.libraryStore,
@@ -210,16 +234,25 @@ struct ContentView: View {
             .environment(\.rechordReduceAnimation, reduceAnimation)
             .environment(\.rechordReduceBlur, appearance.reduceBlur)
         }
-        .sheet(isPresented: $showingSettings) {
-            AudioSettingsView(
-                libraryStore: model.libraryStore,
-                playback: model.playback,
-                spotify: model.spotify
-            )
-            .environment(\.rechordPalette, palette)
-            .environment(\.rechordReduceAnimation, reduceAnimation)
-            .environment(\.rechordReduceBlur, appearance.reduceBlur)
-            .preferredColorScheme(appearance.themeMode.preferredColorScheme)
+        .sheet(item: $activeSheet) { route in
+            switch route {
+            case .settings:
+                AudioSettingsView(
+                    libraryStore: model.libraryStore,
+                    playback: model.playback,
+                    spotify: model.spotify
+                )
+                .environment(\.rechordPalette, palette)
+                .environment(\.rechordReduceAnimation, reduceAnimation)
+                .environment(\.rechordReduceBlur, appearance.reduceBlur)
+                .preferredColorScheme(appearance.themeMode.preferredColorScheme)
+            case .monochromeVerification:
+                MonochromeWebCheckSheet(sessionStore: monochromeSession) { ok in
+                    monochromeSession.completeInteractiveVerification(succeeded: ok)
+                }
+                .environment(\.rechordPalette, palette)
+                .preferredColorScheme(appearance.themeMode.preferredColorScheme)
+            }
         }
     }
 }

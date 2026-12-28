@@ -306,9 +306,12 @@ private struct MonochromeConfigSheet: View {
     @State private var newServerName = ""
     @State private var newServerKind: MonochromeServerKind = .relay
     @State private var addError: String?
+    @State private var probeResults: [String: MonochromeServerProbeResult] = [:]
+    @State private var isProbing = false
 
     var body: some View {
-        NavigationStack {
+        let _ = serverStore.statusRevision
+        return NavigationStack {
             List {
                 Section {
                     Toggle("Enable Monochrome", isOn: $losslessPrefs.monochromeEnabled)
@@ -331,6 +334,7 @@ private struct MonochromeConfigSheet: View {
                     }
 
                     Button {
+                        sessionStore.resetVerificationBackoff()
                         showWebCheck = true
                     } label: {
                         Label("Verify Monochrome Session", systemImage: "checkmark.shield")
@@ -338,13 +342,31 @@ private struct MonochromeConfigSheet: View {
                 } header: {
                     Text("Session Verification")
                 } footer: {
-                    Text("If Monochrome requests human verification (HTTP 401), tap Verify to complete the check directly in an interactive web sheet.")
+                    Text("If Monochrome requests human verification (HTTP 401), ReChord can prompt automatically during foreground playback or you can verify anytime here.")
                 }
 
-                Section("Servers") {
+                Section {
                     serverRow(MonochromeServer.defaultServer, removable: false)
                     ForEach(serverStore.customServers) { server in
                         serverRow(server, removable: true)
+                    }
+                } header: {
+                    HStack {
+                        Text("Servers")
+                        Spacer()
+                        Button {
+                            probeAllServers()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isProbing {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(isProbing ? "Testing…" : "Test")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .textCase(nil)
+                        }
+                        .disabled(isProbing)
                     }
                 }
 
@@ -396,6 +418,7 @@ private struct MonochromeConfigSheet: View {
     @ViewBuilder
     private func serverRow(_ server: MonochromeServer, removable: Bool) -> some View {
         let down = serverStore.downReason(for: server.url)
+        let probe = probeResults[server.url]
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(server.name)
@@ -411,6 +434,22 @@ private struct MonochromeConfigSheet: View {
             Text(server.url)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let probe {
+                switch probe {
+                case .checking:
+                    Text("Checking reachability…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .reachable(let latencyMs):
+                    Text("Reachable · \(latencyMs) ms")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                case .unreachable(let reason):
+                    Text("Unreachable · \(reason)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
             if let down {
                 HStack {
                     Text("Paused (10m backoff): \(down)")
@@ -435,6 +474,41 @@ private struct MonochromeConfigSheet: View {
             }
         }
     }
+
+    private func probeAllServers() {
+        guard !isProbing else { return }
+        isProbing = true
+        let targets = [MonochromeServer.defaultServer] + serverStore.customServers
+        for server in targets {
+            probeResults[server.url] = .checking
+        }
+        Task {
+            let results: [(String, MonochromeServerProbeResult)] = await withTaskGroup(
+                of: (String, MonochromeServerProbeResult).self
+            ) { group in
+                for server in targets {
+                    group.addTask {
+                        let res = await MonochromeServerStore.probeServer(server)
+                        return (server.url, res)
+                    }
+                }
+                var collected: [(String, MonochromeServerProbeResult)] = []
+                for await pair in group {
+                    collected.append(pair)
+                }
+                return collected
+            }
+            await MainActor.run {
+                for (url, res) in results {
+                    probeResults[url] = res
+                    if case .reachable = res {
+                        serverStore.clearDown(url: url)
+                    }
+                }
+                isProbing = false
+            }
+        }
+    }
 }
 
 // MARK: - Qobuz Config Sheet
@@ -444,13 +518,29 @@ private struct QobuzConfigSheet: View {
     var credentialStore: QobuzCredentialStore
 
     @Environment(\.dismiss) private var dismiss
-    @State private var authMode = 0 // 0 = Email/Password, 1 = Auth Token
+    @State private var authMode = 0 // 0 = Email/Password, 1 = Auth Token, 2 = Manual (App ID + Secret + Token)
     @State private var email = ""
     @State private var password = ""
     @State private var authToken = ""
+    @State private var manualAppId = ""
+    @State private var manualAppSecret = ""
     @State private var isSubmitting = false
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
+
+    private var canSubmit: Bool {
+        guard !isSubmitting else { return false }
+        switch authMode {
+        case 0:
+            return !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+        case 1:
+            return !authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        default:
+            return !manualAppId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !manualAppSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -482,8 +572,9 @@ private struct QobuzConfigSheet: View {
                 if !credentialStore.isConnected || credentialStore.needsReauth {
                     Section {
                         Picker("Sign-In Method", selection: $authMode) {
-                            Text("Email & Password").tag(0)
-                            Text("Auth Token").tag(1)
+                            Text("Email").tag(0)
+                            Text("Token").tag(1)
+                            Text("Manual").tag(2)
                         }
                         .pickerStyle(.segmented)
 
@@ -493,7 +584,18 @@ private struct QobuzConfigSheet: View {
                                 .autocorrectionDisabled()
                                 .keyboardType(.emailAddress)
                             SecureField("Password", text: $password)
+                        } else if authMode == 1 {
+                            SecureField("X-User-Auth-Token", text: $authToken)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
                         } else {
+                            TextField("App ID (9 digits)", text: $manualAppId)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.numberPad)
+                            SecureField("App Secret (32-char hex)", text: $manualAppSecret)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
                             SecureField("X-User-Auth-Token", text: $authToken)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -513,14 +615,16 @@ private struct QobuzConfigSheet: View {
                                     ProgressView()
                                         .controlSize(.small)
                                 }
-                                Text(authMode == 0 ? "Sign In to Qobuz" : "Verify & Connect Token")
+                                Text(authMode == 0
+                                     ? "Sign In to Qobuz"
+                                     : (authMode == 1 ? "Verify & Connect Token" : "Verify & Connect Manual Credentials"))
                             }
                         }
-                        .disabled(isSubmitting || (authMode == 0 ? (email.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty) : authToken.trimmingCharacters(in: .whitespaces).isEmpty))
+                        .disabled(!canSubmit)
                     } header: {
                         Text("Connect Paid Qobuz Account")
                     } footer: {
-                        Text("Requires an active paid Qobuz subscription (Studio or Sublime) for lossless FLAC and Hi-Res streaming. Free accounts cannot stream full FLAC tracks.")
+                        Text("Requires an active paid Qobuz subscription (Studio or Sublime) for lossless FLAC and Hi-Res streaming. Use Manual if automatic web-credential lookup is unavailable.")
                     }
                 }
             }
@@ -542,14 +646,22 @@ private struct QobuzConfigSheet: View {
         let enteredEmail = email
         let enteredPassword = password
         let enteredToken = authToken
+        let enteredAppId = manualAppId
+        let enteredAppSecret = manualAppSecret
 
         Task {
             let client = QobuzLoginClient()
             let result: QobuzLoginResult
             if mode == 0 {
                 result = await client.login(email: enteredEmail, password: enteredPassword)
-            } else {
+            } else if mode == 1 {
                 result = await client.loginWithToken(enteredToken)
+            } else {
+                result = await client.loginWithManualCredentials(
+                    appId: enteredAppId,
+                    appSecret: enteredAppSecret,
+                    token: enteredToken
+                )
             }
             await MainActor.run {
                 isSubmitting = false
@@ -558,13 +670,14 @@ private struct QobuzConfigSheet: View {
                     credentialStore.save(creds)
                     password = ""
                     authToken = ""
+                    manualAppSecret = ""
                     feedbackIsError = false
                     feedbackMessage = "Connected Qobuz account."
                 case .invalidCredentials:
                     feedbackIsError = true
                     feedbackMessage = mode == 0
                         ? "Invalid Qobuz email or password."
-                        : "Invalid or expired Qobuz auth token."
+                        : (mode == 1 ? "Invalid or expired Qobuz auth token." : "Invalid App ID, App Secret, or auth token.")
                 case .freeAccount:
                     feedbackIsError = true
                     feedbackMessage = "This Qobuz account does not include lossless streaming. A paid Qobuz subscription is required."
@@ -682,20 +795,13 @@ private struct HttpAddonConfigSheet: View {
     private func runTest() {
         isTesting = true
         testStatus = nil
-        let targetURL = addon.baseUrl
+        let targetAddon = addon
         Task {
             let client = BitChordHttpAddonClient()
-            do {
-                let refreshed = try await client.identify(rawURL: targetURL)
-                await MainActor.run {
-                    isTesting = false
-                    testStatus = "Reachable: \(refreshed.name)\(refreshed.version.isEmpty ? "" : " v\(refreshed.version)")"
-                }
-            } catch {
-                await MainActor.run {
-                    isTesting = false
-                    testStatus = "Failed: \(error.localizedDescription)"
-                }
+            let result = await client.testConnection(addon: targetAddon)
+            await MainActor.run {
+                isTesting = false
+                testStatus = result.message
             }
         }
     }

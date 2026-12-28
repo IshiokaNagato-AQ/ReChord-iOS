@@ -641,19 +641,35 @@ public final class PlaybackController {
             AppLog.log("Playback", "Starting online track \"\(track.title)\" videoId=\(videoId)")
             do {
                 let losslessPrefs = LosslessPreferencesSnapshot.current(defaults: self.userDefaults)
+                let ytQuality = AudioQualityPreferences.currentAudioQuality(defaults: self.userDefaults)
                 let netSnapshot = self.networkPathSnapshotProvider()
                 let wantLossless = losslessPrefs.shouldAttemptLossless(isMetered: netSnapshot.isMetered)
                 let flacOnly = losslessPrefs.shouldSkipLossyFallback(isMetered: netSnapshot.isMetered)
                 let preferredCacheSource = wantLossless ? AudioDiskCache.flacSource : AudioDiskCache.defaultSource
                 let fallbackCacheSource = wantLossless ? AudioDiskCache.defaultSource : AudioDiskCache.flacSource
                 let fallbackDuration = track.durationSeconds > 0 ? track.durationSeconds : nil
+                let isOffline = netSnapshot.isOffline
+                let isMetered = netSnapshot.isMetered
+                let requestedFlacQuality = losslessPrefs.flacQuality
 
-                // B8.3 + L2: Cache-first full-track lookup checks preferred source ("flac" when lossless active,
-                // else "yt"), with opposite-source fallback when offline so airplane-mode playback still works.
+                let onlinePreferredPredicate: (@Sendable (AudioDiskCacheEntryIndex) -> Bool)? = isOffline ? nil : { entry in
+                    if wantLossless {
+                        return requestedFlacQuality.isCachedFlacEntryCompatible(entry)
+                    }
+                    return ytQuality.isCachedYouTubeEntryCompatible(
+                        itag: entry.itag,
+                        bitrateKbps: entry.bitrateKbps,
+                        isMetered: isMetered
+                    )
+                }
+
+                // B8.3 + L2: Cache-first full-track lookup matches the requested quality tier while online,
+                // and falls back to any cached tier / opposite source when offline (airplane mode).
                 let stream: ResolvedAudioStream
                 if let cachedPreferred = await self.audioDiskCache.latestFullyCachedEntry(
                     source: preferredCacheSource,
-                    videoId: videoId
+                    videoId: videoId,
+                    matching: onlinePreferredPredicate
                 ) {
                     guard self.generation == expectedGen, !Task.isCancelled else { return }
                     AppLog.log(
@@ -665,7 +681,7 @@ public final class PlaybackController {
                         for: cachedPreferred,
                         fallbackDuration: fallbackDuration
                     )
-                } else if netSnapshot.isOffline,
+                } else if isOffline,
                           !flacOnly,
                           let cachedFallback = await self.audioDiskCache.latestFullyCachedEntry(
                               source: fallbackCacheSource,
@@ -711,7 +727,14 @@ public final class PlaybackController {
                     } else if wantLossless,
                               let cachedYT = await self.audioDiskCache.latestFullyCachedEntry(
                                   source: AudioDiskCache.defaultSource,
-                                  videoId: videoId
+                                  videoId: videoId,
+                                  matching: isOffline ? nil : { entry in
+                                      ytQuality.isCachedYouTubeEntryCompatible(
+                                          itag: entry.itag,
+                                          bitrateKbps: entry.bitrateKbps,
+                                          isMetered: isMetered
+                                      )
+                                  }
                               ) {
                         guard self.generation == expectedGen, !Task.isCancelled else { return }
                         AppLog.log(
@@ -752,7 +775,7 @@ public final class PlaybackController {
                     let customLossless = self.losslessResolver
                     let reResolveTrack = track
                     let reResolvePrefs = losslessPrefs
-                    let reResolveWantLossless = stream.isFLAC || wantLossless
+                    let reResolveWantLossless = stream.isLosslessStream || wantLossless
                     let reResolveFlacOnly = flacOnly
                     let loader = OnlineStreamResourceLoader(
                         stream: stream,

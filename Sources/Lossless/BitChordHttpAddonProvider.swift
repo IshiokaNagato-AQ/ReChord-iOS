@@ -290,38 +290,88 @@ public final class BitChordHttpAddonClient: @unchecked Sendable {
         requestedQuality: FlacQuality
     ) async -> FlacStreamUrl? {
         let qualityParam = Self.resolveQualityParam(addon: addon, requestedQuality: requestedQuality)
-        let searchTerm = query.searchTerms().first ?? "\(query.artist) \(query.title)".trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !searchTerm.isEmpty else { return nil }
+        let terms = query.searchTerms()
+        let fallbackTerm = "\(query.artist) \(query.title)".trimmingCharacters(in: .whitespacesAndNewlines)
+        let searchTerms = terms.isEmpty ? (fallbackTerm.isEmpty ? [] : [fallbackTerm]) : terms
+        guard !searchTerms.isEmpty else { return nil }
 
-        guard let tracks = try? await search(
-            addon: addon,
-            query: searchTerm,
-            title: query.title,
-            artist: query.artist,
-            quality: qualityParam
-        ), !tracks.isEmpty else {
-            return nil
+        for term in searchTerms {
+            if Task.isCancelled { return nil }
+            guard let tracks = try? await search(
+                addon: addon,
+                query: term,
+                title: query.title,
+                artist: query.artist,
+                quality: qualityParam
+            ), !tracks.isEmpty else {
+                continue
+            }
+
+            let byId = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+            let catalog = tracks.map(\.catalogTrack)
+            guard let best = FlacTrackMatcher.ranked(query: query, candidates: catalog).first,
+                  let matched = byId[best.track.id]
+            else {
+                continue
+            }
+
+            if let resolved = try? await stream(
+                addon: addon,
+                trackId: matched.id,
+                quality: qualityParam,
+                requestedQuality: requestedQuality
+            ) {
+                return resolved
+            }
+
+            if let direct = matched.streamUrl, let url = URL(string: direct) {
+                return FlacStreamUrl(
+                    url: url,
+                    expiresAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 30 * 60 * 1000,
+                    codec: Self.inferCodec(rawCodec: nil, mimeType: nil, audioQuality: qualityParam, urlString: direct),
+                    origin: addon.name,
+                    formatId: requestedQuality.rawValue
+                )
+            }
         }
+        return nil
+    }
 
-        let byId = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
-        let catalog = tracks.map(\.catalogTrack)
-        guard let best = FlacTrackMatcher.ranked(query: query, candidates: catalog).first,
-              let matched = byId[best.track.id]
-        else {
-            return nil
+    public struct AddonConnectionTestResult: Equatable, Sendable {
+        public let ok: Bool
+        public let latencyMs: Int
+        public let tracksFound: Int
+        public let message: String
+
+        public init(ok: Bool, latencyMs: Int, tracksFound: Int, message: String) {
+            self.ok = ok
+            self.latencyMs = latencyMs
+            self.tracksFound = tracksFound
+            self.message = message
         }
+    }
 
-        if let direct = matched.streamUrl, let url = URL(string: direct) {
-            return FlacStreamUrl(
-                url: url,
-                expiresAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 30 * 60 * 1000,
-                codec: Self.inferCodec(rawCodec: nil, mimeType: nil, audioQuality: qualityParam, urlString: direct),
-                origin: addon.name,
-                formatId: requestedQuality.rawValue
+    /// Runs a live search probe against an HTTP addon (matching YumaPlayer `AddonManager.testAddon`).
+    public func testConnection(addon: BitChordHttpAddon) async -> AddonConnectionTestResult {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        do {
+            let tracks = try await search(addon: addon, query: "Daft Punk", quality: "LOW")
+            let latencyMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            return AddonConnectionTestResult(
+                ok: true,
+                latencyMs: latencyMs,
+                tracksFound: tracks.count,
+                message: "OK · \(tracks.count) track\(tracks.count == 1 ? "" : "s") in \(latencyMs) ms"
+            )
+        } catch {
+            let latencyMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
+            return AddonConnectionTestResult(
+                ok: false,
+                latencyMs: latencyMs,
+                tracksFound: 0,
+                message: "Failed (\(latencyMs) ms): \(error.localizedDescription)"
             )
         }
-
-        return try? await stream(addon: addon, trackId: matched.id, quality: qualityParam, requestedQuality: requestedQuality)
     }
 
     public func search(
@@ -503,10 +553,7 @@ public final class BitChordHttpAddonClient: @unchecked Sendable {
         if let first = addon.qualityOptions.first {
             return first.value
         }
-        switch requestedQuality {
-        case .max, .hiRes: return "HI_RES_LOSSLESS"
-        case .cd: return "LOSSLESS"
-        }
+        return "LOSSLESS"
     }
 
     public static func normalizeBase(_ raw: String) -> String {

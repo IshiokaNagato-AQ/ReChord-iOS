@@ -89,6 +89,9 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         var currentTask: URLSessionDataTask?
         var bytesReceivedInCurrentChunk: Int64 = 0
         var bytesDelivered: Int64 = 0
+        /// Set when a server ignores `Range:` and answers HTTP 200 with a body larger than
+        /// `targetEnd`, so `didReceive data:` can finish + cancel immediately instead of stalling.
+        var shouldEarlyCancelWhenTargetReached = false
 
         // Write-through chunk buffer bound to the exact stream identity (source, key, itag, totalLength)
         // active when this chunk was issued so B2 re-resolve never splices bytes across entries.
@@ -321,9 +324,10 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         return data.prefix(Int(remaining))
     }
 
-    /// Returns true if an HTTP status or `URLError` is eligible for mid-song stream re-resolve.
+    /// Returns true if an HTTP status or `URLError` is eligible for mid-song stream re-resolve
+    /// (expired YT googlevideo `403`, expired Monochrome session `401`, or expired CDN `410`).
     static func isRetryableMidSongFailure(statusCode: Int?, error: NSError?) -> Bool {
-        if statusCode == 403 {
+        if let statusCode, statusCode == 401 || statusCode == 403 || statusCode == 410 {
             return true
         }
         if let error, error.domain == NSURLErrorDomain {
@@ -607,6 +611,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         req.setValue(rangeHeader, forHTTPHeaderField: "Range")
 
         state.bytesReceivedInCurrentChunk = 0
+        state.shouldEarlyCancelWhenTargetReached = false
         state.resetChunkBuffer(
             startOffset: start,
             source: currentSource,
@@ -785,6 +790,14 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 }
             }
 
+            if http.statusCode == 200, let targetEnd = state.targetEnd {
+                let needed = max(0, targetEnd - state.nextOffset + 1)
+                let expected = http.expectedContentLength
+                state.shouldEarlyCancelWhenTargetReached = (expected < 0 || expected > needed)
+            } else {
+                state.shouldEarlyCancelWhenTargetReached = false
+            }
+
             if state.loadingRequest.hasContentInformationRequest {
                 let utType = resolvedUTType()
                 state.loadingRequest.populateContentInformation(
@@ -818,6 +831,19 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             state.chunkBuffer.append(payload)
         }
         state.loadingRequest.respond(with: payload)
+
+        if state.shouldEarlyCancelWhenTargetReached,
+           let targetEnd = state.targetEnd,
+           state.nextOffset > targetEnd {
+            // Avoid stalling AVPlayer by downloading an entire HTTP 200 file on a small probe.
+            let taskToCancel = state.currentTask
+            if let taskID = taskToCancel?.taskIdentifier {
+                statesByTaskID.removeValue(forKey: taskID)
+            }
+            state.currentTask = nil
+            finish(state, error: nil)
+            taskToCancel?.cancel()
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -914,6 +940,15 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         let lower = mimeType.lowercased()
         if lower.contains("flac") {
             return UTType("org.xiph.flac")?.identifier ?? "org.xiph.flac"
+        }
+        if lower.contains("mpeg") || lower.contains("mp3") {
+            return UTType.mp3.identifier
+        }
+        if lower.contains("wav") {
+            return UTType.wav.identifier
+        }
+        if lower.contains("aiff") || lower.contains("aif") {
+            return UTType.aiff.identifier
         }
         if lower.hasPrefix("video/mp4") {
             return UTType.mpeg4Movie.identifier

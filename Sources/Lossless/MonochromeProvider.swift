@@ -6,10 +6,12 @@
 //   - flaccore/src/re/muwmix/yuma/flaccore/monochrome/MonochromeSession.kt
 //   - flaccore/src/re/muwmix/yuma/flaccore/monochrome/MonochromeSessionParser.kt
 //   - flaccore/src/re/muwmix/yuma/flaccore/streaming/MonochromeStreamResolver.kt
+//   - app/src/main/kotlin/re/muwmix/yuma/ui/screens/audiolab/quality/MonochromeServerProbe.kt
 
 import Foundation
 import Observation
 import Security
+import UIKit
 
 public enum MonochromeServerKind: String, Codable, CaseIterable, Sendable {
     case streamer = "Streamer"
@@ -35,6 +37,12 @@ public struct MonochromeServer: Identifiable, Codable, Equatable, Hashable, Send
     )
 }
 
+public enum MonochromeServerProbeResult: Equatable, Sendable {
+    case checking
+    case reachable(latencyMs: Int)
+    case unreachable(String)
+}
+
 public struct MonochromeSessionToken: Equatable, Sendable {
     public let token: String
     public let expiresSec: Int64
@@ -42,6 +50,14 @@ public struct MonochromeSessionToken: Equatable, Sendable {
     public init(token: String, expiresSec: Int64) {
         self.token = token
         self.expiresSec = expiresSec
+    }
+}
+
+public struct MonochromeVerificationRequest: Identifiable, Equatable, Sendable {
+    public let id: UUID
+
+    public init(id: UUID = UUID()) {
+        self.id = id
     }
 }
 
@@ -82,15 +98,18 @@ public enum MonochromeSessionParser {
     }
 }
 
-/// Keychain-backed store for user-verified Monochrome sessions (`ThisDeviceOnly`).
+/// Keychain-backed store for user-verified Monochrome sessions (`ThisDeviceOnly`) and
+/// foreground interactive verification coordination (with backoff, deduplication, and safe cancellation).
 @Observable
 public final class MonochromeSessionStore: @unchecked Sendable {
-    public static let shared = MonochromeSessionStore()
+    public static let shared = MonochromeSessionStore(allowInteractivePrompt: true)
 
     public static let checkURL = URL(string: "https://monochrome.st/challenge")!
     public static let turnstileField = "cf-turnstile-response"
     public static let sessionExchangeURL = URL(string: "https://apiv2.monochrome.st/session")!
     public static let noSessionDurationSec: Int64 = 2400
+    /// Cooldown durations (in seconds) after cancelled/failed verification attempts (matches YumaPlayer `CheckRestMs`).
+    public static let checkBackoffSeconds: [Int64] = [0, 60, 300, 900]
 
     public static let sessionHosts: Set<String> = [
         "apiv2.monochrome.st",
@@ -110,18 +129,31 @@ public final class MonochromeSessionStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private let useKeychain: Bool
+    private let allowInteractivePrompt: Bool
     private let session: URLSession
     private let nowSecProvider: @Sendable () -> Int64
+    private let isAppActiveProvider: (@MainActor @Sendable () -> Bool)?
     private var cachedSession: StoredSession?
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var activeRequestID: UUID?
+    private var completedOutcomes: [UUID: Bool] = [:]
+    private var failedCheckCount: Int = 0
+    private var lastFailedCheckSec: Int64 = 0
+
     public private(set) var sessionRequiredNotice: Bool = false
+    public private(set) var pendingVerificationRequest: MonochromeVerificationRequest?
 
     public init(
         useKeychain: Bool = true,
+        allowInteractivePrompt: Bool = false,
         urlSession: URLSession? = nil,
-        nowSec: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970) }
+        nowSec: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970) },
+        isAppActive: (@MainActor @Sendable () -> Bool)? = nil
     ) {
         self.useKeychain = useKeychain
+        self.allowInteractivePrompt = allowInteractivePrompt
         self.nowSecProvider = nowSec
+        self.isAppActiveProvider = isAppActive
         if let urlSession {
             self.session = urlSession
         } else {
@@ -176,6 +208,8 @@ public final class MonochromeSessionStore: @unchecked Sendable {
         let stored = StoredSession(value: value, expiresAtSec: expiresAtSec)
         lock.lock()
         cachedSession = stored
+        failedCheckCount = 0
+        lastFailedCheckSec = 0
         lock.unlock()
         if useKeychain {
             Self.writeToKeychain(stored)
@@ -191,6 +225,13 @@ public final class MonochromeSessionStore: @unchecked Sendable {
         }
     }
 
+    public func resetVerificationBackoff() {
+        lock.lock()
+        failedCheckCount = 0
+        lastFailedCheckSec = 0
+        lock.unlock()
+    }
+
     public func clearSession() {
         lock.lock()
         cachedSession = nil
@@ -199,6 +240,132 @@ public final class MonochromeSessionStore: @unchecked Sendable {
             Self.clearKeychain()
         }
         AppLog.log("Lossless", "Monochrome session cleared")
+    }
+
+    /// Requests an interactive user verification sheet when the app is active in the foreground
+    /// and outside failure/cancel cooldown. Safe under task cancellation: if the caller's timeout
+    /// cancels, only that caller wakes up (`false`) while keeping any visible sheet open for the user.
+    public func requestInteractiveVerificationIfEligible() async -> Bool {
+        guard allowInteractivePrompt else { return false }
+        let isForeground = await MainActor.run {
+            if let custom = self.isAppActiveProvider {
+                return custom()
+            }
+            return UIApplication.shared.applicationState == .active
+        }
+        guard isForeground else { return false }
+
+        let now = nowSecProvider()
+        lock.lock()
+        let backoffIndex = min(failedCheckCount, Self.checkBackoffSeconds.count - 1)
+        let cooldown = Self.checkBackoffSeconds[backoffIndex]
+        if activeRequestID == nil, failedCheckCount > 0, (now - lastFailedCheckSec) < cooldown {
+            lock.unlock()
+            return false
+        }
+        let shouldPresent: Bool
+        let requestID: UUID
+        if let existing = activeRequestID {
+            requestID = existing
+            shouldPresent = false
+        } else {
+            requestID = UUID()
+            activeRequestID = requestID
+            shouldPresent = true
+        }
+        lock.unlock()
+
+        if shouldPresent {
+            let req = MonochromeVerificationRequest(id: requestID)
+            await MainActor.run {
+                self.pendingVerificationRequest = req
+            }
+            AppLog.log("Lossless", "Presenting interactive Monochrome verification sheet")
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if activeRequestID != requestID {
+                    let outcome = completedOutcomes[requestID] ?? false
+                    lock.unlock()
+                    continuation.resume(returning: outcome)
+                    return
+                }
+                waiters[waiterID] = continuation
+                lock.unlock()
+            }
+        } onCancel: {
+            self.cancelWaiter(id: waiterID)
+        }
+    }
+
+    /// Resolves any active interactive verification request when the user completes or dismisses the sheet.
+    public func completeInteractiveVerification(succeeded: Bool) {
+        lock.lock()
+        let completedID = activeRequestID
+        activeRequestID = nil
+        if let completedID {
+            completedOutcomes[completedID] = succeeded
+            if completedOutcomes.count > 16 {
+                completedOutcomes.removeAll()
+                completedOutcomes[completedID] = succeeded
+            }
+        }
+        if succeeded {
+            failedCheckCount = 0
+            lastFailedCheckSec = 0
+        } else if completedID != nil {
+            failedCheckCount = min(failedCheckCount + 1, Self.checkBackoffSeconds.count - 1)
+            lastFailedCheckSec = nowSecProvider()
+        }
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        lock.unlock()
+
+        Task { @MainActor in
+            self.pendingVerificationRequest = nil
+            if succeeded {
+                self.sessionRequiredNotice = false
+            }
+        }
+
+        for continuation in pending {
+            continuation.resume(returning: succeeded)
+        }
+    }
+
+    /// Dismisses an active request that could not be presented because another modal was already open,
+    /// waking waiting callers immediately without penalizing backoff.
+    public func cancelUnpresentedVerificationRequest(id: UUID) {
+        lock.lock()
+        guard activeRequestID == id else {
+            lock.unlock()
+            return
+        }
+        activeRequestID = nil
+        completedOutcomes[id] = false
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        lock.unlock()
+
+        Task { @MainActor in
+            if self.pendingVerificationRequest?.id == id {
+                self.pendingVerificationRequest = nil
+            }
+        }
+
+        for continuation in pending {
+            continuation.resume(returning: false)
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        lock.lock()
+        let continuation = waiters.removeValue(forKey: id)
+        lock.unlock()
+        continuation?.resume(returning: false)
     }
 
     /// Exchanges a user-completed verification token for a Monochrome streaming session.
@@ -289,7 +456,7 @@ public final class MonochromeSessionStore: @unchecked Sendable {
     }
 }
 
-/// Manages custom Monochrome Relay/Streamer servers and a 10-minute down-server circuit breaker.
+/// Manages custom Monochrome Relay/Streamer servers, health probes, and a 10-minute down-server circuit breaker.
 @Observable
 public final class MonochromeServerStore: @unchecked Sendable {
     public static let shared = MonochromeServerStore()
@@ -302,6 +469,8 @@ public final class MonochromeServerStore: @unchecked Sendable {
     private var downEntries: [String: (reason: String, markedAt: Date)] = [:]
 
     public private(set) var customServers: [MonochromeServer] = []
+    /// Incremented on `@MainActor` when down-state changes so SwiftUI server rows live-refresh.
+    public private(set) var statusRevision: Int = 0
 
     public init(
         defaults: UserDefaults = .standard,
@@ -345,6 +514,7 @@ public final class MonochromeServerStore: @unchecked Sendable {
         downEntries.removeValue(forKey: normalized)
         lock.unlock()
         persist(next)
+        bumpStatusRevision()
         return true
     }
 
@@ -355,18 +525,23 @@ public final class MonochromeServerStore: @unchecked Sendable {
         downEntries.removeValue(forKey: url)
         lock.unlock()
         persist(next)
+        bumpStatusRevision()
     }
 
     public func markDown(url: String, reason: String) {
         lock.lock()
         downEntries[url] = (reason, nowProvider())
         lock.unlock()
+        bumpStatusRevision()
     }
 
     public func clearDown(url: String) {
         lock.lock()
-        downEntries.removeValue(forKey: url)
+        let removed = downEntries.removeValue(forKey: url) != nil
         lock.unlock()
+        if removed {
+            bumpStatusRevision()
+        }
     }
 
     public func downReason(for url: String) -> String? {
@@ -377,6 +552,77 @@ public final class MonochromeServerStore: @unchecked Sendable {
             return entry.reason
         }
         return nil
+    }
+
+    /// Probes a Monochrome Streamer or Relay server's search endpoint and reports reachability + latency.
+    public static func probeServer(
+        _ server: MonochromeServer,
+        urlSession: URLSession? = nil
+    ) async -> MonochromeServerProbeResult {
+        guard var comps = URLComponents(string: server.url) else {
+            return .unreachable("Invalid URL")
+        }
+        let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let prefix = cleanPath.isEmpty ? "" : "/\(cleanPath)"
+        switch server.kind {
+        case .streamer:
+            comps.path = "\(prefix)/search/tracks"
+            comps.queryItems = [
+                URLQueryItem(name: "q", value: "music"),
+                URLQueryItem(name: "limit", value: "1"),
+            ]
+        case .relay:
+            comps.path = "\(prefix)/search"
+            comps.queryItems = [
+                URLQueryItem(name: "q", value: "music"),
+                URLQueryItem(name: "n", value: "1"),
+            ]
+        }
+        guard let url = comps.url else { return .unreachable("Invalid URL") }
+
+        let session: URLSession
+        if let urlSession {
+            session = urlSession
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 8
+            session = URLSession(configuration: cfg)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(MonochromeProvider.userAgent, forHTTPHeaderField: "User-Agent")
+        if server.kind == .relay {
+            req.setValue("relay/2", forHTTPHeaderField: "X-Relay-Client")
+        }
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        do {
+            let (data, response) = try await session.data(for: req)
+            let latencyMs = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+            guard let http = response as? HTTPURLResponse else {
+                return .unreachable("Unreadable response")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                return .unreachable("HTTP \(http.statusCode)")
+            }
+            guard (try? JSONSerialization.jsonObject(with: data)) != nil else {
+                return .unreachable("Invalid JSON")
+            }
+            return .reachable(latencyMs: max(1, latencyMs))
+        } catch {
+            return .unreachable(error.localizedDescription)
+        }
+    }
+
+    private func bumpStatusRevision() {
+        Task { @MainActor in
+            self.statusRevision &+= 1
+        }
     }
 
     private func persist(_ list: [MonochromeServer]) {
@@ -430,6 +676,7 @@ public final class MonochromeProvider: @unchecked Sendable {
     private let sessionStore: MonochromeSessionStore
     private let urlSession: URLSession
     private let nowProvider: @Sendable () -> Date
+    private let rateLimitDelayOverrideNs: UInt64?
     private let cacheLock = NSLock()
     private var matchCache: [String: CatalogTrack] = [:]
     private var missCache: [String: Date] = [:]
@@ -438,11 +685,13 @@ public final class MonochromeProvider: @unchecked Sendable {
         serverStore: MonochromeServerStore = .shared,
         sessionStore: MonochromeSessionStore = .shared,
         urlSession: URLSession? = nil,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        rateLimitDelayOverrideNs: UInt64? = nil
     ) {
         self.serverStore = serverStore
         self.sessionStore = sessionStore
         self.nowProvider = now
+        self.rateLimitDelayOverrideNs = rateLimitDelayOverrideNs
         if let urlSession {
             self.urlSession = urlSession
         } else {
@@ -530,6 +779,8 @@ public final class MonochromeProvider: @unchecked Sendable {
             }
 
             if http.statusCode == 429 {
+                let delayNs = retryAfterDelayNs(from: http, defaultSeconds: 2, maxSeconds: 10)
+                try? await Task.sleep(nanoseconds: delayNs)
                 return .unavailable("\(server.name) rate limited (429)")
             }
             guard (200..<300).contains(http.statusCode) else {
@@ -616,35 +867,67 @@ public final class MonochromeProvider: @unchecked Sendable {
         let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trackId
         let baseString = "\(server.url)/track/\(encodedId)"
         let needsSession = sessionStore.needsSession(for: server.url)
-        let activeToken = needsSession ? sessionStore.currentValidToken() : nil
-        let targetString = sessionStore.withSession(urlString: baseString, token: activeToken)
-        guard let targetURL = URL(string: targetString) else { return nil }
 
-        var req = URLRequest(url: targetURL)
-        req.httpMethod = "GET"
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+        for attempt in 0..<2 {
+            if Task.isCancelled { return nil }
+            let activeToken = needsSession ? sessionStore.currentValidToken() : nil
+            let targetString = sessionStore.withSession(urlString: baseString, token: activeToken)
+            guard let targetURL = URL(string: targetString) else { return nil }
 
-        do {
-            let (data, resp) = try await urlSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse else { return nil }
-            if http.statusCode == 401 && needsSession {
-                sessionStore.clearSession()
-                sessionStore.markSessionRequired()
-                AppLog.log("Lossless", "Monochrome session verification required (HTTP 401)")
+            var req = URLRequest(url: targetURL)
+            req.httpMethod = "GET"
+            req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { return nil }
+                if http.statusCode == 429 {
+                    let delayNs = retryAfterDelayNs(from: http, defaultSeconds: 3, maxSeconds: 12)
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    return nil
+                }
+                if http.statusCode == 401 && needsSession {
+                    sessionStore.clearSession()
+                    sessionStore.markSessionRequired()
+                    if attempt == 0 {
+                        AppLog.log("Lossless", "Monochrome requires session verification (HTTP 401); requesting interactive check")
+                        let verified = await sessionStore.requestInteractiveVerificationIfEligible()
+                        if verified {
+                            continue
+                        }
+                    } else {
+                        AppLog.log("Lossless", "Monochrome session verification rejected after retry (HTTP 401)")
+                    }
+                    return nil
+                }
+                guard (200..<300).contains(http.statusCode), http.statusCode != 416 else {
+                    return nil
+                }
+                return OpenedStream(
+                    url: targetURL,
+                    headers: ["User-Agent": Self.userAgent],
+                    head: data
+                )
+            } catch {
                 return nil
             }
-            guard (200..<300).contains(http.statusCode), http.statusCode != 416 else {
-                return nil
-            }
-            return OpenedStream(
-                url: targetURL,
-                headers: ["User-Agent": Self.userAgent],
-                head: data
-            )
-        } catch {
-            return nil
         }
+        return nil
+    }
+
+    private func retryAfterDelayNs(
+        from response: HTTPURLResponse,
+        defaultSeconds: Int,
+        maxSeconds: Int
+    ) -> UInt64 {
+        if let override = rateLimitDelayOverrideNs {
+            return override
+        }
+        let headerVal = response.value(forHTTPHeaderField: "Retry-After")
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let clamped = min(maxSeconds, max(1, headerVal ?? defaultSeconds))
+        return UInt64(clamped) * 1_000_000_000
     }
 
     private func buildSearchRequest(server: MonochromeServer, query: String) -> URLRequest? {

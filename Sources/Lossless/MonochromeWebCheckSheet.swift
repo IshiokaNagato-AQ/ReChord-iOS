@@ -14,6 +14,7 @@ struct MonochromeWebCheckSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var statusText = "Complete the verification below to activate a Monochrome FLAC session."
     @State private var isExchanging = false
+    @State private var didReportOutcome = false
 
     var body: some View {
         NavigationStack {
@@ -47,7 +48,7 @@ struct MonochromeWebCheckSheet: View {
                         await MainActor.run {
                             isExchanging = false
                             if ok {
-                                onCompleted?(true)
+                                reportOutcomeOnce(true)
                                 dismiss()
                             } else {
                                 statusText = "Session exchange failed. Please try again."
@@ -61,12 +62,33 @@ struct MonochromeWebCheckSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        onCompleted?(false)
+                        reportOutcomeOnce(false)
                         dismiss()
                     }
                 }
             }
+            .onDisappear {
+                // Guarantees swipe-to-dismiss resolves any awaiting playback verification continuation.
+                reportOutcomeOnce(false)
+            }
         }
+    }
+
+    private func reportOutcomeOnce(_ succeeded: Bool) {
+        guard !didReportOutcome else { return }
+        didReportOutcome = true
+        onCompleted?(succeeded)
+    }
+}
+
+/// Pure host allow-list helper for `MonochromeChallengeWebView` main-frame navigation guard.
+internal enum MonochromeChallengeNavigationPolicy {
+    static func shouldAllowMainFrameNavigation(to url: URL?) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" else {
+            return false
+        }
+        let host = url.host?.lowercased() ?? ""
+        return host == "monochrome.st" || host.hasSuffix(".monochrome.st")
     }
 }
 
@@ -90,13 +112,14 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
             var delivered = false;
             function checkField() {
                 if (delivered) return;
-                var input = document.querySelector('input[name="\(fieldName)"]');
+                var inputs = document.getElementsByName("\(fieldName)");
+                var input = inputs && inputs.length > 0 ? inputs[0] : document.querySelector('input[name="\(fieldName)"]');
                 if (input && input.value && input.value.length > 10) {
                     delivered = true;
                     window.webkit.messageHandlers.rechordMonoToken.postMessage(input.value);
                 }
             }
-            setInterval(checkField, 500);
+            setInterval(checkField, 400);
         })();
         """
         let userScript = WKUserScript(source: observerScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
@@ -107,6 +130,7 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
         config.websiteDataStore = .nonPersistent()
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.customUserAgent = MonochromeProvider.userAgent
         webView.load(URLRequest(url: url))
         return webView
@@ -115,11 +139,12 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "rechordMonoToken")
         uiView.stopLoading()
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let fieldName: String
         let onTokenReceived: (String) -> Void
         private var delivered = false
@@ -127,6 +152,23 @@ private struct MonochromeChallengeWebView: UIViewRepresentable {
         init(fieldName: String, onTokenReceived: @escaping (String) -> Void) {
             self.fieldName = fieldName
             self.onTokenReceived = onTokenReceived
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            // Allow subframes (verification widget iframe), restrict main-frame navigations to monochrome.st.
+            if let target = navigationAction.targetFrame, !target.isMainFrame {
+                decisionHandler(.allow)
+                return
+            }
+            if MonochromeChallengeNavigationPolicy.shouldAllowMainFrameNavigation(to: navigationAction.request.url) {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

@@ -402,6 +402,49 @@ public final class QobuzLoginClient: @unchecked Sendable {
         }
     }
 
+    /// Validates user-supplied manual `(appId, appSecret, token)` credentials directly against
+    /// `user/get` without scraping `open.qobuz.com` JS bundles (future-proofing fallback).
+    public func loginWithManualCredentials(
+        appId rawAppId: String,
+        appSecret rawAppSecret: String,
+        token rawToken: String
+    ) async -> QobuzLoginResult {
+        let appId = rawAppId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appSecret = rawAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appId.isEmpty,
+              appId.allSatisfy(\.isNumber),
+              !appSecret.isEmpty,
+              !appSecret.contains(where: { $0.isWhitespace }),
+              let cleanedToken = Self.cleanToken(rawToken)
+        else {
+            return .invalidCredentials
+        }
+
+        let creds = QobuzWebCreds(appId: appId, appSecret: appSecret)
+        guard var comps = URLComponents(string: "\(baseURL)/api.json/0.2/user/get") else {
+            return .error("Invalid Qobuz API URL.")
+        }
+        comps.queryItems = [URLQueryItem(name: "app_id", value: creds.appId)]
+        guard let url = comps.url else { return .error("Invalid Qobuz user URL.") }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(creds.appId, forHTTPHeaderField: "X-App-Id")
+        req.setValue(cleanedToken, forHTTPHeaderField: "X-User-Auth-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await urlSession.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                return .error("Unreadable response from Qobuz.")
+            }
+            return Self.classifyTokenResponse(statusCode: http.statusCode, data: data, token: cleanedToken, webCreds: creds)
+        } catch {
+            return .error(error.localizedDescription)
+        }
+    }
+
     public static func cleanToken(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= maxTokenLength else { return nil }

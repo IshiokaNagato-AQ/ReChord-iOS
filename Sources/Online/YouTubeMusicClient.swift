@@ -58,7 +58,7 @@ public struct ResolvedAudioStream: Equatable, Sendable {
     }
 
     public var isFLAC: Bool {
-        mimeType.lowercased().contains("flac") || cacheSource == AudioDiskCache.flacSource
+        mimeType.lowercased().contains("flac")
     }
 
     public var isLosslessStream: Bool {
@@ -72,8 +72,18 @@ public struct ResolvedAudioStream: Equatable, Sendable {
     }
 
     public var displayQualityLine: String {
+        let lower = mimeType.lowercased()
         if isLosslessStream {
-            let tag = isHiResStream ? "Hi-Res FLAC" : "FLAC"
+            let tag: String
+            if isFLAC {
+                tag = isHiResStream ? "Hi-Res FLAC" : "FLAC"
+            } else if lower.contains("alac") {
+                tag = isHiResStream ? "Hi-Res ALAC" : "ALAC"
+            } else if lower.contains("wav") {
+                tag = "WAV"
+            } else {
+                tag = "AIFF"
+            }
             var specParts: [String] = []
             if let bitDepth, bitDepth > 0 {
                 specParts.append("\(bitDepth)-bit")
@@ -93,10 +103,19 @@ public struct ResolvedAudioStream: Equatable, Sendable {
             return parts.joined(separator: " · ")
         }
 
-        var parts = [isHLS ? "HLS" : "AAC"]
+        let formatTag: String = {
+            if isHLS { return "HLS" }
+            if lower.contains("mpeg") || lower.contains("mp3") { return "MP3" }
+            return "AAC"
+        }()
+        var parts = [formatTag]
         if let kbps = bitrateKbps { parts.append("\(kbps) kbps") }
         if let sr = sampleRateHz { parts.append(AudioSessionSnapshot.formatSampleRateHz(Double(sr))) }
-        parts.append("Stereo")
+        if let origin = losslessOrigin, !origin.isEmpty {
+            parts.append(origin)
+        } else {
+            parts.append("Stereo")
+        }
         return parts.joined(separator: " · ")
     }
 }

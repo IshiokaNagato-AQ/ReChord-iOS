@@ -50,6 +50,10 @@ public enum FlacQuality: Int, CaseIterable, Codable, Identifiable, Sendable {
         case .max: return "24/192"
         }
     }
+
+    public func isCachedFlacEntryCompatible(_ entry: AudioDiskCacheEntryIndex) -> Bool {
+        entry.itag == rawValue
+    }
 }
 
 /// Identification fields for resolving a track across lossless providers.
@@ -238,23 +242,37 @@ public struct FlacStreamUrl: Equatable, Sendable {
         (bitsPerSample ?? 16) > 16 || (sampleRateHz ?? 44_100) > 48_000
     }
 
-    /// Converts this resolved lossless stream into a `ResolvedAudioStream` ready for
-    /// `OnlineStreamResourceLoader` and `AudioDiskCache` (`source = "flac"`).
+    /// Converts this resolved lossless/addon stream into a `ResolvedAudioStream` ready for
+    /// `OnlineStreamResourceLoader` and `AudioDiskCache`.
     public func toResolvedAudioStream(
         fallbackDuration: Double? = nil,
         requestedQuality: FlacQuality = .hiRes
     ) -> ResolvedAudioStream {
-        let lowerCodec = (codec ?? "flac").lowercased()
+        let lowerCodec = (codec ?? "flac").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let mime: String
-        if lowerCodec.contains("alac") || lowerCodec.contains("m4a") || lowerCodec.contains("mp4") {
+        let isLosslessCodec: Bool
+        if lowerCodec.contains("alac") {
+            mime = "audio/mp4; codecs=\"alac\""
+            isLosslessCodec = true
+        } else if lowerCodec.contains("mp3") || lowerCodec.contains("mpeg") {
+            mime = "audio/mpeg"
+            isLosslessCodec = false
+        } else if lowerCodec.contains("aac") || lowerCodec.contains("m4a") || lowerCodec.contains("mp4") {
             mime = "audio/mp4"
+            isLosslessCodec = false
         } else if lowerCodec.contains("wav") {
             mime = "audio/wav"
+            isLosslessCodec = true
+        } else if lowerCodec.contains("aiff") || lowerCodec.contains("aif") {
+            mime = "audio/aiff"
+            isLosslessCodec = true
         } else {
             mime = "audio/flac"
+            isLosslessCodec = true
         }
 
         let effectiveFormatId = formatId ?? {
+            guard isLosslessCodec else { return max(0, bitrateKbps ?? 0) }
             if (sampleRateHz ?? 0) > 96_000 { return FlacQuality.max.rawValue }
             if (bitsPerSample ?? 0) >= 24 || (sampleRateHz ?? 0) > 48_000 { return FlacQuality.hiRes.rawValue }
             return requestedQuality.rawValue
@@ -265,13 +283,13 @@ public struct FlacStreamUrl: Equatable, Sendable {
             headers: headers,
             mimeType: mime,
             bitrateKbps: bitrateKbps,
-            sampleRateHz: sampleRateHz ?? 44_100,
+            sampleRateHz: sampleRateHz ?? (isLosslessCodec ? 44_100 : nil),
             clientName: origin,
             isHLS: false,
             durationSeconds: fallbackDuration,
-            bitDepth: bitsPerSample ?? 16,
+            bitDepth: isLosslessCodec ? (bitsPerSample ?? 16) : nil,
             losslessOrigin: origin,
-            cacheSource: AudioDiskCache.flacSource,
+            cacheSource: isLosslessCodec ? AudioDiskCache.flacSource : AudioDiskCache.addonSource,
             cacheFormatId: effectiveFormatId
         )
     }
