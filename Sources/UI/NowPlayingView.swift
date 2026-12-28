@@ -520,7 +520,7 @@ struct NowPlayingView: View {
                 .shadow(color: .black.opacity(style.isLightMode ? 0.16 : 0.42), radius: 22, y: 12)
                 .padding(.top, 64)
                 .padding(.horizontal, 28)
-                .frame(width: width, minHeight: height, alignment: .center)
+                .frame(minWidth: width, maxWidth: width, minHeight: height, alignment: .center)
             } else {
                 ArtworkView(
                     image: libraryStore.artworkImage(for: track.artworkFileName),
