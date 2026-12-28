@@ -776,6 +776,9 @@ final class SecurityAuditHardeningTests: XCTestCase {
         let flacHead = makeFlacPayload(totalBytes: 42)
         SecurityMockURLProtocol.reset { req in
             let url = req.url!
+            guard url.host == "relay.example.com" else {
+                throw URLError(.cannotFindHost)
+            }
             if url.path == "/search" {
                 let body = #"{"data":[{"id":"r1","title":"Origin Test","artist":"Artist","duration":180}]}"#
                 return .init(
@@ -795,6 +798,7 @@ final class SecurityAuditHardeningTests: XCTestCase {
         }
         let relayStore = MonochromeServerStore(defaults: defaults)
         XCTAssertTrue(relayStore.addServer(url: "https://relay.example.com", kind: .relay, name: "Relay"))
+        relayStore.markDown(url: MonochromeServer.defaultServer.url, reason: "test-isolated")
         let sessionStore = MonochromeSessionStore(useKeychain: false, urlSession: makeMockSession())
         let provider = MonochromeProvider(serverStore: relayStore, sessionStore: sessionStore, urlSession: makeMockSession())
         let spoofedRes = await provider.resolve(query: TrackQuery(artist: "Artist", title: "Origin Test", durationMs: 180_000))
@@ -803,9 +807,16 @@ final class SecurityAuditHardeningTests: XCTestCase {
         } else {
             XCTFail("Expected .unavailable for spoofed X-Relay-Stream origin, got \(spoofedRes)")
         }
+        XCTAssertTrue(
+            SecurityMockURLProtocol.requests.contains { $0.url?.host == "relay.example.com" && $0.url?.path == "/s/r1" },
+            "Expected relay stream endpoint to be probed before rejecting spoofed X-Relay-Stream"
+        )
 
         SecurityMockURLProtocol.reset { req in
             let url = req.url!
+            guard url.host == "relay.example.com" else {
+                throw URLError(.cannotFindHost)
+            }
             if url.path == "/search" {
                 let body = #"{"data":[{"id":"r2","title":"Origin Case","artist":"Artist","duration":180}]}"#
                 return .init(
