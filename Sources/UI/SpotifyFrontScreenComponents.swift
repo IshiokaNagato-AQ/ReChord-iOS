@@ -211,9 +211,9 @@ struct SpotifyHomeShelfSection: View {
                 if !fallbackLocalTracks.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
-                            Text("From ReChord History · \(message)")
+                            Text("From \(AppBranding.currentDisplayName) History · \(message)")
                                 .font(.caption)
-                                .foregroundStyle(ReChordTheme.secondaryText)
+                                .foregroundStyle(.white.opacity(0.68))
                                 .lineLimit(1)
                             Spacer()
                             Button("Retry", action: onRetry)

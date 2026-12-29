@@ -338,7 +338,7 @@ struct AudioSettingsView: View {
                     HStack {
                         Text("App Name")
                         Spacer()
-                        TextField("ReChord", text: $appearance.customAppName)
+                        TextField(AppBranding.defaultInAppName, text: $appearance.customAppName)
                             .multilineTextAlignment(.trailing)
                             .autocorrectionDisabled()
                             .submitLabel(.done)

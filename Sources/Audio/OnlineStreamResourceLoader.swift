@@ -87,6 +87,8 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         var nextOffset: Int64
         var targetEnd: Int64?
         var currentTask: URLSessionDataTask?
+        var activeRangeStart: Int64 = 0
+        var activeRangeEnd: Int64 = -1
         var bytesReceivedInCurrentChunk: Int64 = 0
         var bytesDelivered: Int64 = 0
         /// Set when a server ignores `Range:` and answers HTTP 200 with a body larger than
@@ -142,6 +144,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private let delegateQueue = DispatchQueue(label: "com.rechord.audio.resourceloader", qos: .userInitiated)
     private var statesByTaskID: [Int: ChunkedRequestState] = [:]
     private var statesByRequestID: [ObjectIdentifier: ChunkedRequestState] = [:]
+    private var waitersByInflightTaskID: [Int: [ChunkedRequestState]] = [:]
     private var knownContentLength: Int64?
     private var currentSource: String
     private var currentItag: Int
@@ -203,6 +206,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             let cfg = URLSessionConfiguration.ephemeral
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
             cfg.timeoutIntervalForRequest = 20
+            cfg.httpMaximumConnectionsPerHost = 2
             cfg.httpCookieStorage = nil
             cfg.urlCache = nil
             return cfg
@@ -240,6 +244,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             let states = Array(statesByRequestID.values)
             statesByTaskID.removeAll()
             statesByRequestID.removeAll()
+            waitersByInflightTaskID.removeAll()
             statesWaitingForReResolve.removeAll()
             isReResolving = false
 
@@ -415,6 +420,13 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
         if let taskID = state?.currentTask?.taskIdentifier {
             statesByTaskID.removeValue(forKey: taskID)
+            resumeWaiters(forTaskID: taskID)
+        }
+        for key in Array(waitersByInflightTaskID.keys) {
+            waitersByInflightTaskID[key]?.removeAll { $0.loadingRequest.identity == reqID }
+            if waitersByInflightTaskID[key]?.isEmpty == true {
+                waitersByInflightTaskID.removeValue(forKey: key)
+            }
         }
         statesWaitingForReResolve.removeAll { $0.loadingRequest.identity == reqID }
         state?.currentTask?.cancel()
@@ -469,7 +481,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         diskCache.unpinActiveKey(oldKey)
     }
 
-    private func flushChunkBufferToCache(for state: ChunkedRequestState) {
+    private func flushChunkBufferToCache(for state: ChunkedRequestState, synchronous: Bool = false) {
         guard !state.chunkBuffer.isEmpty else { return }
         let data = state.chunkBuffer
         let start = state.chunkStartOffset
@@ -494,16 +506,46 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
 
-        diskCache.writeAsync(
-            key: key,
-            source: source,
-            videoId: videoId,
-            itag: itag,
-            totalLength: totalLength,
-            range: start..<end,
-            data: data,
-            metadata: metadata
-        )
+        if synchronous {
+            _ = diskCache.writeSync(
+                key: key,
+                source: source,
+                videoId: videoId,
+                itag: itag,
+                totalLength: totalLength,
+                range: start..<end,
+                data: data,
+                metadata: metadata
+            )
+        } else {
+            diskCache.writeAsync(
+                key: key,
+                source: source,
+                videoId: videoId,
+                itag: itag,
+                totalLength: totalLength,
+                range: start..<end,
+                data: data,
+                metadata: metadata
+            )
+        }
+    }
+
+    private func resumeWaiters(forTaskID taskID: Int) {
+        guard let waiters = waitersByInflightTaskID.removeValue(forKey: taskID), !waiters.isEmpty else {
+            return
+        }
+        for waiter in waiters {
+            guard !isInvalidated,
+                  !waiter.loadingRequest.isFinished,
+                  !waiter.loadingRequest.isCancelled
+            else {
+                continue
+            }
+            delegateQueue.async { [weak self] in
+                self?.startNextChunk(for: waiter)
+            }
+        }
     }
 
     // MARK: - Chunk Scheduling (Cache-First Read-Through -> Network, runs on `delegateQueue`)
@@ -601,6 +643,22 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
 
+        // Coalesce duplicate in-flight byte ranges: if another active chunk task is already fetching a range
+        // that covers `[start, end]` and disk caching is active, wait for it to finish and flush to cache
+        // so overlapping AVPlayer startup probes turn into instant disk cache hits instead of duplicate 1 MB fetches.
+        if diskCache != nil,
+           let total = knownContentLength, total > 0,
+           !isSyntheticCacheOnlyStream,
+           let (leaderTaskID, _) = statesByTaskID.first(where: { (_, leader) in
+               leader.loadingRequest.identity != state.loadingRequest.identity
+                   && leader.activeRangeEnd >= leader.activeRangeStart
+                   && leader.activeRangeStart <= start
+                   && leader.activeRangeEnd >= end
+           }) {
+            waitersByInflightTaskID[leaderTaskID, default: []].append(state)
+            return
+        }
+
         let rangeHeader = "bytes=\(start)-\(end)"
         var req = URLRequest(url: stream.url)
         req.httpMethod = "GET"
@@ -610,6 +668,8 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
         req.setValue(rangeHeader, forHTTPHeaderField: "Range")
 
+        state.activeRangeStart = start
+        state.activeRangeEnd = end
         state.bytesReceivedInCurrentChunk = 0
         state.shouldEarlyCancelWhenTargetReached = false
         state.resetChunkBuffer(
@@ -648,6 +708,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         flushChunkBufferToCache(for: state)
         if let taskID = state.currentTask?.taskIdentifier {
             statesByTaskID.removeValue(forKey: taskID)
+            resumeWaiters(forTaskID: taskID)
         }
         state.currentTask = nil
 
@@ -840,6 +901,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             let taskToCancel = state.currentTask
             if let taskID = taskToCancel?.taskIdentifier {
                 statesByTaskID.removeValue(forKey: taskID)
+                resumeWaiters(forTaskID: taskID)
             }
             state.currentTask = nil
             finish(state, error: nil)
@@ -848,18 +910,23 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskID = task.taskIdentifier
         guard !isInvalidated,
-              let state = statesByTaskID.removeValue(forKey: task.taskIdentifier)
+              let state = statesByTaskID.removeValue(forKey: taskID)
         else {
+            resumeWaiters(forTaskID: taskID)
             return
         }
+        let hasWaiters = !(waitersByInflightTaskID[taskID]?.isEmpty ?? true)
         guard !state.loadingRequest.isFinished, !state.loadingRequest.isCancelled else {
-            flushChunkBufferToCache(for: state)
+            flushChunkBufferToCache(for: state, synchronous: hasWaiters)
+            resumeWaiters(forTaskID: taskID)
             return
         }
 
         if let error = error as NSError? {
-            flushChunkBufferToCache(for: state)
+            flushChunkBufferToCache(for: state, synchronous: hasWaiters)
+            resumeWaiters(forTaskID: taskID)
             if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
                 // If waiting for mid-song re-resolve, leave state queued; otherwise clean up.
                 if !statesWaitingForReResolve.contains(where: { $0.loadingRequest.identity == state.loadingRequest.identity }) {
@@ -876,8 +943,10 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
 
-        // Persist the completed chunk asynchronously via `AudioDiskCache`'s serial queue.
-        flushChunkBufferToCache(for: state)
+        // Persist the completed chunk to `AudioDiskCache` (synchronously when coalesced waiters are pending
+        // so they immediately get a 0ms disk cache hit on resume).
+        flushChunkBufferToCache(for: state, synchronous: hasWaiters)
+        resumeWaiters(forTaskID: taskID)
 
         // If AVPlayer asked for a range larger than one chunk (e.g. open-ended to EOF),
         // seamlessly issue the next bounded Range chunk until targetEnd is reached.
@@ -922,6 +991,13 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         statesByRequestID.removeValue(forKey: reqID)
         if let taskID = state.currentTask?.taskIdentifier {
             statesByTaskID.removeValue(forKey: taskID)
+            resumeWaiters(forTaskID: taskID)
+        }
+        for key in Array(waitersByInflightTaskID.keys) {
+            waitersByInflightTaskID[key]?.removeAll { $0.loadingRequest.identity == reqID }
+            if waitersByInflightTaskID[key]?.isEmpty == true {
+                waitersByInflightTaskID.removeValue(forKey: key)
+            }
         }
         statesWaitingForReResolve.removeAll { $0.loadingRequest.identity == reqID }
         state.currentTask = nil

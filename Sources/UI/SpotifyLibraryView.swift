@@ -1084,7 +1084,7 @@ struct SpotifyCollectionDetailView: View {
                 }
             } catch {
                 fallbackLocalTracks = historyStore.topTracks
-                sourceCaption = "ReChord Listening Top Songs (Spotify REST restricted on web cookie)"
+                sourceCaption = "\(AppBranding.currentDisplayName) Listening Top Songs (Spotify REST restricted on web cookie)"
             }
         case .songsHistory:
             do {
@@ -1098,7 +1098,7 @@ struct SpotifyCollectionDetailView: View {
                 }
             } catch {
                 fallbackLocalTracks = historyStore.recentTracks
-                sourceCaption = "ReChord Listening History (Spotify REST restricted on web cookie)"
+                sourceCaption = "\(AppBranding.currentDisplayName) Listening History (Spotify REST restricted on web cookie)"
             }
         }
         isLoading = false

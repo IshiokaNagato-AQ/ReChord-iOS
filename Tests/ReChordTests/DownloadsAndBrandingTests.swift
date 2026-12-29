@@ -31,6 +31,55 @@ private final class DownloadMockURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+@MainActor
+private final class Always429SpotifySource: SpotifyShelfDataSource {
+    var topCalls = 0
+    func fetchLikedTracks() async throws -> [SpotifyTrackReference] { [] }
+    func fetchPlaylists() async throws -> [SpotifyPlaylistSummary] { [] }
+    func fetchTopTracks() async throws -> [SpotifyTrackReference] {
+        topCalls += 1
+        throw SpotifyAccountError.http(status: 429, message: "retry-after=1")
+    }
+    func fetchRecentlyPlayed() async throws -> [SpotifyTrackReference] { [] }
+}
+
+private final class MockCoalesceLoadingRequest: StreamLoadingRequest {
+    let url: URL?
+    var isFinished = false
+    var isCancelled = false
+    var hasContentInformationRequest = false
+    var hasDataRequest = true
+    let requestedOffset: Int64
+    var currentOffset: Int64
+    let requestedLength: Int
+    let requestsAllDataToEndOfResource = false
+    var receivedData = Data()
+    var onFinish: (() -> Void)?
+
+    var identity: ObjectIdentifier { ObjectIdentifier(self) }
+
+    init(url: URL, offset: Int64, length: Int) {
+        self.url = url
+        self.requestedOffset = offset
+        self.currentOffset = offset
+        self.requestedLength = length
+    }
+
+    func populateContentInformation(contentType: String, contentLength: Int64, byteRangeSupported: Bool) {}
+    func respond(with data: Data) {
+        receivedData.append(data)
+        currentOffset += Int64(data.count)
+    }
+    func finishLoading() {
+        isFinished = true
+        onFinish?()
+    }
+    func finishLoading(with error: Error?) {
+        isFinished = true
+        onFinish?()
+    }
+}
+
 final class DownloadsAndBrandingTests: XCTestCase {
     private var rootDir: URL!
     private var downloadsDir: URL!
@@ -441,5 +490,206 @@ final class DownloadsAndBrandingTests: XCTestCase {
         XCTAssertFalse(settings.hasCustomAppName)
         XCTAssertEqual(settings.effectiveAppName, "ReChord")
         XCTAssertEqual(AppBranding.currentDisplayName(defaults: defaults), "ReChord")
+    }
+
+    // MARK: - 6. Chunked 1 MB Range Downloads & Persistent Queue Across Relaunch
+
+    @MainActor
+    func testDownloadManagerUsesChunkedRangeRequestsAndRestoresPersistedQueue() async throws {
+        let store = DownloadStore(downloadsDirectory: downloadsDir, metadataDirectory: metadataDir)
+        let cache = AudioDiskCache(directory: cacheDir, userDefaults: defaults)
+        let prefs = DownloadPreferencesStore(defaults: defaults)
+        prefs.quality = .highAAC
+
+        // Build a > 1 MB payload so DownloadManager must issue 2 bounded Range: bytes=start-end HTTP 206 chunks.
+        let totalSize = Int(DownloadManager.downloadChunkBytes) + 64 * 1024
+        let payload = makeValidMP4Payload(length: totalSize, fillByte: 0x3C)
+        let rangeLock = NSLock()
+        var recordedRanges: [String] = []
+
+        DownloadMockURLProtocol.handler = { req in
+            let rangeHeader = req.value(forHTTPHeaderField: "Range") ?? ""
+            rangeLock.lock()
+            recordedRanges.append(rangeHeader)
+            rangeLock.unlock()
+
+            // Parse "bytes=start-end"
+            let parts = rangeHeader.replacingOccurrences(of: "bytes=", with: "").split(separator: "-")
+            let start = Int(parts.first ?? "0") ?? 0
+            let requestedEnd = parts.count > 1 ? (Int(parts[1]) ?? (totalSize - 1)) : (totalSize - 1)
+            let clampedEnd = min(requestedEnd, totalSize - 1)
+            let slice = payload.subdata(in: start..<(clampedEnd + 1))
+
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 206,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Range": "bytes \(start)-\(clampedEnd)/\(totalSize)",
+                    "Content-Length": "\(slice.count)",
+                ]
+            )!
+            return (resp, slice)
+        }
+
+        let manager = DownloadManager(
+            store: store,
+            diskCache: cache,
+            preferences: prefs,
+            userDefaults: defaults,
+            urlSession: makeMockSession(),
+            losslessResolver: { _, _ in nil },
+            youtubeResolver: { vid, _ in
+                ResolvedAudioStream(
+                    url: URL(string: "https://media.example.com/\(vid).m4a?clen=\(totalSize)")!,
+                    headers: [:],
+                    mimeType: "audio/mp4",
+                    bitrateKbps: 128,
+                    sampleRateHz: 44_100,
+                    clientName: "VISIONOS",
+                    isHLS: false,
+                    durationSeconds: 180
+                )
+            },
+            networkSnapshotProvider: { NetworkPathSnapshot(isExpensive: false, isConstrained: false, isOffline: false) },
+            freeSpaceProvider: { 10 * 1024 * 1024 * 1024 },
+            artworkFetcher: { _ in nil },
+            lyricsPrefetcher: { _ in }
+        )
+
+        manager.enqueue(makeTrack(videoId: "chunked1", title: "Fast Chunked", artworkURL: nil))
+        await manager.waitUntilIdleForTesting()
+
+        XCTAssertEqual(recordedRanges.count, 2, "Payload > 1 MB must download in 2 bounded Range chunks")
+        XCTAssertTrue(recordedRanges[0].hasPrefix("bytes=0-"))
+        XCTAssertTrue(store.isDownloaded(videoId: "chunked1"))
+        let savedRecord = try XCTUnwrap(store.record(forVideoId: "chunked1"))
+        let savedBytes = try Data(contentsOf: store.fileURL(for: savedRecord))
+        XCTAssertEqual(savedBytes.count, totalSize)
+        XCTAssertEqual(savedBytes, payload)
+
+        // Verify paused download persists to queue.json and restores in a fresh DownloadManager instance.
+        prefs.wifiOnly = true
+        let wifiPausedManager = DownloadManager(
+            store: store,
+            diskCache: cache,
+            preferences: prefs,
+            userDefaults: defaults,
+            urlSession: makeMockSession(),
+            losslessResolver: { _, _ in nil },
+            youtubeResolver: { _, _ in throw URLError(.cancelled) },
+            networkSnapshotProvider: { NetworkPathSnapshot(isExpensive: true, isConstrained: false, isOffline: false) },
+            freeSpaceProvider: { 10 * 1024 * 1024 * 1024 },
+            artworkFetcher: { _ in nil },
+            lyricsPrefetcher: { _ in }
+        )
+        wifiPausedManager.enqueue(makeTrack(videoId: "persist1", title: "Persisted Track", artworkURL: nil))
+        await wifiPausedManager.waitUntilIdleForTesting()
+        XCTAssertEqual(wifiPausedManager.status(forVideoId: "persist1"), .paused)
+
+        // Simulate app relaunch with a brand new DownloadManager pointing at the same store.
+        let relaunchedManager = DownloadManager(
+            store: store,
+            diskCache: cache,
+            preferences: prefs,
+            userDefaults: defaults,
+            urlSession: makeMockSession(),
+            losslessResolver: { _, _ in nil },
+            youtubeResolver: { _, _ in throw URLError(.cancelled) },
+            networkSnapshotProvider: { NetworkPathSnapshot(isExpensive: true, isConstrained: false, isOffline: false) },
+            freeSpaceProvider: { 10 * 1024 * 1024 * 1024 },
+            artworkFetcher: { _ in nil },
+            lyricsPrefetcher: { _ in }
+        )
+        XCTAssertEqual(relaunchedManager.status(forVideoId: "persist1"), .paused)
+    }
+
+    // MARK: - 7. Spotify 429 Exponential Backoff & Persisted Cooldown
+
+    @MainActor
+    func testSpotify429AppliesExponentialBackoffAndPersistsAcrossRelaunch() async {
+        let source = Always429SpotifySource()
+        let now = Date()
+        let store1 = SpotifyFrontScreenStore(dataSource: source, defaults: defaults, rateLimitCooldownSeconds: 60)
+
+        // 1st 429 with retry-after=1 -> clamped to 5s
+        await store1.loadTopSongs(force: false, now: now)
+        XCTAssertEqual(source.topCalls, 1)
+        XCTAssertTrue(store1.isRateLimited(.yourTopSongs, now: now.addingTimeInterval(2)))
+
+        // 2nd consecutive 429 after 10s -> exponential backoff kicks in (120s, ignoring tiny retry-after=1!)
+        await store1.loadTopSongs(force: false, now: now.addingTimeInterval(10))
+        XCTAssertEqual(source.topCalls, 2)
+        XCTAssertTrue(store1.isRateLimited(.yourTopSongs, now: now.addingTimeInterval(100)))
+
+        // Relaunched store reads persisted cooldown from UserDefaults and does NOT hammer Spotify again.
+        let store2 = SpotifyFrontScreenStore(dataSource: source, defaults: defaults, rateLimitCooldownSeconds: 60)
+        await store2.loadTopSongs(force: false, now: now.addingTimeInterval(50))
+        XCTAssertEqual(source.topCalls, 2, "Persisted 429 cooldown must suppress immediate retry on relaunch")
+    }
+
+    // MARK: - 8. OnlineStreamResourceLoader In-Flight Range Coalescing
+
+    func testResourceLoaderCoalescesOverlappingInFlightRequestsIntoSingleFetch() throws {
+        let payload = makeValidMP4Payload(length: 4096, fillByte: 0x2A)
+        let networkCountLock = NSLock()
+        var networkFetches = 0
+
+        DownloadMockURLProtocol.handler = { req in
+            networkCountLock.lock()
+            networkFetches += 1
+            networkCountLock.unlock()
+            // Tiny delay so the 2nd overlapping request arrives while the 1st is in flight.
+            Thread.sleep(forTimeInterval: 0.08)
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 206,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Range": "bytes 0-\(payload.count - 1)/\(payload.count)",
+                    "Content-Length": "\(payload.count)",
+                ]
+            )!
+            return (resp, payload)
+        }
+
+        let cache = AudioDiskCache(directory: cacheDir, userDefaults: defaults)
+        let rawURL = URL(string: "https://media.example.com/audio.m4a?itag=140&clen=\(payload.count)")!
+        let stream = ResolvedAudioStream(
+            url: rawURL,
+            headers: [:],
+            mimeType: "audio/mp4",
+            bitrateKbps: 128,
+            sampleRateHz: 44_100,
+            clientName: "VISIONOS",
+            isHLS: false,
+            durationSeconds: 180
+        )
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [DownloadMockURLProtocol.self]
+        let loader = OnlineStreamResourceLoader(
+            stream: stream,
+            videoId: "coalesce1",
+            diskCache: cache,
+            sessionConfiguration: cfg
+        )
+        defer { loader.invalidate() }
+
+        let proxied = OnlineStreamResourceLoader.proxiedURL(for: rawURL)
+        let exp1 = expectation(description: "req1 finished")
+        let exp2 = expectation(description: "req2 finished")
+
+        let req1 = MockCoalesceLoadingRequest(url: proxied, offset: 0, length: payload.count)
+        req1.onFinish = { exp1.fulfill() }
+        let req2 = MockCoalesceLoadingRequest(url: proxied, offset: 128, length: 1024)
+        req2.onFinish = { exp2.fulfill() }
+
+        loader.submitLoadingRequestForTesting(req1)
+        loader.submitLoadingRequestForTesting(req2)
+
+        wait(for: [exp1, exp2], timeout: 5.0)
+        XCTAssertEqual(req1.receivedData, payload)
+        XCTAssertEqual(req2.receivedData, payload.subdata(in: 128..<(128 + 1024)))
+        XCTAssertEqual(networkFetches, 1, "Overlapping in-flight request must coalesce and serve from cache without a 2nd HTTP fetch")
     }
 }

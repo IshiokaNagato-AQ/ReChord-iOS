@@ -343,6 +343,16 @@ public enum AppBranding {
         return "ReChord"
     }
 
+    /// Clean default in-app name derived from the built bundle (`ReChord Preview` normalizes to `ReChord`,
+    /// while custom-named IPA builds like `iPayn't` keep their exact name automatically).
+    public static var defaultInAppName: String {
+        let raw = bundleDefaultName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty || raw == "ReChord Preview" {
+            return "ReChord"
+        }
+        return raw
+    }
+
     /// Trims whitespace/control characters and clamps length to `maxAppNameLength`. Returns `nil` if empty.
     public static func sanitizedCustomName(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -368,7 +378,7 @@ public enum AppBranding {
     /// Thread-safe lookup of the active display name for non-MainActor callers (e.g. `NowPlayingOriginCaption`).
     public static func currentDisplayName(
         defaults: UserDefaults = .standard,
-        fallback: String = "ReChord"
+        fallback: String = defaultInAppName
     ) -> String {
         resolvedDisplayName(
             customName: defaults.string(forKey: customAppNameKey),
@@ -377,7 +387,7 @@ public enum AppBranding {
     }
 
     public static var currentDisplayName: String {
-        currentDisplayName(defaults: .standard, fallback: "ReChord")
+        currentDisplayName(defaults: .standard, fallback: defaultInAppName)
     }
 }
 
@@ -428,7 +438,7 @@ public final class AppearanceSettings: @unchecked Sendable {
     }
 
     public var effectiveAppName: String {
-        AppBranding.resolvedDisplayName(customName: customAppName, fallback: "ReChord")
+        AppBranding.resolvedDisplayName(customName: customAppName, fallback: AppBranding.defaultInAppName)
     }
 
     public func resetAppName() {

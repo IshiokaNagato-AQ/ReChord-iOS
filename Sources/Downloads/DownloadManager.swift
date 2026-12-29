@@ -20,6 +20,14 @@ public final class DownloadManager {
 
     public static let maxConcurrentDownloads = 2
     public static let maxSingleFileBytes: Int64 = 512 * 1024 * 1024 // 512 MB safety cap
+    public static let downloadChunkBytes: Int64 = 1024 * 1024 // 1 MB Range chunks (avoids YouTube single-stream throttling)
+
+    private struct PersistedQueueEntry: Codable, Sendable {
+        let id: String
+        let track: Track
+        let isPaused: Bool
+        let addedAt: Date
+    }
 
     public typealias LosslessResolveFn = @Sendable (_ track: Track, _ preferences: LosslessPreferencesSnapshot) async -> FlacStreamUrl?
     public typealias YouTubeResolveFn = @Sendable (_ videoId: String, _ quality: AudioQuality) async throws -> ResolvedAudioStream
@@ -47,6 +55,7 @@ public final class DownloadManager {
 
     @ObservationIgnored private var runningTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var spotifyBatchTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private let queueFileURL: URL
 
     public init(
         store: DownloadStore = .shared,
@@ -87,6 +96,7 @@ public final class DownloadManager {
         self.freeSpaceProvider = freeSpaceProvider ?? { store.freeDiskSpaceBytes() }
         self.minimumFreeSpaceBytes = minimumFreeSpaceBytes
         self.spotifyMatcher = spotifyMatcher
+        self.queueFileURL = store.metadataDirectory.appendingPathComponent("queue.json", isDirectory: false)
 
         let resolvedSession: URLSession
         if let urlSession {
@@ -127,6 +137,8 @@ public final class DownloadManager {
                 }
             }
         }
+
+        restorePersistedQueue()
     }
 
     deinit {
@@ -190,6 +202,7 @@ public final class DownloadManager {
             switch activeItems[idx].state {
             case .paused, .failed:
                 activeItems[idx].state = .queued
+                persistQueue()
                 pumpQueue()
             case .queued, .resolving, .downloading:
                 break
@@ -197,6 +210,7 @@ public final class DownloadManager {
             return
         }
         activeItems.append(ActiveDownloadItem(id: videoId, track: track, state: .queued))
+        persistQueue()
         pumpQueue()
     }
 
@@ -230,6 +244,7 @@ public final class DownloadManager {
             added += 1
         }
         if added > 0 {
+            persistQueue()
             pumpQueue()
         }
         return added
@@ -308,6 +323,7 @@ public final class DownloadManager {
         )
         store.addOrReplaceRecord(record)
         activeItems.removeAll { $0.id == videoId }
+        persistQueue()
         AppLog.log("Downloads", "Promoted cached track to Downloads (zero network): \"\(track.title)\" (\(fileName))")
         return true
     }
@@ -332,12 +348,14 @@ public final class DownloadManager {
         if let idx = activeItems.firstIndex(where: { $0.id == videoId }) {
             activeItems[idx].state = .paused
         }
+        persistQueue()
         pumpQueue()
     }
 
     public func resume(videoId: String) {
         if let idx = activeItems.firstIndex(where: { $0.id == videoId }) {
             activeItems[idx].state = .queued
+            persistQueue()
             pumpQueue()
         }
     }
@@ -351,6 +369,7 @@ public final class DownloadManager {
         runningTasks.removeValue(forKey: videoId)
         activeItems.removeAll { $0.id == videoId }
         cleanupPartFile(forVideoId: videoId)
+        persistQueue()
         pumpQueue()
     }
 
@@ -369,6 +388,7 @@ public final class DownloadManager {
         for id in ids {
             cleanupPartFile(forVideoId: id)
         }
+        persistQueue()
     }
 
     /// Deterministic test seam: awaits all active download workers.
@@ -435,6 +455,7 @@ public final class DownloadManager {
         }
         if preferences.wifiOnly && net.isMetered {
             updateState(videoId: videoId, state: .paused)
+            persistQueue()
             AppLog.log("Downloads", "Paused \"\(track.title)\" — Wi-Fi Only download setting enabled")
             return
         }
@@ -553,6 +574,7 @@ public final class DownloadManager {
             )
             store.addOrReplaceRecord(record)
             activeItems.removeAll { $0.id == videoId }
+            persistQueue()
             AppLog.log(
                 "Downloads",
                 "Saved \"\(track.title)\" (\(record.formatBadge), \(ByteCountFormatter.string(fromByteCount: downloadedSize, countStyle: .file))) -> \(fileName)"
@@ -596,34 +618,28 @@ public final class DownloadManager {
         )
     }
 
+    nonisolated private static func parseContentRangeTotal(_ header: String?) -> Int64? {
+        guard let header else { return nil }
+        guard let slashIdx = header.lastIndex(of: "/") else { return nil }
+        let totalStr = header[header.index(after: slashIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let total = Int64(totalStr), total > 0 else { return nil }
+        return total
+    }
+
+    /// Downloads an audio stream using bounded 1 MB `Range: bytes=start-end` requests (matching `StreamPrefetcher`),
+    /// avoiding YouTube `googlevideo.com`'s ~30 KB/s open-ended single-GET throttle and running ~50-100x faster.
     nonisolated private static func downloadStreamToFile(
         session: URLSession,
         stream: ResolvedAudioStream,
         destinationPartURL: URL,
         onProgress: @escaping @Sendable (_ progress: Double, _ receivedBytes: Int64, _ totalBytes: Int64?) -> Void
     ) async throws -> Int64 {
-        var request = URLRequest(url: stream.url)
-        for (key, value) in stream.headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        request.timeoutInterval = 45
+        FileManager.default.createFile(atPath: destinationPartURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: destinationPartURL)
+        defer { try? handle.close() }
 
-        let (asyncBytes, response) = try await session.bytes(for: request)
-        defer { asyncBytes.task.cancel() }
-
-        guard let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode)
-        else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw NSError(
-                domain: "ReChordDownloads",
-                code: code,
-                userInfo: [NSLocalizedDescriptionKey: "Download failed with HTTP \(code)."]
-            )
-        }
-
-        let expectedLength: Int64? = http.expectedContentLength > 0 ? http.expectedContentLength : nil
-        if let expectedLength, expectedLength > maxSingleFileBytes {
+        var knownTotal: Int64? = OnlineStreamResourceLoader.parseClen(from: stream.url)
+        if let total = knownTotal, total > maxSingleFileBytes {
             throw NSError(
                 domain: "ReChordDownloads",
                 code: -2,
@@ -631,58 +647,132 @@ public final class DownloadManager {
             )
         }
 
-        FileManager.default.createFile(atPath: destinationPartURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destinationPartURL)
-        defer { try? handle.close() }
+        var offset: Int64 = 0
+        let chunkSize = downloadChunkBytes
 
-        var buffer = Data()
-        let flushSize = 128 * 1024 // 128 KB write slices
-        buffer.reserveCapacity(flushSize)
-        var totalReceived: Int64 = 0
-        var lastReportedProgress: Double = -1
-
-        for try await byte in asyncBytes {
+        while true {
             if Task.isCancelled { throw CancellationError() }
-            buffer.append(byte)
-            totalReceived += 1
-            if totalReceived > maxSingleFileBytes {
+            if let total = knownTotal, offset >= total {
+                break
+            }
+
+            let chunkEnd: Int64 = {
+                let rawEnd = offset + chunkSize - 1
+                if let total = knownTotal, total > 0 {
+                    return min(rawEnd, total - 1)
+                }
+                return rawEnd
+            }()
+
+            var request = URLRequest(url: stream.url)
+            request.httpMethod = "GET"
+            for (key, value) in stream.headers {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            request.setValue("bytes=\(offset)-\(chunkEnd)", forHTTPHeaderField: "Range")
+            request.timeoutInterval = 30
+
+            let (data, response) = try await session.data(for: request)
+            if Task.isCancelled { throw CancellationError() }
+
+            guard let http = response as? HTTPURLResponse else {
                 throw NSError(
                     domain: "ReChordDownloads",
-                    code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "File exceeded the 512 MB download safety limit."]
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid download response."]
                 )
             }
-            if buffer.count >= flushSize {
-                try handle.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
+
+            if http.statusCode == 206 {
+                let contentRange = http.value(forHTTPHeaderField: "Content-Range")
+                if let parsedTotal = parseContentRangeTotal(contentRange) {
+                    if parsedTotal > maxSingleFileBytes {
+                        throw NSError(
+                            domain: "ReChordDownloads",
+                            code: -2,
+                            userInfo: [NSLocalizedDescriptionKey: "File exceeds the 512 MB download safety limit."]
+                        )
+                    }
+                    knownTotal = parsedTotal
+                }
+                if data.isEmpty {
+                    break
+                }
+                let nextOffset = offset + Int64(data.count)
+                if nextOffset > maxSingleFileBytes {
+                    throw NSError(
+                        domain: "ReChordDownloads",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "File exceeded the 512 MB download safety limit."]
+                    )
+                }
+                try handle.write(contentsOf: data)
+                offset = nextOffset
 
                 let progress: Double = {
-                    if let expectedLength, expectedLength > 0 {
-                        return min(0.99, Double(totalReceived) / Double(expectedLength))
+                    if let total = knownTotal, total > 0 {
+                        return min(0.99, Double(offset) / Double(total))
                     }
                     return 0
                 }()
-                if abs(progress - lastReportedProgress) >= 0.02 || lastReportedProgress < 0 {
-                    lastReportedProgress = progress
-                    onProgress(progress, totalReceived, expectedLength)
+                onProgress(progress, offset, knownTotal)
+
+                if let total = knownTotal, offset >= total {
+                    break
                 }
+                // Short read without Content-Range total signals EOF.
+                let expectedChunkCount = chunkEnd - (offset - Int64(data.count)) + 1
+                if knownTotal == nil && Int64(data.count) < expectedChunkCount {
+                    break
+                }
+            } else if http.statusCode == 200 {
+                // Server ignored Range and returned the full entity in one response.
+                guard offset == 0 else {
+                    throw NSError(
+                        domain: "ReChordDownloads",
+                        code: -4,
+                        userInfo: [NSLocalizedDescriptionKey: "Upstream server stopped honoring Range requests mid-download."]
+                    )
+                }
+                if Int64(data.count) > maxSingleFileBytes {
+                    throw NSError(
+                        domain: "ReChordDownloads",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "File exceeded the 512 MB download safety limit."]
+                    )
+                }
+                guard !data.isEmpty else {
+                    throw NSError(
+                        domain: "ReChordDownloads",
+                        code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "Server returned an empty audio stream."]
+                    )
+                }
+                try handle.write(contentsOf: data)
+                offset = Int64(data.count)
+                onProgress(1.0, offset, offset)
+                break
+            } else if http.statusCode == 416 && offset > 0 {
+                // Requested Range Not Satisfiable after reading bytes -> reached EOF cleanly.
+                break
+            } else {
+                throw NSError(
+                    domain: "ReChordDownloads",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "Download failed with HTTP \(http.statusCode)."]
+                )
             }
         }
 
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            buffer.removeAll(keepingCapacity: false)
-        }
         try handle.synchronize()
-
-        guard totalReceived > 0 else {
+        guard offset > 0 else {
             throw NSError(
                 domain: "ReChordDownloads",
                 code: -3,
                 userInfo: [NSLocalizedDescriptionKey: "Server returned an empty audio stream."]
             )
         }
-        return totalReceived
+        return offset
     }
 
     nonisolated private static func readFileHeader(at url: URL, maxBytes: Int) throws -> Data {
@@ -724,5 +814,80 @@ public final class DownloadManager {
 
     private func markFailed(videoId: String, message: String) {
         updateState(videoId: videoId, state: .failed(message: message))
+        persistQueue()
+    }
+
+    // MARK: - Persistent Queue Across App Relaunch
+
+    private func persistQueue() {
+        let entries: [PersistedQueueEntry] = activeItems.compactMap { item in
+            switch item.state {
+            case .queued, .resolving, .downloading:
+                var compact = item.track
+                compact.embeddedLyrics = nil
+                return PersistedQueueEntry(id: item.id, track: compact, isPaused: false, addedAt: item.addedAt)
+            case .paused:
+                var compact = item.track
+                compact.embeddedLyrics = nil
+                return PersistedQueueEntry(id: item.id, track: compact, isPaused: true, addedAt: item.addedAt)
+            case .failed:
+                return nil
+            }
+        }
+
+        if entries.isEmpty {
+            try? FileManager.default.removeItem(at: queueFileURL)
+            return
+        }
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(entries) else { return }
+        let tmpURL = store.metadataDirectory.appendingPathComponent("queue.json.tmp", isDirectory: false)
+        do {
+            try data.write(to: tmpURL, options: [.atomic])
+            if FileManager.default.fileExists(atPath: queueFileURL.path) {
+                _ = try FileManager.default.replaceItemAt(queueFileURL, withItemAt: tmpURL)
+            } else {
+                try FileManager.default.moveItem(at: tmpURL, to: queueFileURL)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
+    }
+
+    private func restorePersistedQueue() {
+        guard FileManager.default.fileExists(atPath: queueFileURL.path),
+              let data = try? Data(contentsOf: queueFileURL)
+        else {
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let entries = try? decoder.decode([PersistedQueueEntry].self, from: data) else {
+            try? FileManager.default.removeItem(at: queueFileURL)
+            return
+        }
+
+        var restored: [ActiveDownloadItem] = []
+        for entry in entries where !store.isDownloaded(videoId: entry.id) {
+            restored.append(
+                ActiveDownloadItem(
+                    id: entry.id,
+                    track: entry.track,
+                    state: entry.isPaused ? .paused : .queued,
+                    addedAt: entry.addedAt
+                )
+            )
+        }
+        activeItems = restored
+        if restored.count != entries.count {
+            persistQueue()
+        }
+        if restored.contains(where: { if case .queued = $0.state { return true }; return false }) {
+            Task { @MainActor [weak self] in
+                self?.pumpQueue()
+            }
+        }
     }
 }

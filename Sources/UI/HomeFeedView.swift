@@ -260,7 +260,7 @@ struct HomeFeedView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             ReChordLogoMark(size: 32)
-            if appearance.hasCustomAppName {
+            if appearance.hasCustomAppName || AppBranding.defaultInAppName != "ReChord" {
                 Text(appearance.effectiveAppName)
                     .rechordTypography(ReChordTypography.titleLarge)
                     .foregroundStyle(palette.onBackground)

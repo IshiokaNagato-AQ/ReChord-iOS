@@ -148,6 +148,9 @@ public final class LiveSpotifyShelfDataSource: SpotifyShelfDataSource {
 @Observable
 public final class SpotifyFrontScreenStore {
     public static let sourceDefaultsKey = "rechord.home.contentSource"
+    public static let rateLimitUntilDefaultsKey = "rechord.spotify.rateLimitUntil"
+    public static let rateLimitStrikesDefaultsKey = "rechord.spotify.rateLimitStrikes"
+    public static let maxRateLimitCooldownSeconds: TimeInterval = 900 // 15 minutes
 
     public private(set) var likedSongsState: ShelfLoadState<[SpotifyTrackReference]> = .idle
     public private(set) var playlistsState: ShelfLoadState<[SpotifyPlaylistSummary]> = .idle
@@ -157,6 +160,7 @@ public final class SpotifyFrontScreenStore {
     /// Explicitly chosen Home source, or `nil` if the user has not overridden the automatic default.
     public private(set) var savedSourceOverride: HomeContentSource?
     public private(set) var rateLimitedUntil: [SpotifyShelfKind: Date] = [:]
+    private var rateLimitStrikes: [SpotifyShelfKind: Int] = [:]
 
     private let dataSource: any SpotifyShelfDataSource
     private let defaults: UserDefaults
@@ -174,6 +178,7 @@ public final class SpotifyFrontScreenStore {
            let parsed = HomeContentSource(rawValue: raw) {
             self.savedSourceOverride = parsed
         }
+        loadPersistedRateLimits()
     }
 
     public func isRateLimited(_ kind: SpotifyShelfKind, now: Date = Date()) -> Bool {
@@ -279,7 +284,12 @@ public final class SpotifyFrontScreenStore {
         if !force {
             if case .loaded = topSongsState { return }
             if case .loading = topSongsState { return }
-            if isRateLimited(.yourTopSongs, now: now) { return }
+            if isRateLimited(.yourTopSongs, now: now) {
+                if case .idle = topSongsState {
+                    topSongsState = .failed("Spotify Web API rate-limited (429)")
+                }
+                return
+            }
         } else if isRateLimited(.yourTopSongs, now: now) {
             AppLog.log("Spotify-UI", "Skipping Top Songs retry while Spotify 429 cooldown is active", level: .debug)
             return
@@ -287,14 +297,14 @@ public final class SpotifyFrontScreenStore {
         topSongsState = .loading
         do {
             let tracks = try await dataSource.fetchTopTracks()
-            rateLimitedUntil.removeValue(forKey: .yourTopSongs)
+            clearRateLimit(for: .yourTopSongs)
             topSongsState = .loaded(tracks)
             AppLog.log("Spotify-UI", "Loaded Top Songs shelf (\(tracks.count) tracks)", level: .debug)
         } catch {
             if Self.isHTTP429(error) {
-                let cooldown = Self.parseRetryAfter(from: error) ?? rateLimitCooldownSeconds
-                rateLimitedUntil[.yourTopSongs] = now.addingTimeInterval(cooldown)
+                let cooldown = recordRateLimit(for: .yourTopSongs, error: error, now: now)
                 topSongsState = .failed("Spotify Web API rate-limited (429)")
+                AppLog.log("Spotify-UI", "Top Songs shelf rate-limited (cooldown=\(Int(cooldown))s)", level: .debug)
             } else {
                 topSongsState = .failed("Couldn't load, tap to retry")
             }
@@ -306,7 +316,12 @@ public final class SpotifyFrontScreenStore {
         if !force {
             if case .loaded = listeningHistoryState { return }
             if case .loading = listeningHistoryState { return }
-            if isRateLimited(.listeningHistory, now: now) { return }
+            if isRateLimited(.listeningHistory, now: now) {
+                if case .idle = listeningHistoryState {
+                    listeningHistoryState = .failed("Spotify Web API rate-limited (429)")
+                }
+                return
+            }
         } else if isRateLimited(.listeningHistory, now: now) {
             AppLog.log("Spotify-UI", "Skipping Listening History retry while Spotify 429 cooldown is active", level: .debug)
             return
@@ -314,14 +329,14 @@ public final class SpotifyFrontScreenStore {
         listeningHistoryState = .loading
         do {
             let tracks = try await dataSource.fetchRecentlyPlayed()
-            rateLimitedUntil.removeValue(forKey: .listeningHistory)
+            clearRateLimit(for: .listeningHistory)
             listeningHistoryState = .loaded(tracks)
             AppLog.log("Spotify-UI", "Loaded Listening History shelf (\(tracks.count) tracks)", level: .debug)
         } catch {
             if Self.isHTTP429(error) {
-                let cooldown = Self.parseRetryAfter(from: error) ?? rateLimitCooldownSeconds
-                rateLimitedUntil[.listeningHistory] = now.addingTimeInterval(cooldown)
+                let cooldown = recordRateLimit(for: .listeningHistory, error: error, now: now)
                 listeningHistoryState = .failed("Spotify Web API rate-limited (429)")
+                AppLog.log("Spotify-UI", "Listening History shelf rate-limited (cooldown=\(Int(cooldown))s)", level: .debug)
             } else {
                 listeningHistoryState = .failed("Couldn't load, tap to retry")
             }
@@ -335,6 +350,73 @@ public final class SpotifyFrontScreenStore {
         topSongsState = .idle
         listeningHistoryState = .idle
         rateLimitedUntil.removeAll()
+        rateLimitStrikes.removeAll()
+        defaults.removeObject(forKey: Self.rateLimitUntilDefaultsKey)
+        defaults.removeObject(forKey: Self.rateLimitStrikesDefaultsKey)
+    }
+
+    @discardableResult
+    private func recordRateLimit(for kind: SpotifyShelfKind, error: Error, now: Date) -> TimeInterval {
+        let strikes = (rateLimitStrikes[kind] ?? 0) + 1
+        rateLimitStrikes[kind] = strikes
+        let parsed = Self.parseRetryAfter(from: error)
+        let cooldown: TimeInterval
+        if strikes == 1 {
+            cooldown = parsed ?? rateLimitCooldownSeconds
+        } else {
+            let exponential = rateLimitCooldownSeconds * pow(2.0, Double(min(strikes - 1, 4)))
+            cooldown = min(Self.maxRateLimitCooldownSeconds, max(parsed ?? 0, exponential))
+        }
+        rateLimitedUntil[kind] = now.addingTimeInterval(cooldown)
+        persistRateLimits()
+        return cooldown
+    }
+
+    private func clearRateLimit(for kind: SpotifyShelfKind) {
+        let hadState = rateLimitedUntil.removeValue(forKey: kind) != nil || rateLimitStrikes.removeValue(forKey: kind) != nil
+        if hadState {
+            persistRateLimits()
+        }
+    }
+
+    private func loadPersistedRateLimits() {
+        let now = Date()
+        if let rawUntil = defaults.dictionary(forKey: Self.rateLimitUntilDefaultsKey) as? [String: TimeInterval] {
+            for (rawKey, ts) in rawUntil {
+                guard let kind = SpotifyShelfKind(rawValue: rawKey) else { continue }
+                let date = Date(timeIntervalSince1970: ts)
+                if date > now {
+                    rateLimitedUntil[kind] = date
+                }
+            }
+        }
+        if let rawStrikes = defaults.dictionary(forKey: Self.rateLimitStrikesDefaultsKey) as? [String: Int] {
+            for (rawKey, count) in rawStrikes {
+                guard let kind = SpotifyShelfKind(rawValue: rawKey), count > 0, rateLimitedUntil[kind] != nil else { continue }
+                rateLimitStrikes[kind] = count
+            }
+        }
+    }
+
+    private func persistRateLimits() {
+        var untilDict: [String: TimeInterval] = [:]
+        for (kind, date) in rateLimitedUntil {
+            untilDict[kind.rawValue] = date.timeIntervalSince1970
+        }
+        var strikesDict: [String: Int] = [:]
+        for (kind, count) in rateLimitStrikes where count > 0 {
+            strikesDict[kind.rawValue] = count
+        }
+        if untilDict.isEmpty {
+            defaults.removeObject(forKey: Self.rateLimitUntilDefaultsKey)
+        } else {
+            defaults.set(untilDict, forKey: Self.rateLimitUntilDefaultsKey)
+        }
+        if strikesDict.isEmpty {
+            defaults.removeObject(forKey: Self.rateLimitStrikesDefaultsKey)
+        } else {
+            defaults.set(strikesDict, forKey: Self.rateLimitStrikesDefaultsKey)
+        }
     }
 
     /// Injects deterministic preview states without touching network or Keychain.
