@@ -753,7 +753,7 @@ final class DownloadsAndBrandingTests: XCTestCase {
             preferences: prefs,
             userDefaults: defaults,
             urlSession: makeMockSession(),
-            networkSnapshotProvider: { NetworkPathSnapshot(isConnected: true, isExpensive: false, isConstrained: false) },
+            networkSnapshotProvider: { NetworkPathSnapshot(isExpensive: false, isConstrained: false, isOffline: false) },
             artworkFetcher: { url in
                 requestedURLsLock.lock()
                 requestedURLs.append(url.absoluteString)
@@ -794,7 +794,7 @@ final class DownloadsAndBrandingTests: XCTestCase {
 
         let radioCallsLock = NSLock()
         var radioCalls = 0
-        let offlineSnapshot = NetworkPathSnapshot(isConnected: false, isExpensive: false, isConstrained: false)
+        let offlineSnapshot = NetworkPathSnapshot(isExpensive: false, isConstrained: false, isOffline: true)
 
         let controller1 = PlaybackController(
             libraryStore: library,
@@ -919,7 +919,7 @@ final class DownloadsAndBrandingTests: XCTestCase {
                     durationSeconds: 180
                 )
             },
-            networkSnapshotProvider: { NetworkPathSnapshot(isConnected: true, isExpensive: false, isConstrained: false) },
+            networkSnapshotProvider: { NetworkPathSnapshot(isExpensive: false, isConstrained: false, isOffline: false) },
             artworkFetcher: { _ in nil },
             lyricsPrefetcher: { _ in }
         )
@@ -985,7 +985,7 @@ final class DownloadsAndBrandingTests: XCTestCase {
         let store = SpotifyFrontScreenStore(
             dataSource: source,
             defaults: defaults,
-            networkSnapshotProvider: { NetworkPathSnapshot(isConnected: false, isExpensive: false, isConstrained: false) }
+            networkSnapshotProvider: { NetworkPathSnapshot(isExpensive: false, isConstrained: false, isOffline: true) }
         )
 
         await store.loadAllIfNeeded(isConnected: true)
