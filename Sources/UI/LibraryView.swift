@@ -909,7 +909,7 @@ struct ListeningHistoryView: View {
                 .padding(.top, 8)
 
                 if displayedEntries.isEmpty {
-                    Text("Songs you play in Ritard will appear here automatically.")
+                    Text("Songs you play in ReChord will appear here automatically.")
                         .font(.subheadline)
                         .foregroundStyle(ReChordTheme.secondaryText)
                         .multilineTextAlignment(.center)

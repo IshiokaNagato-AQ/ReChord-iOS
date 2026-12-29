@@ -34,7 +34,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.music.rechord
         PRODUCT_NAME: ReChord
-        RECHORD_DISPLAY_NAME: Ritard
+        RECHORD_DISPLAY_NAME: ReChord
         RECHORD_URL_SCHEME: rechord
         INFOPLIST_FILE: Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
@@ -65,7 +65,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rechord.preview
         PRODUCT_NAME: ReChord
-        RECHORD_DISPLAY_NAME: Ritard
+        RECHORD_DISPLAY_NAME: ReChord Preview
         RECHORD_URL_SCHEME: rechord-preview
         INFOPLIST_FILE: Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO

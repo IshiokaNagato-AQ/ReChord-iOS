@@ -55,7 +55,7 @@ struct LoginView: View {
                         Image(systemName: "music.note.house.fill")
                             .font(.system(size: 46))
                             .foregroundStyle(Color.accentColor)
-                        Text("Ritard")
+                        Text("ReChord")
                             .font(.largeTitle.bold())
                         Text(isRegistering ? "Create your account" : "Sign in to your music")
                             .font(.subheadline)

@@ -664,7 +664,7 @@ struct SpotifyCollectionDetailView: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 24)
                 } else if totalCount == 0 {
-                    Text("No songs found yet. Play songs in Ritard or refresh to populate this list.")
+                    Text("No songs found yet. Play songs in ReChord or refresh to populate this list.")
                         .font(.subheadline)
                         .foregroundStyle(ReChordTheme.secondaryText)
                         .multilineTextAlignment(.center)
@@ -920,7 +920,7 @@ struct SpotifyCollectionDetailView: View {
                 }
             } catch {
                 fallbackLocalTracks = historyStore.topTracks
-                sourceCaption = "Ritard Listening Top Songs (Spotify REST restricted on web cookie)"
+                sourceCaption = "ReChord Listening Top Songs (Spotify REST restricted on web cookie)"
             }
         case .songsHistory:
             do {
@@ -934,7 +934,7 @@ struct SpotifyCollectionDetailView: View {
                 }
             } catch {
                 fallbackLocalTracks = historyStore.recentTracks
-                sourceCaption = "Ritard Listening History (Spotify REST restricted on web cookie)"
+                sourceCaption = "ReChord Listening History (Spotify REST restricted on web cookie)"
             }
         }
         isLoading = false

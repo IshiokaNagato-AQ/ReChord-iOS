@@ -1,5 +1,5 @@
-name: Ritard Preview IPA
-run-name: Ritard Preview IPA · ${{ github.ref_name }} (#${{ github.run_number }})
+name: ReChord Preview IPA
+run-name: ReChord Preview IPA · ${{ github.ref_name }} (#${{ github.run_number }})
 
 on:
   push:
@@ -71,7 +71,7 @@ jobs:
             exit 1
           fi
           display_name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$plist")
-          if [ "$display_name" != "Ritard" ]; then
+          if [ "$display_name" != "ReChord Preview" ]; then
             echo "::error::Preview display name mismatch: $display_name"
             exit 1
           fi
@@ -93,7 +93,7 @@ jobs:
           mkdir -p dist/Payload preview-assets
           cp -R "$APP_PATH" dist/Payload/ReChord.app
           build_date=$(date -u +%Y%m%d)
-          ipa_out="preview-assets/Ritard-v${expected_version}-b${GITHUB_RUN_NUMBER}-${build_date}.ipa"
+          ipa_out="preview-assets/ReChord-Preview-v${expected_version}-b${GITHUB_RUN_NUMBER}-${build_date}.ipa"
           (cd dist && zip -qry "../$ipa_out" Payload)
           test -s "$ipa_out"
           echo "ipa_path=$ipa_out" >> "$GITHUB_OUTPUT"
@@ -119,7 +119,7 @@ jobs:
           commit_body=$(git log -1 --pretty=%b)
 
           {
-            echo "## Ritard #${GITHUB_RUN_NUMBER}"
+            echo "## ReChord Preview #${GITHUB_RUN_NUMBER}"
             echo ""
             echo "- **IPA:** \`${ipa_name}\`"
             echo "- **Branch:** \`${GITHUB_REF_NAME}\` (\`${commit_sha}\`)"

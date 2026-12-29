@@ -319,7 +319,7 @@ private struct MonochromeConfigSheet: View {
                 } header: {
                     Text("Session Verification")
                 } footer: {
-                    Text("If Monochrome requests human verification (HTTP 401), Ritard can prompt automatically during foreground playback or you can verify anytime here.")
+                    Text("If Monochrome requests human verification (HTTP 401), ReChord can prompt automatically during foreground playback or you can verify anytime here.")
                 }
 
                 Section {
