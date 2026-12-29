@@ -47,7 +47,7 @@ struct LibraryView: View {
     }
 
     private var cachedSongsRowDetail: String {
-        guard let usage else { return "Temporary cache" }
+        guard let usage = cacheUsage else { return "Temporary cache" }
         if usage.entryCount == 0 && usage.totalBytes <= 0 {
             return "Empty"
         }
