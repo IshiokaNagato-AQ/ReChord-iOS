@@ -141,10 +141,6 @@ public final class PlaybackController {
         self.userDefaults = userDefaults
         self.downloadStore = downloadStore
         self.audioDiskCache = audioDiskCache
-        if let savedRepeatRaw = userDefaults.string(forKey: Self.repeatModeDefaultsKey),
-           let savedRepeat = RepeatMode(rawValue: savedRepeatRaw) {
-            self.queue.repeatMode = savedRepeat
-        }
         let resolvedUrlCache = streamUrlCache
             ?? ((streamResolver == nil && losslessResolver == nil) ? StreamUrlCache.shared : StreamUrlCache())
         self.streamUrlCache = resolvedUrlCache
@@ -184,6 +180,10 @@ public final class PlaybackController {
         self.networkPathSnapshotProvider = networkPathSnapshotProvider
         self.radioRetryDelayNanoseconds = radioRetryDelayNanoseconds
         self.audioSnapshot = AudioSessionSnapshot.captureCurrent()
+        if let savedRepeatRaw = userDefaults.string(forKey: Self.repeatModeDefaultsKey),
+           let savedRepeat = RepeatMode(rawValue: savedRepeatRaw) {
+            self.queue.repeatMode = savedRepeat
+        }
         engine.attach(playerNode)
         onlinePlayer.automaticallyWaitsToMinimizeStalling = true
         configureAudioSession(preferredSampleRate: nil)
