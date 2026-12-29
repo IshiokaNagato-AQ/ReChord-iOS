@@ -34,6 +34,7 @@ public final class PlaybackController {
     private let libraryStore: LibraryStore
     private let youtubeClient: YouTubeMusicClient
     private let userDefaults: UserDefaults
+    private let downloadStore: DownloadStore
     private let audioDiskCache: AudioDiskCache
     private let streamUrlCache: StreamUrlCache
     private let streamPrefetcher: StreamPrefetcher
@@ -123,6 +124,7 @@ public final class PlaybackController {
         libraryStore: LibraryStore,
         youtubeClient: YouTubeMusicClient = .shared,
         userDefaults: UserDefaults = .standard,
+        downloadStore: DownloadStore = .shared,
         audioDiskCache: AudioDiskCache = .shared,
         streamUrlCache: StreamUrlCache? = nil,
         streamPrefetcher: StreamPrefetcher? = nil,
@@ -135,6 +137,7 @@ public final class PlaybackController {
         self.libraryStore = libraryStore
         self.youtubeClient = youtubeClient
         self.userDefaults = userDefaults
+        self.downloadStore = downloadStore
         self.audioDiskCache = audioDiskCache
         let resolvedUrlCache = streamUrlCache
             ?? ((streamResolver == nil && losslessResolver == nil) ? StreamUrlCache.shared : StreamUrlCache())
@@ -163,7 +166,10 @@ public final class PlaybackController {
                     }
                     return try await ytClient.resolveAudioStream(videoId: videoId)
                 },
-                networkSnapshotProvider: networkPathSnapshotProvider
+                networkSnapshotProvider: networkPathSnapshotProvider,
+                isDownloadedProvider: { [downloadStore] videoId in
+                    downloadStore.isDownloadedSync(videoId: videoId)
+                }
             )
         }
         self.radioFetcher = radioFetcher
@@ -826,9 +832,17 @@ public final class PlaybackController {
                     qualityTag: ytQualityTag
                 )
 
-                // B8.3 + L2 + B9.1: Disk cache first -> in-memory StreamUrlCache -> live network resolve.
+                // Priority order: Permanent Manual Download -> AudioDiskCache -> StreamUrlCache -> Network.
                 let stream: ResolvedAudioStream
-                if let cachedPreferred = await self.audioDiskCache.latestFullyCachedEntry(
+                if let downloaded = self.downloadStore.localPlaybackRecordSync(forVideoId: videoId) {
+                    guard self.generation == expectedGen, !Task.isCancelled else { return }
+                    AppLog.log(
+                        "Downloads",
+                        "Playing local download videoId=\(videoId) file=\(downloaded.record.fileName) bytes=\(downloaded.record.fileSizeBytes)",
+                        level: .info
+                    )
+                    stream = downloaded.record.toResolvedAudioStream(localFileURL: downloaded.fileURL)
+                } else if let cachedPreferred = await self.audioDiskCache.latestFullyCachedEntry(
                     source: preferredCacheSource,
                     videoId: videoId,
                     matching: onlinePreferredPredicate
@@ -947,7 +961,10 @@ public final class PlaybackController {
                 try self.activateSessionIfNeeded()
 
                 let asset: AVURLAsset
-                if stream.isHLS {
+                if stream.url.isFileURL {
+                    // Permanently downloaded local file: direct AVURLAsset (zero cache duplication, zero network).
+                    asset = AVURLAsset(url: stream.url)
+                } else if stream.isHLS {
                     var options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
                     if let ua = stream.headers["User-Agent"] {
                         options[AVURLAssetHTTPUserAgentKey] = ua
@@ -1410,6 +1427,13 @@ public final class PlaybackController {
     }
 
     private func fetchRemoteArtworkIfNeeded(for track: Track, expectedGen: UInt64) {
+        if let videoId = track.youtubeVideoId,
+           let localArt = downloadStore.artworkImage(forVideoId: videoId),
+           let url = track.remoteArtworkURL {
+            remoteArtworkCache.setObject(localArt, forKey: url as NSURL)
+            updateNowPlayingInfo()
+            return
+        }
         guard let url = track.remoteArtworkURL else { return }
         let key = url as NSURL
         if remoteArtworkCache.object(forKey: key) != nil {

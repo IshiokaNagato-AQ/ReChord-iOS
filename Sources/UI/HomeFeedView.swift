@@ -29,6 +29,7 @@ struct HomeFeedView: View {
     @State private var showingRadio = false
     @State private var selectedMood: ExploreMoodItem?
     @State private var moodActionTask: Task<Void, Never>?
+    @State private var appearance = AppearanceSettings.shared
 
     private var featuredTracks: [Track] {
         var picks: [Track] = []
@@ -257,8 +258,14 @@ struct HomeFeedView: View {
     // MARK: - Top Bar
 
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 10) {
             ReChordLogoMark(size: 32)
+            if appearance.hasCustomAppName {
+                Text(appearance.effectiveAppName)
+                    .rechordTypography(ReChordTypography.titleLarge)
+                    .foregroundStyle(palette.onBackground)
+                    .lineLimit(1)
+            }
             Spacer()
             ReChordGlassCircleButton(
                 systemImage: "person.crop.circle.fill",

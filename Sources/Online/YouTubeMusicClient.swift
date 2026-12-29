@@ -65,6 +65,10 @@ public struct ResolvedAudioStream: Equatable, Sendable {
         url.host?.lowercased() == "cache.rechord.local"
     }
 
+    public var isFromLocalDownload: Bool {
+        url.isFileURL && clientName == "DOWNLOADED"
+    }
+
     public var isLosslessStream: Bool {
         let lower = mimeType.lowercased()
         return isFLAC || lower.contains("alac") || lower.contains("wav") || lower.contains("aiff")

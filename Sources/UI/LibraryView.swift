@@ -8,6 +8,8 @@ private enum LibraryHubRoute: Hashable {
     case spotify
     case spotifyCollection(SpotifyCollectionRoute)
     case spotifyPlaylists([SpotifyPlaylistSummary])
+    case downloads
+    case cachedSongs
     case localMusic
     case history
     case album(AlbumGroup)
@@ -29,6 +31,39 @@ struct LibraryView: View {
 
     @Environment(\.rechordReduceAnimation) private var reduceAnimation
     @State private var pushedRoute: LibraryHubRoute?
+    @State private var downloadStore = DownloadStore.shared
+    @State private var downloadManager = DownloadManager.shared
+    @State private var cacheUsage: AudioDiskCacheUsage?
+
+    private var downloadsRowDetail: String {
+        let active = downloadManager.inProgressCount
+        let count = downloadStore.records.count
+        if active > 0 {
+            return count > 0 ? "\(count) saved · \(active) active" : "\(active) downloading"
+        }
+        if count == 0 { return "Offline music" }
+        let summary = downloadStore.storageSummary()
+        return summary.formattedSummary
+    }
+
+    private var cachedSongsRowDetail: String {
+        guard let usage else { return "Temporary cache" }
+        if usage.entryCount == 0 && usage.totalBytes <= 0 {
+            return "Empty"
+        }
+        let sizeText = ByteCountFormatter.string(fromByteCount: usage.totalBytes, countStyle: .file)
+        let count = usage.fullyCachedCount
+        return "\(sizeText) · \(count) \(count == 1 ? "song" : "songs")"
+    }
+
+    private func refreshCacheUsageSummary() {
+        Task {
+            let report = await AudioDiskCache.shared.usageReport()
+            await MainActor.run {
+                self.cacheUsage = report
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -153,6 +188,26 @@ struct LibraryView: View {
 
                             VStack(spacing: 0) {
                                 libraryLinkRow(
+                                    title: "Downloads",
+                                    detail: downloadsRowDetail,
+                                    icon: "arrow.down.circle.fill",
+                                    iconTint: ReChordTheme.spotifyGreen,
+                                    accessibilityId: "library_link_downloads"
+                                ) {
+                                    pushedRoute = .downloads
+                                }
+                                linkDivider
+                                libraryLinkRow(
+                                    title: "Cached Songs",
+                                    detail: cachedSongsRowDetail,
+                                    icon: "internaldrive.fill",
+                                    iconTint: .cyan,
+                                    accessibilityId: "library_link_cached"
+                                ) {
+                                    pushedRoute = .cachedSongs
+                                }
+                                linkDivider
+                                libraryLinkRow(
                                     title: "Local Music",
                                     detail: libraryStore.tracks.isEmpty ? "Import files" : "\(libraryStore.tracks.count) tracks",
                                     icon: "folder.fill",
@@ -189,6 +244,26 @@ struct LibraryView: View {
                                 accessibilityId: "library_link_spotify"
                             ) {
                                 pushedRoute = .spotify
+                            }
+                            linkDivider
+                            libraryLinkRow(
+                                title: "Downloads",
+                                detail: downloadsRowDetail,
+                                icon: "arrow.down.circle.fill",
+                                iconTint: ReChordTheme.spotifyGreen,
+                                accessibilityId: "library_link_downloads"
+                            ) {
+                                pushedRoute = .downloads
+                            }
+                            linkDivider
+                            libraryLinkRow(
+                                title: "Cached Songs",
+                                detail: cachedSongsRowDetail,
+                                icon: "internaldrive.fill",
+                                iconTint: .cyan,
+                                accessibilityId: "library_link_cached"
+                            ) {
+                                pushedRoute = .cachedSongs
                             }
                             linkDivider
                             libraryLinkRow(
@@ -386,6 +461,10 @@ struct LibraryView: View {
                         playback: playback,
                         spotifyQueue: spotifyQueue
                     )
+                case .downloads:
+                    DownloadsView(playback: playback)
+                case .cachedSongs:
+                    CachedSongsView(historyStore: historyStore, playback: playback)
                 case .localMusic:
                     LocalMusicView(libraryStore: libraryStore, playback: playback)
                 case .history:
@@ -402,6 +481,15 @@ struct LibraryView: View {
             }
             .task(id: spotify.isConnected) {
                 await spotifyFrontStore.loadAllIfNeeded(isConnected: spotify.isConnected)
+            }
+            .onAppear {
+                downloadStore.reconcileWithDisk()
+                refreshCacheUsageSummary()
+            }
+            .onChange(of: pushedRoute) { _, newRoute in
+                if newRoute == nil {
+                    refreshCacheUsageSummary()
+                }
             }
         }
     }
@@ -909,7 +997,7 @@ struct ListeningHistoryView: View {
                 .padding(.top, 8)
 
                 if displayedEntries.isEmpty {
-                    Text("Songs you play in ReChord will appear here automatically.")
+                    Text("Songs you play in \(AppBranding.currentDisplayName) will appear here automatically.")
                         .font(.subheadline)
                         .foregroundStyle(ReChordTheme.secondaryText)
                         .multilineTextAlignment(.center)
@@ -1037,10 +1125,13 @@ struct TrackRowView: View {
                     .font(.body.weight(isCurrent ? .semibold : .regular))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                Text(track.artist)
-                    .font(.caption)
-                    .foregroundStyle(ReChordTheme.secondaryText)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    TrackDownloadedBadge(track: track)
+                    Text(track.artist)
+                        .font(.caption)
+                        .foregroundStyle(ReChordTheme.secondaryText)
+                        .lineLimit(1)
+                }
             }
 
             Spacer(minLength: 8)

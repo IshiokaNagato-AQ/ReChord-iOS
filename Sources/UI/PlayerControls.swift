@@ -63,7 +63,7 @@ public enum NowPlayingOriginCaption {
             }
             return track.isOnline ? "Playing from YouTube Music" : "Playing from Library"
         }
-        return "Playing from ReChord"
+        return "Playing from \(AppBranding.currentDisplayName)"
     }
 }
 
@@ -386,6 +386,7 @@ struct ReChordMarqueeText: View {
 
 /// Side-by-side circular glass Like & More discs matching Android `GlassDiscPair`.
 struct GlassDiscPair: View {
+    let track: Track?
     let isLiked: Bool
     let style: NowPlayingThemeStyle
     let onToggleLike: () -> Void
@@ -397,8 +398,41 @@ struct GlassDiscPair: View {
 
     @Environment(\.rechordReduceAnimation) private var reduceAnimation
 
+    init(
+        track: Track? = nil,
+        isLiked: Bool,
+        style: NowPlayingThemeStyle,
+        onToggleLike: @escaping () -> Void,
+        isFramedArtwork: Bool,
+        onToggleArtworkStyle: @escaping () -> Void,
+        onOpenAudioPipeline: @escaping () -> Void,
+        onOpenLyrics: @escaping () -> Void,
+        onOpenQueue: @escaping () -> Void
+    ) {
+        self.track = track
+        self.isLiked = isLiked
+        self.style = style
+        self.onToggleLike = onToggleLike
+        self.isFramedArtwork = isFramedArtwork
+        self.onToggleArtworkStyle = onToggleArtworkStyle
+        self.onOpenAudioPipeline = onOpenAudioPipeline
+        self.onOpenLyrics = onOpenLyrics
+        self.onOpenQueue = onOpenQueue
+    }
+
     var body: some View {
         HStack(spacing: 10) {
+            if let track, track.isOnline, let videoId = track.youtubeVideoId, !videoId.isEmpty {
+                TrackDownloadStatusButton(
+                    track: track,
+                    foregroundColor: style.primaryForeground,
+                    discFill: style.glassDiscFill,
+                    discStroke: style.glassDiscStroke,
+                    size: 36,
+                    iconSize: 15
+                )
+            }
+
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onToggleLike()

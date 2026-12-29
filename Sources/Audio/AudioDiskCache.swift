@@ -164,6 +164,8 @@ public struct AudioDiskCacheUsage: Equatable, Sendable {
     public let totalBytes: Int64
     public let entryCount: Int
     public let fullyCachedCount: Int
+    public let incompleteEntryCount: Int
+    public let incompleteBytes: Int64
     public let capMB: Int
     public let capBytes: Int64?
 
@@ -171,12 +173,16 @@ public struct AudioDiskCacheUsage: Equatable, Sendable {
         totalBytes: Int64,
         entryCount: Int,
         fullyCachedCount: Int,
+        incompleteEntryCount: Int = 0,
+        incompleteBytes: Int64 = 0,
         capMB: Int,
         capBytes: Int64?
     ) {
         self.totalBytes = totalBytes
         self.entryCount = entryCount
         self.fullyCachedCount = fullyCachedCount
+        self.incompleteEntryCount = incompleteEntryCount
+        self.incompleteBytes = incompleteBytes
         self.capMB = capMB
         self.capBytes = capBytes
     }
@@ -198,6 +204,7 @@ public final class AudioDiskCache: @unchecked Sendable {
     public static let shared = AudioDiskCache()
 
     public static let capUserDefaultsKey = "rechord.cache.maxSongCacheSizeMB"
+    public static let skipCachingFlacUserDefaultsKey = "rechord.cache.skipCachingFlac"
     public static let defaultCapMB = 1024
     public static let unlimitedCapMB = -1
     public static let supportedCapOptionsMB: [Int] = [0, 128, 256, 512, 1024, 2048, 4096, 8192, -1]
@@ -223,6 +230,7 @@ public final class AudioDiskCache: @unchecked Sendable {
     // All mutable state below is accessed exclusively on `queue`.
     private var entriesByKey: [String: AudioDiskCacheEntryIndex] = [:]
     private var pinnedKeyRefCounts: [String: Int] = [:]
+    private var pendingDeleteAfterUnpinKeys: Set<String> = []
     private var accessSequenceByKey: [String: UInt64] = [:]
     private var accessCounter: UInt64 = 0
     private var maxBytesOverride: Int64?
@@ -345,6 +353,20 @@ public final class AudioDiskCache: @unchecked Sendable {
     /// Current configured cache cap in megabytes (`0` = off, `-1` = unlimited, default `1024`).
     public var capMB: Int {
         queue.sync { currentCapMBLocked() }
+    }
+
+    /// When `true`, large lossless streams (FLAC/ALAC/WAV/AIFF) bypass the temporary song cache
+    /// so smaller cache limits hold far more AAC songs (manual FLAC downloads still work normally).
+    public var skipCachingFlac: Bool {
+        userDefaults.bool(forKey: Self.skipCachingFlacUserDefaultsKey)
+    }
+
+    public func setSkipCachingFlac(_ enabled: Bool) {
+        userDefaults.set(enabled, forKey: Self.skipCachingFlacUserDefaultsKey)
+    }
+
+    public static func isSkipCachingFlacEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: skipCachingFlacUserDefaultsKey)
     }
 
     /// Updates the cache cap in `UserDefaults` and immediately runs LRU eviction off the caller's thread.
@@ -509,6 +531,55 @@ public final class AudioDiskCache: @unchecked Sendable {
         }
     }
 
+    /// Returns all tracked cache entries sorted most-recently-accessed first.
+    public func allEntries() async -> [AudioDiskCacheEntryIndex] {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.allEntriesLocked())
+            }
+        }
+    }
+
+    /// Removes incomplete/partial cache stubs that cannot play offline, reclaiming storage immediately.
+    @discardableResult
+    public func purgeIncompleteEntries(preservingActive: Bool = true) async -> Int {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.purgeIncompleteEntriesLocked(preservingActive: preservingActive))
+            }
+        }
+    }
+
+    /// Deletes a single cached entry (deferring deletion until unpinned if currently playing).
+    public func removeEntry(key: String) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.removeEntryOrDeferLocked(key: key)
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Deletes all cached entries for a `videoId` (used after a manual download finishes to guarantee zero duplication).
+    public func removeAllEntries(forVideoId videoId: String) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.removeAllEntriesLocked(forVideoId: videoId)
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Promotes a 100%-cached, header-validated entry directly to `destinationURL` (APFS copy-on-write clone)
+    /// and removes the cache copy (or defers removal until unpinned if playing) so the song is never stored twice.
+    public func promoteFullyCachedEntry(key: String, to destinationURL: URL) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.promoteFullyCachedEntryLocked(key: key, to: destinationURL))
+            }
+        }
+    }
+
     // MARK: - Background-Queue Synchronous API (for OnlineStreamResourceLoader.delegateQueue & Tests)
 
     public func readSync(key: String, range: Range<Int64>) -> Data? {
@@ -563,7 +634,24 @@ public final class AudioDiskCache: @unchecked Sendable {
     }
 
     public func removeEntrySync(key: String) {
-        queue.sync { deleteEntryLocked(key: key) }
+        queue.sync { removeEntryOrDeferLocked(key: key) }
+    }
+
+    public func allEntriesSync() -> [AudioDiskCacheEntryIndex] {
+        queue.sync { allEntriesLocked() }
+    }
+
+    @discardableResult
+    public func purgeIncompleteEntriesSync(preservingActive: Bool = true) -> Int {
+        queue.sync { purgeIncompleteEntriesLocked(preservingActive: preservingActive) }
+    }
+
+    public func removeAllEntriesSync(forVideoId videoId: String) {
+        queue.sync { removeAllEntriesLocked(forVideoId: videoId) }
+    }
+
+    public func promoteFullyCachedEntrySync(key: String, to destinationURL: URL) -> Bool {
+        queue.sync { promoteFullyCachedEntryLocked(key: key, to: destinationURL) }
     }
 
     // MARK: - Internal Locked Operations (Always Executed on `queue`)
@@ -582,6 +670,10 @@ public final class AudioDiskCache: @unchecked Sendable {
 
     private func ensureDirectoryExistsLocked() {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var dirURL = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dirURL.setResourceValues(values)
     }
 
     private func currentCapMBLocked() -> Int {
@@ -613,6 +705,9 @@ public final class AudioDiskCache: @unchecked Sendable {
         guard let count = pinnedKeyRefCounts[key] else { return }
         if count <= 1 {
             pinnedKeyRefCounts.removeValue(forKey: key)
+            if pendingDeleteAfterUnpinKeys.remove(key) != nil {
+                deleteEntryLocked(key: key)
+            }
         } else {
             pinnedKeyRefCounts[key] = count - 1
         }
@@ -697,6 +792,17 @@ public final class AudioDiskCache: @unchecked Sendable {
         // Cap == 0 disables caching completely.
         if let capBytes = effectiveCapBytesLocked(), capBytes <= 0 {
             return false
+        }
+        // Optional storage optimization: skip writing large lossless streams into the temporary song cache.
+        if userDefaults.bool(forKey: Self.skipCachingFlacUserDefaultsKey) {
+            let lowerMime = metadata.mimeType.lowercased()
+            if source == Self.flacSource
+                || lowerMime.contains("flac")
+                || lowerMime.contains("alac")
+                || lowerMime.contains("wav")
+                || lowerMime.contains("aiff") {
+                return false
+            }
         }
         guard totalLength > 0,
               range.lowerBound >= 0,
@@ -860,19 +966,115 @@ public final class AudioDiskCache: @unchecked Sendable {
     private func usageReportLocked() -> AudioDiskCacheUsage {
         var totalBytes: Int64 = 0
         var fullCount = 0
+        var incompleteCount = 0
+        var incompleteBytes: Int64 = 0
         for entry in entriesByKey.values {
-            totalBytes += entry.cachedBytes
+            let bytes = entry.cachedBytes
+            totalBytes += bytes
             if entry.isFullyCached {
                 fullCount += 1
+            } else {
+                incompleteCount += 1
+                incompleteBytes += bytes
             }
         }
         return AudioDiskCacheUsage(
             totalBytes: totalBytes,
             entryCount: entriesByKey.count,
             fullyCachedCount: fullCount,
+            incompleteEntryCount: incompleteCount,
+            incompleteBytes: incompleteBytes,
             capMB: currentCapMBLocked(),
             capBytes: effectiveCapBytesLocked()
         )
+    }
+
+    private func allEntriesLocked() -> [AudioDiskCacheEntryIndex] {
+        entriesByKey.values.sorted { lhs, rhs in
+            if lhs.lastAccessedAt != rhs.lastAccessedAt {
+                return lhs.lastAccessedAt > rhs.lastAccessedAt
+            }
+            return (accessSequenceByKey[lhs.key] ?? 0) > (accessSequenceByKey[rhs.key] ?? 0)
+        }
+    }
+
+    private func purgeIncompleteEntriesLocked(preservingActive: Bool) -> Int {
+        var removed = 0
+        for entry in entriesByKey.values where !entry.isFullyCached {
+            if preservingActive && isPinnedLocked(entry.key) {
+                continue
+            }
+            deleteEntryLocked(key: entry.key)
+            removed += 1
+        }
+        return removed
+    }
+
+    private func removeEntryOrDeferLocked(key: String) {
+        if isPinnedLocked(key) {
+            pendingDeleteAfterUnpinKeys.insert(key)
+        } else {
+            deleteEntryLocked(key: key)
+        }
+    }
+
+    private func removeAllEntriesLocked(forVideoId videoId: String) {
+        let cleanVideoId = Self.sanitizeKeyComponent(videoId)
+        guard !cleanVideoId.isEmpty else { return }
+        let matchingKeys = entriesByKey.values
+            .filter { $0.videoId == cleanVideoId }
+            .map(\.key)
+        for key in matchingKeys {
+            removeEntryOrDeferLocked(key: key)
+        }
+    }
+
+    private func promoteFullyCachedEntryLocked(key: String, to destinationURL: URL) -> Bool {
+        guard let entry = entriesByKey[key], entry.isFullyCached else { return false }
+        let sourceURL = binURL(for: key)
+        let requiredHeader = Int64(min(Int64(Self.requiredHeaderLength(for: entry.mimeType)), entry.totalLength))
+        guard let fileSize = fileSizeLocked(at: sourceURL),
+              fileSize >= entry.totalLength,
+              fileSize >= requiredHeader,
+              let handle = try? FileHandle(forReadingFrom: sourceURL)
+        else {
+            deleteEntryLocked(key: key)
+            return false
+        }
+        let probeLen = Int(min(Int64(Self.headerProbeLength), entry.totalLength))
+        let headerData = readBytesLocked(handle: handle, offset: 0, count: probeLen)
+        try? handle.close()
+
+        guard let headerData, headerData.count == probeLen,
+              Self.validateContainerHeader(headerData, mimeType: entry.mimeType)
+        else {
+            deleteEntryLocked(key: key)
+            return false
+        }
+
+        let fm = FileManager.default
+        let parentDir = destinationURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let tmpURL = parentDir.appendingPathComponent(".\(destinationURL.lastPathComponent).promote-\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: tmpURL) }
+            try fm.copyItem(at: sourceURL, to: tmpURL)
+            if fileSize > entry.totalLength, let outHandle = try? FileHandle(forWritingTo: tmpURL) {
+                try? outHandle.truncate(atOffset: UInt64(entry.totalLength))
+                try? outHandle.close()
+            }
+            if fm.fileExists(atPath: destinationURL.path) {
+                _ = try fm.replaceItemAt(destinationURL, withItemAt: tmpURL)
+            } else {
+                try fm.moveItem(at: tmpURL, to: destinationURL)
+            }
+        } catch {
+            return false
+        }
+
+        // Zero duplication: remove the promoted entry (and any other cached variants of the same song) from temporary cache.
+        removeAllEntriesLocked(forVideoId: entry.videoId)
+        return true
     }
 
     private func clearAllLocked(preservingActive: Bool) {
@@ -895,8 +1097,12 @@ public final class AudioDiskCache: @unchecked Sendable {
         var currentTotal: Int64 = entriesByKey.values.reduce(0) { $0 + $1.cachedBytes }
         guard currentTotal > capBytes else { return }
 
-        // Sort oldest lastAccessedAt first; deterministic tie-break on access sequence, createdAt, then key.
+        // Storage optimization: evict incomplete/partial cache stubs FIRST (since they cannot
+        // play offline anyway) before evicting fully cached songs, preserving strict LRU within each tier.
         let ordered = entriesByKey.values.sorted { lhs, rhs in
+            if lhs.isFullyCached != rhs.isFullyCached {
+                return !lhs.isFullyCached && rhs.isFullyCached
+            }
             if lhs.lastAccessedAt != rhs.lastAccessedAt {
                 return lhs.lastAccessedAt < rhs.lastAccessedAt
             }
@@ -924,6 +1130,7 @@ public final class AudioDiskCache: @unchecked Sendable {
     private func deleteEntryLocked(key: String) {
         entriesByKey.removeValue(forKey: key)
         accessSequenceByKey.removeValue(forKey: key)
+        pendingDeleteAfterUnpinKeys.remove(key)
         try? FileManager.default.removeItem(at: binURL(for: key))
         try? FileManager.default.removeItem(at: indexURL(for: key))
         try? FileManager.default.removeItem(at: tempIndexURL(for: key))

@@ -594,6 +594,10 @@ struct SpotifyCollectionDetailView: View {
     @State private var isLoading = false
     @State private var sourceCaption: String?
     @State private var errorMessage: String?
+    @State private var isSelecting = false
+    @State private var selectedRefIds: Set<String> = []
+    @State private var selectedLocalTrackIds: Set<UUID> = []
+    @State private var downloadNotice: String?
 
     private var activeQueue: SpotifyQueueCoordinator {
         spotifyQueue ?? fallbackQueue
@@ -642,9 +646,17 @@ struct SpotifyCollectionDetailView: View {
     }
 
     var body: some View {
+        ZStack(alignment: .bottom) {
         ScrollView {
             VStack(spacing: 18) {
                 headerCard
+
+                if let downloadNotice {
+                    Text(downloadNotice)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ReChordTheme.spotifyGreen)
+                        .padding(.horizontal, 20)
+                }
 
                 if isLoading {
                     ProgressView("Loading tracks…")
@@ -664,7 +676,7 @@ struct SpotifyCollectionDetailView: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 24)
                 } else if totalCount == 0 {
-                    Text("No songs found yet. Play songs in ReChord or refresh to populate this list.")
+                    Text("No songs found yet. Play songs in \(AppBranding.currentDisplayName) or refresh to populate this list.")
                         .font(.subheadline)
                         .foregroundStyle(ReChordTheme.secondaryText)
                         .multilineTextAlignment(.center)
@@ -675,9 +687,33 @@ struct SpotifyCollectionDetailView: View {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, ref in
                             let unavailable = activeQueue.isUnavailable(ref.id)
                             let isMatching = activeQueue.matchingTrackId == ref.id
-                            HStack(spacing: 4) {
+                            let isSelected = selectedRefIds.contains(ref.id)
+                            HStack(spacing: 8) {
+                                if isSelecting {
+                                    Button {
+                                        if isSelected {
+                                            selectedRefIds.remove(ref.id)
+                                        } else {
+                                            selectedRefIds.insert(ref.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isSelected ? ReChordTheme.spotifyGreen : ReChordTheme.secondaryText)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
                                 Button {
-                                    startPlayback(from: tracks, startingAt: index, shuffle: false)
+                                    if isSelecting {
+                                        if isSelected {
+                                            selectedRefIds.remove(ref.id)
+                                        } else {
+                                            selectedRefIds.insert(ref.id)
+                                        }
+                                    } else {
+                                        startPlayback(from: tracks, startingAt: index, shuffle: false)
+                                    }
                                 } label: {
                                     HStack(spacing: 12) {
                                         ZStack {
@@ -743,9 +779,33 @@ struct SpotifyCollectionDetailView: View {
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(fallbackLocalTracks.enumerated()), id: \.element.id) { index, track in
-                            HStack(spacing: 4) {
+                            let isSelected = selectedLocalTrackIds.contains(track.id)
+                            HStack(spacing: 8) {
+                                if isSelecting {
+                                    Button {
+                                        if isSelected {
+                                            selectedLocalTrackIds.remove(track.id)
+                                        } else {
+                                            selectedLocalTrackIds.insert(track.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isSelected ? ReChordTheme.spotifyGreen : ReChordTheme.secondaryText)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
                                 Button {
-                                    playback.play(tracks: fallbackLocalTracks, startingAt: index)
+                                    if isSelecting {
+                                        if isSelected {
+                                            selectedLocalTrackIds.remove(track.id)
+                                        } else {
+                                            selectedLocalTrackIds.insert(track.id)
+                                        }
+                                    } else {
+                                        playback.play(tracks: fallbackLocalTracks, startingAt: index)
+                                    }
                                 } label: {
                                     TrackRowView(
                                         track: track,
@@ -771,25 +831,59 @@ struct SpotifyCollectionDetailView: View {
                     }
                 }
             }
-            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil) + (isSelecting ? 84 : 0))
         }
         .background(ReChordTheme.background.ignoresSafeArea())
+
+        if isSelecting {
+            let count = !tracks.isEmpty ? selectedRefIds.count : selectedLocalTrackIds.count
+            MultiSelectActionBar(
+                selectedCount: count,
+                primaryTitle: "Download Selected",
+                primaryIcon: "arrow.down.circle.fill",
+                primaryAction: downloadSelectedTracks
+            )
+            .padding(.bottom, playback.currentTrack != nil ? 128 : 20)
+        }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                CollectionMoreButton(
-                    title: titleText,
-                    shareText: collectionShareText,
-                    shareURL: collectionShareURL,
-                    onPlay: totalCount > 0 ? { playCollection(shuffle: false) } : nil,
-                    onShuffle: totalCount > 0 ? { playCollection(shuffle: true) } : nil,
-                    onPlayNext: (tracks.isEmpty && !fallbackLocalTracks.isEmpty) ? {
-                        TrackQueueActionHelper.playNext(fallbackLocalTracks, playback: playback)
-                    } : nil,
-                    onAddToQueue: (tracks.isEmpty && !fallbackLocalTracks.isEmpty) ? {
-                        TrackQueueActionHelper.addToQueue(fallbackLocalTracks, playback: playback)
-                    } : nil
-                )
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if totalCount > 0 {
+                    if isSelecting {
+                        Button(isAllSelected ? "Deselect All" : "Select All") {
+                            toggleSelectAll()
+                        }
+                        Button("Done") {
+                            isSelecting = false
+                            selectedRefIds.removeAll()
+                            selectedLocalTrackIds.removeAll()
+                        }
+                        .fontWeight(.semibold)
+                    } else {
+                        Button("Select") {
+                            isSelecting = true
+                            selectedRefIds.removeAll()
+                            selectedLocalTrackIds.removeAll()
+                        }
+                    }
+                }
+                if !isSelecting {
+                    CollectionMoreButton(
+                        title: titleText,
+                        shareText: collectionShareText,
+                        shareURL: collectionShareURL,
+                        onPlay: totalCount > 0 ? { playCollection(shuffle: false) } : nil,
+                        onShuffle: totalCount > 0 ? { playCollection(shuffle: true) } : nil,
+                        onPlayNext: (tracks.isEmpty && !fallbackLocalTracks.isEmpty) ? {
+                            TrackQueueActionHelper.playNext(fallbackLocalTracks, playback: playback)
+                        } : nil,
+                        onAddToQueue: (tracks.isEmpty && !fallbackLocalTracks.isEmpty) ? {
+                            TrackQueueActionHelper.addToQueue(fallbackLocalTracks, playback: playback)
+                        } : nil,
+                        onDownloadAll: totalCount > 0 ? { downloadAllTracks() } : nil
+                    )
+                }
             }
         }
         .task {
@@ -876,6 +970,20 @@ struct SpotifyCollectionDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(totalCount == 0 || activeQueue.isStartingPlayback)
+
+                Button {
+                    downloadAllTracks()
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .background(ReChordTheme.surfaceElevated, in: Circle())
+                        .overlay(Circle().stroke(ReChordTheme.outline, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(totalCount == 0)
+                .accessibilityLabel("Download all tracks in \(titleText)")
             }
             .padding(.horizontal, 20)
             .padding(.top, 4)
@@ -887,6 +995,62 @@ struct SpotifyCollectionDetailView: View {
                     .padding(.horizontal, 20)
             }
         }
+    }
+
+    private var isAllSelected: Bool {
+        if !tracks.isEmpty {
+            return !tracks.isEmpty && selectedRefIds.count == tracks.count
+        }
+        return !fallbackLocalTracks.isEmpty && selectedLocalTrackIds.count == fallbackLocalTracks.count
+    }
+
+    private func toggleSelectAll() {
+        if !tracks.isEmpty {
+            if selectedRefIds.count == tracks.count {
+                selectedRefIds.removeAll()
+            } else {
+                selectedRefIds = Set(tracks.map(\.id))
+            }
+        } else {
+            if selectedLocalTrackIds.count == fallbackLocalTracks.count {
+                selectedLocalTrackIds.removeAll()
+            } else {
+                selectedLocalTrackIds = Set(fallbackLocalTracks.map(\.id))
+            }
+        }
+    }
+
+    private func downloadAllTracks() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !tracks.isEmpty {
+            DownloadManager.shared.enqueueSpotifyReferences(tracks)
+            downloadNotice = "Queued \(tracks.count) tracks for download (check Library → Downloads)."
+        } else if !fallbackLocalTracks.isEmpty {
+            let queued = DownloadManager.shared.enqueueBulk(fallbackLocalTracks)
+            downloadNotice = queued > 0
+                ? "Queued \(queued) tracks for download."
+                : "All tracks are already downloaded."
+        }
+    }
+
+    private func downloadSelectedTracks() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !tracks.isEmpty {
+            let chosen = tracks.filter { selectedRefIds.contains($0.id) }
+            guard !chosen.isEmpty else { return }
+            DownloadManager.shared.enqueueSpotifyReferences(chosen)
+            downloadNotice = "Queued \(chosen.count) selected \(chosen.count == 1 ? "track" : "tracks") for download."
+        } else {
+            let chosen = fallbackLocalTracks.filter { selectedLocalTrackIds.contains($0.id) }
+            guard !chosen.isEmpty else { return }
+            let queued = DownloadManager.shared.enqueueBulk(chosen)
+            downloadNotice = queued > 0
+                ? "Queued \(queued) selected \(queued == 1 ? "track" : "tracks") for download."
+                : "Selected tracks are already downloaded."
+        }
+        isSelecting = false
+        selectedRefIds.removeAll()
+        selectedLocalTrackIds.removeAll()
     }
 
     private func loadTracks() async {
@@ -1036,6 +1200,16 @@ struct SpotifyTrackMenuContent: View {
             }
         } label: {
             Label("Add to Queue", systemImage: "text.append")
+        }
+
+        Button {
+            Task {
+                if let matched = await SpotifyTrackMatcher.shared.match(reference) {
+                    DownloadManager.shared.enqueue(matched)
+                }
+            }
+        } label: {
+            Label("Download", systemImage: "arrow.down.circle")
         }
 
         Button {

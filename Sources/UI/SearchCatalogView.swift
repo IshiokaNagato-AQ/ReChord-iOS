@@ -537,7 +537,8 @@ struct SearchCatalogView: View {
                         onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
                         onShuffle: { playback.playShuffled(tracks: group.tracks) },
                         onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
-                        onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                        onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) },
+                        onDownloadAll: { DownloadManager.shared.enqueueBulk(group.tracks) }
                     )
                 }
                 .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -548,7 +549,8 @@ struct SearchCatalogView: View {
                     onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
                     onShuffle: { playback.playShuffled(tracks: group.tracks) },
                     onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
-                    onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                    onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) },
+                    onDownloadAll: { DownloadManager.shared.enqueueBulk(group.tracks) }
                 )
             }
         }
@@ -601,7 +603,8 @@ struct SearchCatalogView: View {
                                 onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
                                 onShuffle: { playback.playShuffled(tracks: group.tracks) },
                                 onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
-                                onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                                onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) },
+                                onDownloadAll: { DownloadManager.shared.enqueueBulk(group.tracks) }
                             )
                         }
                         .padding(.horizontal, ReChordSpacing.pageGutter)
@@ -612,7 +615,8 @@ struct SearchCatalogView: View {
                             onPlay: { playback.playInOrder(tracks: group.tracks, startingAt: 0) },
                             onShuffle: { playback.playShuffled(tracks: group.tracks) },
                             onPlayNext: { TrackQueueActionHelper.playNext(group.tracks, playback: playback) },
-                            onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) }
+                            onAddToQueue: { TrackQueueActionHelper.addToQueue(group.tracks, playback: playback) },
+                            onDownloadAll: { DownloadManager.shared.enqueueBulk(group.tracks) }
                         )
                     }
                 }

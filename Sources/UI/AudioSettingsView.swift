@@ -15,13 +15,19 @@ struct AudioSettingsView: View {
     @State private var ytAuth = YouTubeAuthStore.shared
     @State private var audioQualityPrefs = AudioQualityPreferences.shared
     @State private var losslessPrefs = LosslessPreferencesStore.shared
+    @State private var downloadStore = DownloadStore.shared
+    @State private var downloadManager = DownloadManager.shared
+    @State private var downloadPrefs = DownloadPreferencesStore.shared
     @State private var showYouTubeLogin = false
     @State private var copiedLogs = false
     @State private var selectedLogCategory = "All"
     @State private var cacheUsage: AudioDiskCacheUsage?
     @State private var selectedCacheCapMB: Int = AudioDiskCache.shared.capMB
     @State private var prefetchEnabled: Bool = StreamPrefetcher.isEnabled()
+    @State private var skipCachingFlac: Bool = AudioDiskCache.shared.skipCachingFlac
     @State private var isClearingCache = false
+    @State private var isPurgingPartialCache = false
+    @State private var showDeleteDownloadsConfirm = false
     @Environment(\.rechordPalette) private var palette
 
     private var logCategories: [String] {
@@ -60,7 +66,14 @@ struct AudioSettingsView: View {
         let sizeText = ByteCountFormatter.string(fromByteCount: usage.totalBytes, countStyle: .file)
         let songCount = usage.fullyCachedCount
         let songLabel = songCount == 1 ? "1 song" : "\(songCount) songs"
+        if usage.incompleteEntryCount > 0 {
+            return "\(sizeText) · \(songLabel) + \(usage.incompleteEntryCount) partial"
+        }
         return "\(sizeText) · \(songLabel)"
+    }
+
+    private var downloadSummary: DownloadStorageSummary {
+        downloadStore.storageSummary()
     }
 
     private func formatCacheCapLabel(_ mb: Int) -> String {
@@ -95,6 +108,52 @@ struct AudioSettingsView: View {
                 }
 
                 Section {
+                    LabeledContent("Downloaded Music", value: downloadSummary.formattedSummary)
+                        .accessibilityIdentifier("settings_downloads_usage")
+
+                    if let breakdown = downloadSummary.formatBreakdownText {
+                        LabeledContent("Format Split", value: breakdown)
+                    }
+
+                    if downloadManager.inProgressCount > 0 {
+                        LabeledContent("Active Queue", value: "\(downloadManager.inProgressCount) in progress")
+                    }
+
+                    Picker("Download Quality", selection: $downloadPrefs.quality) {
+                        ForEach(DownloadQualityPreference.allCases) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+                    .accessibilityIdentifier("settings_download_quality_picker")
+
+                    Text(downloadPrefs.quality.storageHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Toggle(isOn: $downloadPrefs.wifiOnly) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Download Over Wi-Fi Only")
+                            Text("Pauses manual downloads on cellular or Low Data Mode.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings_download_wifi_only_toggle")
+
+                    Button(role: .destructive) {
+                        showDeleteDownloadsConfirm = true
+                    } label: {
+                        Label("Delete All Downloads", systemImage: "trash")
+                    }
+                    .disabled(downloadStore.records.isEmpty)
+                    .accessibilityIdentifier("settings_delete_all_downloads_button")
+                } header: {
+                    Text("Downloads")
+                } footer: {
+                    Text("Saved permanently in Files → On My iPhone → \(appearance.effectiveAppName) → Downloads (excluded from iCloud Backup). Promoting cached songs moves them here with zero duplication.")
+                }
+
+                Section {
                     LabeledContent("Cached Audio", value: formattedCacheUsageSummary)
                         .accessibilityIdentifier("settings_cache_usage")
 
@@ -124,6 +183,40 @@ struct AudioSettingsView: View {
                         StreamPrefetcher.setEnabled(newVal)
                     }
 
+                    Toggle(isOn: $skipCachingFlac) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Skip Caching Lossless FLAC")
+                            Text("Storage optimization: caches AAC streams only so small cache limits hold more songs. Manual FLAC downloads still work.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings_skip_cache_flac_toggle")
+                    .onChange(of: skipCachingFlac) { _, newVal in
+                        AudioDiskCache.shared.setSkipCachingFlac(newVal)
+                    }
+
+                    if (cacheUsage?.incompleteEntryCount ?? 0) > 0 {
+                        Button {
+                            guard !isPurgingPartialCache else { return }
+                            isPurgingPartialCache = true
+                            Task {
+                                _ = await AudioDiskCache.shared.purgeIncompleteEntries(preservingActive: true)
+                                let report = await AudioDiskCache.shared.usageReport()
+                                await MainActor.run {
+                                    self.cacheUsage = report
+                                    self.isPurgingPartialCache = false
+                                }
+                            }
+                        } label: {
+                            Label(
+                                isPurgingPartialCache ? "Purging Incomplete…" : "Purge Incomplete Cache (\(cacheUsage?.incompleteEntryCount ?? 0))",
+                                systemImage: "sparkles"
+                            )
+                        }
+                        .disabled(isPurgingPartialCache)
+                    }
+
                     Button(role: .destructive) {
                         guard !isClearingCache else { return }
                         isClearingCache = true
@@ -148,12 +241,14 @@ struct AudioSettingsView: View {
                     .disabled(isClearingCache || ((cacheUsage?.totalBytes ?? 0) == 0 && (cacheUsage?.entryCount ?? 0) == 0))
                     .accessibilityIdentifier("settings_clear_cache_button")
                 } header: {
-                    Text("Storage & Cache")
+                    Text("Song Cache")
                 } footer: {
-                    Text("Cached tracks play instantly and work offline. Clearing cache preserves the track currently playing.")
+                    Text("Temporary automatic cache for streamed tracks. Incomplete stubs are evicted first when full. Clearing Song Cache preserves the playing track and never deletes permanent Downloads.")
                 }
                 .onAppear {
                     prefetchEnabled = StreamPrefetcher.isEnabled()
+                    skipCachingFlac = AudioDiskCache.shared.skipCachingFlac
+                    downloadStore.reconcileWithDisk()
                     refreshCacheUsage()
                 }
 
@@ -239,7 +334,25 @@ struct AudioSettingsView: View {
                     }
                 }
 
-                Section("Appearance") {
+                Section {
+                    HStack {
+                        Text("App Name")
+                        Spacer()
+                        TextField("ReChord", text: $appearance.customAppName)
+                            .multilineTextAlignment(.trailing)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .accessibilityIdentifier("settings_custom_app_name_field")
+                        if appearance.hasCustomAppName {
+                            Button("Reset") {
+                                appearance.resetAppName()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("settings_reset_app_name_button")
+                        }
+                    }
+
                     Picker("Theme", selection: $appearance.themeMode) {
                         ForEach(ReChordThemeMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
@@ -252,6 +365,10 @@ struct AudioSettingsView: View {
 
                     Toggle("Reduce Blur", isOn: $appearance.reduceBlur)
                         .accessibilityIdentifier("settings_reduce_blur")
+                } header: {
+                    Text("Appearance")
+                } footer: {
+                    Text("Custom App Name updates branding inside the app immediately. iOS locks the Home Screen icon label at build time — to rename the Home Screen icon, use Apple Shortcuts (Open App → Add to Home Screen) or set the Display Name in the Preview IPA workflow / sideloading signer.")
                 }
 
                 Section(diagnosticsSectionTitle) {
@@ -277,7 +394,7 @@ struct AudioSettingsView: View {
                         .disabled(filteredLogEntries.isEmpty)
 
                         if let fileURL = appLog.logFileURL {
-                            ShareLink(item: fileURL, subject: Text("ReChord Diagnostics Log")) {
+                            ShareLink(item: fileURL, subject: Text("\(appearance.effectiveAppName) Diagnostics Log")) {
                                 Label("Share", systemImage: "square.and.arrow.up")
                             }
                             .buttonStyle(.borderless)
@@ -325,6 +442,7 @@ struct AudioSettingsView: View {
                 }
 
                 Section("About & License") {
+                    LabeledContent("App Name", value: appearance.effectiveAppName)
                     LabeledContent("Build", value: appVersion)
                     LabeledContent("Device", value: "\(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
                     LabeledContent("License", value: "GNU GPL-3.0")
@@ -350,6 +468,18 @@ struct AudioSettingsView: View {
             }
             .sheet(isPresented: $showYouTubeLogin) {
                 YouTubeWebLoginSheet()
+            }
+            .confirmationDialog(
+                "Delete all \(downloadStore.records.count) downloaded songs?",
+                isPresented: $showDeleteDownloadsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Delete All Downloads", role: .destructive) {
+                    downloadStore.removeAllDownloads()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Deletes permanently downloaded audio files from your device. Your temporary Song Cache is unaffected.")
             }
         }
         .tint(palette.primary)

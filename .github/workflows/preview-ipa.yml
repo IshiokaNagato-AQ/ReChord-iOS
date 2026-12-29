@@ -7,6 +7,12 @@ on:
       - develop
       - feat/cache-and-download-implementation
   workflow_dispatch:
+    inputs:
+      app_display_name:
+        description: "Optional Home Screen display name override (defaults to ReChord Preview)"
+        required: false
+        default: "ReChord Preview"
+        type: string
 
 concurrency:
   group: rechord-preview-ipa-${{ github.ref }}
@@ -44,14 +50,22 @@ jobs:
           xcodegen generate --spec project.yml
 
       - name: Build Preview app
+        env:
+          INPUT_DISPLAY_NAME: ${{ github.event.inputs.app_display_name }}
         run: |
           set -euo pipefail
+          DISPLAY_NAME="${INPUT_DISPLAY_NAME:-ReChord Preview}"
+          DISPLAY_NAME=$(printf '%s' "$DISPLAY_NAME" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          if [ -z "$DISPLAY_NAME" ]; then
+            DISPLAY_NAME="ReChord Preview"
+          fi
           xcodebuild build \
             -project ReChord.xcodeproj \
             -scheme ReChordPreview \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build-preview \
+            "RECHORD_DISPLAY_NAME=${DISPLAY_NAME}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -60,8 +74,15 @@ jobs:
       - name: Verify Preview package, version and architecture
         id: verify-preview
         shell: bash
+        env:
+          INPUT_DISPLAY_NAME: ${{ github.event.inputs.app_display_name }}
         run: |
           set -euo pipefail
+          EXPECTED_DISPLAY_NAME="${INPUT_DISPLAY_NAME:-ReChord Preview}"
+          EXPECTED_DISPLAY_NAME=$(printf '%s' "$EXPECTED_DISPLAY_NAME" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          if [ -z "$EXPECTED_DISPLAY_NAME" ]; then
+            EXPECTED_DISPLAY_NAME="ReChord Preview"
+          fi
           APP_PATH="build-preview/Build/Products/Release-iphoneos/ReChord.app"
           test -d "$APP_PATH"
           plist="$APP_PATH/Info.plist"
@@ -71,8 +92,8 @@ jobs:
             exit 1
           fi
           display_name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$plist")
-          if [ "$display_name" != "ReChord Preview" ]; then
-            echo "::error::Preview display name mismatch: $display_name"
+          if [ "$display_name" != "$EXPECTED_DISPLAY_NAME" ]; then
+            echo "::error::Preview display name mismatch: expected '$EXPECTED_DISPLAY_NAME', got '$display_name'"
             exit 1
           fi
           version=$(sed -nE 's/^RECHORD_VERSION_NAME[[:space:]]*=[[:space:]]*([^[:space:]]+).*$/\1/p' Config/Version.xcconfig | head -n 1)

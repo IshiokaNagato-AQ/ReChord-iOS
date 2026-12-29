@@ -16,6 +16,7 @@ public enum TrackMenuAction: String, CaseIterable, Equatable, Hashable, Sendable
     case playNext
     case addToQueue
     case toggleLike
+    case download
     case startRadio
     case goToArtist
     case goToAlbum
@@ -42,13 +43,20 @@ public enum TrackMenuAvailability {
         hasGoToArtist: Bool = false,
         hasGoToAlbum: Bool = false,
         canRemoveFromQueue: Bool = false,
-        canRemoveFromLibrary: Bool = false
+        canRemoveFromLibrary: Bool = false,
+        canDownload: Bool = false
     ) -> [TrackMenuAction] {
         var actions: [TrackMenuAction] = [
             .playNext,
             .addToQueue,
             .toggleLike
         ]
+
+        if canDownload,
+           let videoId = track.youtubeVideoId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !videoId.isEmpty {
+            actions.append(.download)
+        }
 
         if let videoId = track.youtubeVideoId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !videoId.isEmpty {
@@ -104,6 +112,7 @@ public enum CollectionMenuAction: String, CaseIterable, Equatable, Hashable, Sen
     case shuffle
     case playNext
     case addToQueue
+    case downloadAll
     case share
 }
 
@@ -115,13 +124,15 @@ public enum CollectionMenuAvailability {
         hasPlayNext: Bool,
         hasAddToQueue: Bool,
         shareText: String?,
-        shareURL: URL? = nil
+        shareURL: URL? = nil,
+        hasDownloadAll: Bool = false
     ) -> [CollectionMenuAction] {
         var actions: [CollectionMenuAction] = []
         if hasPlay { actions.append(.play) }
         if hasShuffle { actions.append(.shuffle) }
         if hasPlayNext { actions.append(.playNext) }
         if hasAddToQueue { actions.append(.addToQueue) }
+        if hasDownloadAll { actions.append(.downloadAll) }
         let trimmedShare = shareText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedShare.isEmpty || shareURL != nil {
             actions.append(.share)
@@ -231,7 +242,8 @@ public struct TrackMenuContent: View {
             hasGoToArtist: onGoToArtist != nil,
             hasGoToAlbum: onGoToAlbum != nil,
             canRemoveFromQueue: onRemoveFromQueue != nil,
-            canRemoveFromLibrary: onRemoveFromLibrary != nil
+            canRemoveFromLibrary: onRemoveFromLibrary != nil,
+            canDownload: track.isOnline && !(track.youtubeVideoId?.isEmpty ?? true)
         )
     }
 
@@ -262,6 +274,49 @@ public struct TrackMenuContent: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             } label: {
                 Label(isLiked ? "Unlike" : "Like", systemImage: isLiked ? "heart.slash" : "heart")
+            }
+        }
+
+        if actions.contains(.download), let videoId = track.youtubeVideoId, !videoId.isEmpty {
+            let dlStatus = DownloadManager.shared.status(forVideoId: videoId)
+            switch dlStatus {
+            case .notDownloaded:
+                Button {
+                    DownloadManager.shared.enqueue(track)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Label("Download", systemImage: "arrow.down.circle")
+                }
+            case .queued, .resolving:
+                Button(role: .destructive) {
+                    DownloadManager.shared.cancel(videoId: videoId)
+                } label: {
+                    Label("Cancel Download", systemImage: "xmark.circle")
+                }
+            case .downloading(let progress):
+                Button(role: .destructive) {
+                    DownloadManager.shared.cancel(videoId: videoId)
+                } label: {
+                    Label("Downloading \(Int(progress * 100))% · Cancel", systemImage: "xmark.circle")
+                }
+            case .paused:
+                Button {
+                    DownloadManager.shared.resume(videoId: videoId)
+                } label: {
+                    Label("Resume Download", systemImage: "play.circle")
+                }
+            case .failed:
+                Button {
+                    DownloadManager.shared.retry(videoId: videoId)
+                } label: {
+                    Label("Retry Download", systemImage: "arrow.clockwise")
+                }
+            case .downloaded:
+                Button(role: .destructive) {
+                    DownloadStore.shared.removeDownload(videoId: videoId)
+                } label: {
+                    Label("Remove Download", systemImage: "trash")
+                }
             }
         }
 
@@ -388,6 +443,7 @@ public struct CollectionMenuContent: View {
     let onShuffle: (() -> Void)?
     let onPlayNext: (() -> Void)?
     let onAddToQueue: (() -> Void)?
+    let onDownloadAll: (() -> Void)?
 
     public init(
         title: String,
@@ -396,7 +452,8 @@ public struct CollectionMenuContent: View {
         onPlay: (() -> Void)? = nil,
         onShuffle: (() -> Void)? = nil,
         onPlayNext: (() -> Void)? = nil,
-        onAddToQueue: (() -> Void)? = nil
+        onAddToQueue: (() -> Void)? = nil,
+        onDownloadAll: (() -> Void)? = nil
     ) {
         self.title = title
         self.shareText = shareText
@@ -405,6 +462,7 @@ public struct CollectionMenuContent: View {
         self.onShuffle = onShuffle
         self.onPlayNext = onPlayNext
         self.onAddToQueue = onAddToQueue
+        self.onDownloadAll = onDownloadAll
     }
 
     private var availableActions: [CollectionMenuAction] {
@@ -414,7 +472,8 @@ public struct CollectionMenuContent: View {
             hasPlayNext: onPlayNext != nil,
             hasAddToQueue: onAddToQueue != nil,
             shareText: shareText,
-            shareURL: shareURL
+            shareURL: shareURL,
+            hasDownloadAll: onDownloadAll != nil
         )
     }
 
@@ -453,6 +512,15 @@ public struct CollectionMenuContent: View {
             }
         }
 
+        if actions.contains(.downloadAll), let onDownloadAll {
+            Button {
+                onDownloadAll()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                Label("Download All", systemImage: "arrow.down.circle")
+            }
+        }
+
         if actions.contains(.share) {
             if let shareURL {
                 ShareLink(item: shareURL, subject: Text(title)) {
@@ -476,6 +544,7 @@ public struct CollectionMoreButton: View {
     let onShuffle: (() -> Void)?
     let onPlayNext: (() -> Void)?
     let onAddToQueue: (() -> Void)?
+    let onDownloadAll: (() -> Void)?
 
     @Environment(\.rechordPalette) private var palette
 
@@ -486,7 +555,8 @@ public struct CollectionMoreButton: View {
         onPlay: (() -> Void)? = nil,
         onShuffle: (() -> Void)? = nil,
         onPlayNext: (() -> Void)? = nil,
-        onAddToQueue: (() -> Void)? = nil
+        onAddToQueue: (() -> Void)? = nil,
+        onDownloadAll: (() -> Void)? = nil
     ) {
         self.title = title
         self.shareText = shareText
@@ -495,6 +565,7 @@ public struct CollectionMoreButton: View {
         self.onShuffle = onShuffle
         self.onPlayNext = onPlayNext
         self.onAddToQueue = onAddToQueue
+        self.onDownloadAll = onDownloadAll
     }
 
     public var body: some View {
@@ -506,7 +577,8 @@ public struct CollectionMoreButton: View {
                 onPlay: onPlay,
                 onShuffle: onShuffle,
                 onPlayNext: onPlayNext,
-                onAddToQueue: onAddToQueue
+                onAddToQueue: onAddToQueue,
+                onDownloadAll: onDownloadAll
             )
         } label: {
             Image(systemName: "ellipsis")
@@ -554,7 +626,8 @@ public extension View {
         onPlay: (() -> Void)? = nil,
         onShuffle: (() -> Void)? = nil,
         onPlayNext: (() -> Void)? = nil,
-        onAddToQueue: (() -> Void)? = nil
+        onAddToQueue: (() -> Void)? = nil,
+        onDownloadAll: (() -> Void)? = nil
     ) -> some View {
         contextMenu {
             CollectionMenuContent(
@@ -564,7 +637,8 @@ public extension View {
                 onPlay: onPlay,
                 onShuffle: onShuffle,
                 onPlayNext: onPlayNext,
-                onAddToQueue: onAddToQueue
+                onAddToQueue: onAddToQueue,
+                onDownloadAll: onDownloadAll
             )
         }
     }

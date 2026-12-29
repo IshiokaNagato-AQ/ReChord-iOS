@@ -55,7 +55,7 @@ struct MiniPlayerBar: View {
                 Button(action: onTap) {
                     HStack(spacing: 10) {
                         ArtworkView(
-                            image: libraryStore.artworkImage(for: track.artworkFileName),
+                            image: libraryStore.artworkImage(for: track.artworkFileName) ?? track.youtubeVideoId.flatMap { DownloadStore.shared.artworkImage(forVideoId: $0) },
                             remoteURL: track.remoteArtworkURL,
                             cornerRadius: ReChordRadius.rowThumb,
                             resolution: .thumbnail
@@ -426,6 +426,7 @@ struct NowPlayingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     GlassDiscPair(
+                        track: track,
                         isLiked: preferences.isLiked(track),
                         style: style,
                         onToggleLike: { preferences.toggleLike(track) },
@@ -510,7 +511,7 @@ struct NowPlayingView: View {
         return Group {
             if isFramedArtwork {
                 ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    image: libraryStore.artworkImage(for: track.artworkFileName) ?? track.youtubeVideoId.flatMap { DownloadStore.shared.artworkImage(forVideoId: $0) },
                     remoteURL: track.remoteArtworkURL,
                     cornerRadius: 8,
                     resolution: .hero
@@ -523,7 +524,7 @@ struct NowPlayingView: View {
                 .frame(minWidth: width, maxWidth: width, minHeight: height, alignment: .center)
             } else {
                 ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    image: libraryStore.artworkImage(for: track.artworkFileName) ?? track.youtubeVideoId.flatMap { DownloadStore.shared.artworkImage(forVideoId: $0) },
                     remoteURL: track.remoteArtworkURL,
                     cornerRadius: 0,
                     resolution: .hero
@@ -560,7 +561,7 @@ struct NowPlayingView: View {
             // Left column: artwork dissolving into right mesh + bottom 3-button strip
             ZStack(alignment: .bottom) {
                 ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName),
+                    image: libraryStore.artworkImage(for: track.artworkFileName) ?? track.youtubeVideoId.flatMap { DownloadStore.shared.artworkImage(forVideoId: $0) },
                     remoteURL: track.remoteArtworkURL,
                     cornerRadius: isFramedArtwork ? 8 : 0,
                     resolution: .hero
@@ -672,6 +673,7 @@ struct NowPlayingView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 GlassDiscPair(
+                                    track: track,
                                     isLiked: preferences.isLiked(track),
                                     style: style,
                                     onToggleLike: { preferences.toggleLike(track) },
@@ -880,7 +882,8 @@ struct NowPlayingView: View {
             meshPalette = .fallback
             return
         }
-        if let localImage = libraryStore.artworkImage(for: track.artworkFileName) {
+        if let localImage = libraryStore.artworkImage(for: track.artworkFileName)
+            ?? track.youtubeVideoId.flatMap({ DownloadStore.shared.artworkImage(forVideoId: $0) }) {
             let extracted = await Task.detached(priority: .utility) {
                 ArtworkMeshPalette.extract(from: localImage)
             }.value

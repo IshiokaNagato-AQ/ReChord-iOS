@@ -26,6 +26,7 @@ public final class StreamPrefetcher: @unchecked Sendable {
     private let losslessResolver: LosslessResolveFn
     private let youtubeResolver: YouTubeResolveFn
     private let networkSnapshotProvider: @Sendable () -> NetworkPathSnapshot
+    private let isDownloadedProvider: @Sendable (_ videoId: String) -> Bool
     private let startupDelayNanoseconds: UInt64
     private let chunkBytes: Int64
     private let maxPrefetchBytesPerTrack: Int64
@@ -50,6 +51,7 @@ public final class StreamPrefetcher: @unchecked Sendable {
             try await YouTubeMusicClient.shared.resolveAudioStream(videoId: videoId)
         },
         networkSnapshotProvider: @escaping @Sendable () -> NetworkPathSnapshot = { NetworkPathMonitor.shared.snapshot },
+        isDownloadedProvider: @escaping @Sendable (_ videoId: String) -> Bool = { _ in false },
         startupDelayNanoseconds: UInt64 = StreamPrefetcher.defaultStartupDelayNanoseconds,
         chunkBytes: Int64 = StreamPrefetcher.defaultChunkBytes,
         maxPrefetchBytesPerTrack: Int64 = StreamPrefetcher.maxPrefetchBytesPerTrack
@@ -60,6 +62,7 @@ public final class StreamPrefetcher: @unchecked Sendable {
         self.losslessResolver = losslessResolver
         self.youtubeResolver = youtubeResolver
         self.networkSnapshotProvider = networkSnapshotProvider
+        self.isDownloadedProvider = isDownloadedProvider
         self.startupDelayNanoseconds = startupDelayNanoseconds
         self.chunkBytes = max(1, chunkBytes)
         self.maxPrefetchBytesPerTrack = max(1, maxPrefetchBytesPerTrack)
@@ -168,12 +171,15 @@ public final class StreamPrefetcher: @unchecked Sendable {
         guard isCurrentGeneration(expectedGen) else { return }
 
         // Phase 1: Warm remaining bytes of the currently playing track into AudioDiskCache.
+        // Skip if already permanently downloaded (zero duplication) or playing from local file / disk cache.
         if let currentTrack,
            let currentVideoId = currentTrack.youtubeVideoId,
            !currentVideoId.isEmpty,
            let currentStream,
            !currentStream.isHLS,
-           !currentStream.isFromDiskCache {
+           !currentStream.isFromDiskCache,
+           !currentStream.url.isFileURL,
+           !isDownloadedProvider(currentVideoId) {
             await warmStreamToDiskCache(
                 videoId: currentVideoId,
                 stream: currentStream,
@@ -188,7 +194,8 @@ public final class StreamPrefetcher: @unchecked Sendable {
         guard let nextTrack,
               let nextVideoId = nextTrack.youtubeVideoId,
               !nextVideoId.isEmpty,
-              nextVideoId != currentTrack?.youtubeVideoId
+              nextVideoId != currentTrack?.youtubeVideoId,
+              !isDownloadedProvider(nextVideoId)
         else {
             return
         }
@@ -298,7 +305,11 @@ public final class StreamPrefetcher: @unchecked Sendable {
         expectedGen: UInt64,
         label: String
     ) async {
-        // Skip byte warming when disk caching is turned off (URL is still cached in StreamUrlCache).
+        // Skip byte warming when disk caching is turned off, or when Skip Caching FLACs is enabled for lossless streams.
+        if AudioDiskCache.isSkipCachingFlacEnabled(defaults: userDefaults),
+           (stream.isLosslessStream || stream.cacheSource == AudioDiskCache.flacSource) {
+            return
+        }
         let usage = await diskCache.usageReport()
         if let capBytes = usage.capBytes, capBytes <= 0 {
             return

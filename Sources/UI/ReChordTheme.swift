@@ -322,9 +322,68 @@ public enum ReChordSpacing {
     public static let tabBarInlineHeight: CGFloat = 48
 }
 
+// MARK: - App Branding (In-App Custom App Name)
+
+/// Resolves and validates the user-customizable in-app display name.
+/// Note: iOS locks the Home Screen icon label (`CFBundleDisplayName`) inside the signed app bundle at build time;
+/// this custom name updates every visible in-app surface immediately at runtime.
+public enum AppBranding {
+    public static let customAppNameKey = "rechord.appearance.customAppName"
+    public static let maxAppNameLength = 32
+
+    public static var bundleDefaultName: String {
+        if let display = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+           !display.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return display
+        }
+        if let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String,
+           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return name
+        }
+        return "ReChord"
+    }
+
+    /// Trims whitespace/control characters and clamps length to `maxAppNameLength`. Returns `nil` if empty.
+    public static func sanitizedCustomName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw.unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+            .map(String.init)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.count > maxAppNameLength {
+            return String(cleaned.prefix(maxAppNameLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned
+    }
+
+    public static func resolvedDisplayName(
+        customName: String?,
+        fallback: String = bundleDefaultName
+    ) -> String {
+        sanitizedCustomName(customName) ?? fallback
+    }
+
+    /// Thread-safe lookup of the active display name for non-MainActor callers (e.g. `NowPlayingOriginCaption`).
+    public static func currentDisplayName(
+        defaults: UserDefaults = .standard,
+        fallback: String = "ReChord"
+    ) -> String {
+        resolvedDisplayName(
+            customName: defaults.string(forKey: customAppNameKey),
+            fallback: fallback
+        )
+    }
+
+    public static var currentDisplayName: String {
+        currentDisplayName(defaults: .standard, fallback: "ReChord")
+    }
+}
+
 // MARK: - Persisted Appearance Preferences
 
-/// UserDefaults-backed theme and performance settings (`Reduce Animation`, `Reduce Blur`).
+/// UserDefaults-backed theme, branding, and performance settings (`Reduce Animation`, `Reduce Blur`, `App Name`).
 @Observable
 public final class AppearanceSettings: @unchecked Sendable {
     public static let shared = AppearanceSettings()
@@ -332,6 +391,7 @@ public final class AppearanceSettings: @unchecked Sendable {
     public static let themeModeKey = "rechord.themeMode"
     public static let reduceAnimationKey = "rechord.reduceAnimation"
     public static let reduceBlurKey = "rechord.reduceBlur"
+    public static let customAppNameKey = AppBranding.customAppNameKey
 
     private let defaults: UserDefaults
 
@@ -353,6 +413,28 @@ public final class AppearanceSettings: @unchecked Sendable {
         }
     }
 
+    public var customAppName: String {
+        didSet {
+            if let sanitized = AppBranding.sanitizedCustomName(customAppName) {
+                defaults.set(sanitized, forKey: Self.customAppNameKey)
+            } else {
+                defaults.removeObject(forKey: Self.customAppNameKey)
+            }
+        }
+    }
+
+    public var hasCustomAppName: Bool {
+        AppBranding.sanitizedCustomName(customAppName) != nil
+    }
+
+    public var effectiveAppName: String {
+        AppBranding.resolvedDisplayName(customName: customAppName, fallback: "ReChord")
+    }
+
+    public func resetAppName() {
+        customAppName = ""
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if let raw = defaults.string(forKey: Self.themeModeKey),
@@ -363,6 +445,7 @@ public final class AppearanceSettings: @unchecked Sendable {
         }
         self.reduceAnimation = defaults.bool(forKey: Self.reduceAnimationKey)
         self.reduceBlur = defaults.bool(forKey: Self.reduceBlurKey)
+        self.customAppName = AppBranding.sanitizedCustomName(defaults.string(forKey: Self.customAppNameKey)) ?? ""
     }
 
     /// Combines the in-app Reduce Animation toggle with iOS's system Reduce Motion setting.
@@ -451,7 +534,7 @@ struct ReChordLogoMark: View {
                 Capsule().fill(palette.primary).frame(width: size * 0.07, height: size * 0.20)
             }
         }
-        .accessibilityLabel("ReChord")
+        .accessibilityLabel(AppearanceSettings.shared.effectiveAppName)
     }
 }
 

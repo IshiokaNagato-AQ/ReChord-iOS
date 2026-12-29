@@ -352,8 +352,12 @@ struct MoodPlaylistDetailView: View {
     @State private var isLoading = false
     @State private var loadError: String?
     @State private var retryTask: Task<Void, Never>?
+    @State private var isSelecting = false
+    @State private var selectedTrackIds: Set<UUID> = []
+    @State private var downloadNotice: String?
 
     var body: some View {
+        ZStack(alignment: .bottom) {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 // Hero Header
@@ -396,8 +400,19 @@ struct MoodPlaylistDetailView: View {
                     },
                     onAddToQueue: tracks.isEmpty ? nil : {
                         TrackQueueActionHelper.addToQueue(tracks, playback: playback)
+                    },
+                    onDownloadAll: tracks.isEmpty ? nil : {
+                        let queued = DownloadManager.shared.enqueueBulk(tracks)
+                        downloadNotice = queued > 0 ? "Queued \(queued) tracks for download." : "All tracks already downloaded."
                     }
                 )
+
+                if let downloadNotice {
+                    Text(downloadNotice)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ReChordTheme.spotifyGreen)
+                        .padding(.horizontal, ReChordSpacing.pageGutter)
+                }
 
                 if !tracks.isEmpty {
                     HStack(spacing: 12) {
@@ -409,6 +424,18 @@ struct MoodPlaylistDetailView: View {
                             QueuePreferencesStore.shared.activeSourceName = mood.title
                             playback.playShuffled(tracks: tracks)
                         }
+                        Button {
+                            let queued = DownloadManager.shared.enqueueBulk(tracks)
+                            downloadNotice = queued > 0 ? "Queued \(queued) tracks for download." : "All tracks already downloaded."
+                        } label: {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(palette.onSurface)
+                                .frame(width: 44, height: 44)
+                                .background(palette.surfaceContainerHigh, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Download all tracks in \(mood.title)")
                     }
                     .padding(.horizontal, ReChordSpacing.pageGutter)
                 }
@@ -440,10 +467,34 @@ struct MoodPlaylistDetailView: View {
                 } else {
                     LazyVStack(spacing: 2) {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                            HStack(spacing: 4) {
+                            let isSelected = selectedTrackIds.contains(track.id)
+                            HStack(spacing: 8) {
+                                if isSelecting {
+                                    Button {
+                                        if isSelected {
+                                            selectedTrackIds.remove(track.id)
+                                        } else {
+                                            selectedTrackIds.insert(track.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isSelected ? ReChordTheme.spotifyGreen : palette.onSurfaceVariant)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
                                 Button {
-                                    QueuePreferencesStore.shared.activeSourceName = mood.title
-                                    playback.play(tracks: tracks, startingAt: index)
+                                    if isSelecting {
+                                        if isSelected {
+                                            selectedTrackIds.remove(track.id)
+                                        } else {
+                                            selectedTrackIds.insert(track.id)
+                                        }
+                                    } else {
+                                        QueuePreferencesStore.shared.activeSourceName = mood.title
+                                        playback.play(tracks: tracks, startingAt: index)
+                                    }
                                 } label: {
                                     TrackRowView(
                                         track: track,
@@ -453,7 +504,9 @@ struct MoodPlaylistDetailView: View {
                                 }
                                 .buttonStyle(.plain)
 
-                                TrackMoreButton(track: track, playback: playback)
+                                if !isSelecting {
+                                    TrackMoreButton(track: track, playback: playback)
+                                }
                             }
                             .padding(.leading, ReChordSpacing.pageGutter)
                             .padding(.trailing, max(8, ReChordSpacing.pageGutter - 8))
@@ -464,10 +517,52 @@ struct MoodPlaylistDetailView: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil))
+            .padding(.bottom, ReChordTheme.bottomScrollClearance(hasActiveTrack: playback.currentTrack != nil) + (isSelecting ? 84 : 0))
         }
         .background(palette.background.ignoresSafeArea())
+
+        if isSelecting {
+            MultiSelectActionBar(
+                selectedCount: selectedTrackIds.count,
+                primaryTitle: "Download Selected",
+                primaryIcon: "arrow.down.circle.fill",
+                primaryAction: {
+                    let chosen = tracks.filter { selectedTrackIds.contains($0.id) }
+                    let queued = DownloadManager.shared.enqueueBulk(chosen)
+                    downloadNotice = queued > 0 ? "Queued \(queued) selected tracks for download." : "Selected tracks already downloaded."
+                    isSelecting = false
+                    selectedTrackIds.removeAll()
+                }
+            )
+            .padding(.bottom, playback.currentTrack != nil ? 128 : 20)
+        }
+        }
         .navigationTitle(mood.title)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !tracks.isEmpty {
+                    if isSelecting {
+                        Button(selectedTrackIds.count == tracks.count ? "Deselect All" : "Select All") {
+                            if selectedTrackIds.count == tracks.count {
+                                selectedTrackIds.removeAll()
+                            } else {
+                                selectedTrackIds = Set(tracks.map(\.id))
+                            }
+                        }
+                        Button("Done") {
+                            isSelecting = false
+                            selectedTrackIds.removeAll()
+                        }
+                        .fontWeight(.semibold)
+                    } else {
+                        Button("Select") {
+                            isSelecting = true
+                            selectedTrackIds.removeAll()
+                        }
+                    }
+                }
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
