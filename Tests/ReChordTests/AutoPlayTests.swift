@@ -452,4 +452,125 @@ final class AutoPlayTests: XCTestCase {
         XCTAssertEqual(requestedPlaylists.withLock { $0 }, ["RDAMVMvidSeed99", "RDvidSeed99"])
         XCTAssertEqual(tracks.compactMap(\.youtubeVideoId), ["recFromRD"])
     }
+
+    // MARK: - CoreMedia 2x DASH fMP4 Duration Clamp & EOF Auto-Advance
+
+    func testCorrectedForwardEndTimeClampsInflatedDashFMP4DurationOnly() throws {
+        // Real-world YouTube VISIONOS itag=140 DASH fMP4 2x duration bug (e.g. 3:28 reported as 6:56).
+        let clamped = try XCTUnwrap(
+            PlaybackController.correctedForwardEndTimeSeconds(
+                knownDurationSeconds: 208.0,
+                itemDurationSeconds: 416.0,
+                isHLS: false,
+                isLossless: false
+            )
+        )
+        XCTAssertEqual(clamped, 208.5, accuracy: 0.001)
+
+        // Short song with 2x inflation (> 5s excess) also clamps cleanly.
+        let clampedShort = try XCTUnwrap(
+            PlaybackController.correctedForwardEndTimeSeconds(
+                knownDurationSeconds: 15.0,
+                itemDurationSeconds: 30.0,
+                isHLS: false,
+                isLossless: false
+            )
+        )
+        XCTAssertEqual(clampedShort, 15.5, accuracy: 0.001)
+
+        // Normal slight container/metadata drift must NEVER clamp or cut off audio.
+        XCTAssertNil(PlaybackController.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: 208.0,
+            itemDurationSeconds: 208.8,
+            isHLS: false,
+            isLossless: false
+        ))
+        XCTAssertNil(PlaybackController.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: 208.0,
+            itemDurationSeconds: 240.0,
+            isHLS: false,
+            isLossless: false
+        ))
+
+        // Tiny excess <= 5s does not clamp.
+        XCTAssertNil(PlaybackController.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: 2.0,
+            itemDurationSeconds: 4.0,
+            isHLS: false,
+            isLossless: false
+        ))
+
+        // Lossless FLAC masters are not clamped for moderate metadata mismatch, and HLS is never clamped.
+        XCTAssertNil(PlaybackController.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: 200.0,
+            itemDurationSeconds: 300.0,
+            isHLS: false,
+            isLossless: true
+        ))
+        XCTAssertNil(PlaybackController.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: 208.0,
+            itemDurationSeconds: 416.0,
+            isHLS: true,
+            isLossless: false
+        ))
+        XCTAssertNil(PlaybackController.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: 0,
+            itemDurationSeconds: 416.0,
+            isHLS: false,
+            isLossless: false
+        ))
+        XCTAssertNil(PlaybackController.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: 208.0,
+            itemDurationSeconds: .nan,
+            isHLS: false,
+            isLossless: false
+        ))
+    }
+
+    func testClampedOnlineEOFFallbackTriggerConditions() {
+        XCTAssertTrue(PlaybackController.shouldTriggerClampedOnlineEOF(
+            elapsedSeconds: 209.3,
+            clampedEndSeconds: 208.5,
+            isPlaying: true,
+            hasPendingSeek: false,
+            isWaitingForBuffer: false
+        ))
+        // Before grace threshold (+0.75s) -> wait for native AVPlayerItemDidPlayToEndTime first.
+        XCTAssertFalse(PlaybackController.shouldTriggerClampedOnlineEOF(
+            elapsedSeconds: 209.0,
+            clampedEndSeconds: 208.5,
+            isPlaying: true,
+            hasPendingSeek: false,
+            isWaitingForBuffer: false
+        ))
+        // Never fire when not clamped, paused, seeking, or buffering.
+        XCTAssertFalse(PlaybackController.shouldTriggerClampedOnlineEOF(
+            elapsedSeconds: 220.0,
+            clampedEndSeconds: nil,
+            isPlaying: true,
+            hasPendingSeek: false,
+            isWaitingForBuffer: false
+        ))
+        XCTAssertFalse(PlaybackController.shouldTriggerClampedOnlineEOF(
+            elapsedSeconds: 220.0,
+            clampedEndSeconds: 208.5,
+            isPlaying: false,
+            hasPendingSeek: false,
+            isWaitingForBuffer: false
+        ))
+        XCTAssertFalse(PlaybackController.shouldTriggerClampedOnlineEOF(
+            elapsedSeconds: 220.0,
+            clampedEndSeconds: 208.5,
+            isPlaying: true,
+            hasPendingSeek: true,
+            isWaitingForBuffer: false
+        ))
+        XCTAssertFalse(PlaybackController.shouldTriggerClampedOnlineEOF(
+            elapsedSeconds: 220.0,
+            clampedEndSeconds: 208.5,
+            isPlaying: true,
+            hasPendingSeek: false,
+            isWaitingForBuffer: true
+        ))
+    }
 }

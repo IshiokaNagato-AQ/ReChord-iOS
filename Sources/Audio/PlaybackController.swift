@@ -54,6 +54,7 @@ public final class PlaybackController {
     private var isUsingOnlinePlayer = false
     @ObservationIgnored private nonisolated(unsafe) var onlineEndObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var onlineStatusObs: NSKeyValueObservation?
+    @ObservationIgnored private nonisolated(unsafe) var onlineDurationObs: NSKeyValueObservation?
     @ObservationIgnored private nonisolated(unsafe) var onlineRateObs: NSKeyValueObservation?
     @ObservationIgnored private nonisolated(unsafe) var onlineFailObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var onlineResourceLoader: OnlineStreamResourceLoader?
@@ -62,6 +63,8 @@ public final class PlaybackController {
     private var localStartTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var transitionBackgroundGuard: PlaybackBackgroundTaskGuard?
     private var pendingOnlineSeekTarget: Double?
+    private var onlineClampedEndSeconds: Double?
+    private var didTriggerOnlineEndForGeneration: UInt64?
     private var currentTrackFlacOnly = false
     private var didFallbackFromLosslessForGeneration: UInt64?
     private let remoteArtworkCache: NSCache<NSURL, UIImage> = {
@@ -185,12 +188,61 @@ public final class PlaybackController {
             NotificationCenter.default.removeObserver(observer)
         }
         onlineStatusObs?.invalidate()
+        onlineDurationObs?.invalidate()
         onlineRateObs?.invalidate()
         onlineResourceLoader?.invalidate()
         for (command, token) in remoteCommandTokens {
             command.removeTarget(token)
         }
         remoteArtworkSession.invalidateAndCancel()
+    }
+
+    /// Returns a corrected `forwardPlaybackEndTime` (in seconds) when CoreMedia reports an
+    /// inflated container duration (commonly ~2x on YouTube DASH fMP4 `itag=140` streams),
+    /// or `nil` when `AVPlayerItem`'s natural end time should be used untouched.
+    public nonisolated static func correctedForwardEndTimeSeconds(
+        knownDurationSeconds: Double,
+        itemDurationSeconds: Double,
+        isHLS: Bool,
+        isLossless: Bool
+    ) -> Double? {
+        guard !isHLS,
+              knownDurationSeconds.isFinite, knownDurationSeconds > 0,
+              itemDurationSeconds.isFinite, itemDurationSeconds > 0
+        else {
+            return nil
+        }
+        let ratioThreshold = isLossless ? 1.85 : 1.35
+        let minExcessSeconds = isLossless ? 30.0 : 5.0
+        let excess = itemDurationSeconds - knownDurationSeconds
+        guard itemDurationSeconds > knownDurationSeconds * ratioThreshold,
+              excess > minExcessSeconds
+        else {
+            return nil
+        }
+        // Small 0.5s tail grace prevents clipping the final decoded audio frame.
+        return min(itemDurationSeconds, knownDurationSeconds + 0.5)
+    }
+
+    /// Safety-net predicate for advancing when an `AVPlayerItem` with a clamped duration
+    /// overshoots its corrected end time without posting `AVPlayerItemDidPlayToEndTime`.
+    public nonisolated static func shouldTriggerClampedOnlineEOF(
+        elapsedSeconds: Double,
+        clampedEndSeconds: Double?,
+        isPlaying: Bool,
+        hasPendingSeek: Bool,
+        isWaitingForBuffer: Bool
+    ) -> Bool {
+        guard isPlaying,
+              !hasPendingSeek,
+              !isWaitingForBuffer,
+              let clampedEnd = clampedEndSeconds,
+              clampedEnd.isFinite, clampedEnd > 0,
+              elapsedSeconds.isFinite
+        else {
+            return false
+        }
+        return elapsedSeconds >= clampedEnd + 0.75
     }
 
     /// Reads persisted AutoPlay preference (`rechord.queue.autoplayEnabled`, default `true`).
@@ -886,7 +938,7 @@ public final class PlaybackController {
                 }
                 guard self.generation == expectedGen, !Task.isCancelled else { return }
 
-                AppLog.log("Playback", "Stream ready: \(stream.mimeType) source=\(stream.cacheSource) client=\(stream.clientName) hls=\(stream.isHLS) host=\(stream.url.host ?? "-")")
+                AppLog.log("Playback", "Stream ready: \(stream.mimeType) source=\(stream.cacheSource) client=\(stream.clientName) hls=\(stream.isHLS) dur=\(stream.durationSeconds.map { String(format: "%.1fs", $0) } ?? "-") host=\(stream.url.host ?? "-")")
                 self.activeStreamInfo = stream
                 if let streamDuration = stream.durationSeconds, streamDuration > 0 {
                     self.durationSeconds = streamDuration
@@ -965,11 +1017,7 @@ public final class PlaybackController {
                     queue: .main
                 ) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        guard let self, self.generation == expectedGen else { return }
-                        // Acquire background guard synchronously before leaving the EOF callback
-                        // to eliminate the iOS background suspension window at track end.
-                        self.beginTransitionBackgroundGuard(name: "ReChordEOFTransition")
-                        self.handleOnlineTrackEnded()
+                        self?.triggerOnlineTrackEndedOnce(expectedGen: expectedGen)
                     }
                 }
 
@@ -1001,6 +1049,37 @@ public final class PlaybackController {
                 self.endTransitionBackgroundGuard()
             }
         }
+    }
+
+    private func triggerOnlineTrackEndedOnce(expectedGen: UInt64) {
+        guard generation == expectedGen, didTriggerOnlineEndForGeneration != expectedGen else { return }
+        didTriggerOnlineEndForGeneration = expectedGen
+        // Acquire background guard synchronously before leaving the EOF callback
+        // to eliminate the iOS background suspension window at track end.
+        beginTransitionBackgroundGuard(name: "ReChordEOFTransition")
+        handleOnlineTrackEnded()
+    }
+
+    private func applyOnlineForwardPlaybackEndTimeIfNeeded(for item: AVPlayerItem, expectedGen: UInt64) {
+        guard generation == expectedGen, item.status == .readyToPlay, let stream = activeStreamInfo else { return }
+        let itemDur = CMTimeGetSeconds(item.duration)
+        guard let clampedEnd = Self.correctedForwardEndTimeSeconds(
+            knownDurationSeconds: durationSeconds,
+            itemDurationSeconds: itemDur,
+            isHLS: stream.isHLS,
+            isLossless: stream.isLosslessStream
+        ) else {
+            return
+        }
+        if let existing = onlineClampedEndSeconds, abs(existing - clampedEnd) < 0.05 {
+            return
+        }
+        onlineClampedEndSeconds = clampedEnd
+        item.forwardPlaybackEndTime = CMTime(seconds: clampedEnd, preferredTimescale: 1000)
+        AppLog.log(
+            "Playback",
+            String(format: "Clamped inflated AVPlayerItem duration (item=%.1fs known=%.1fs -> forwardEnd=%.1fs)", itemDur, durationSeconds, clampedEnd)
+        )
     }
 
     func handleOnlineTrackEnded() {
@@ -1157,6 +1236,8 @@ public final class PlaybackController {
     private func clearOnlineObservers() {
         onlineStatusObs?.invalidate()
         onlineStatusObs = nil
+        onlineDurationObs?.invalidate()
+        onlineDurationObs = nil
         onlineRateObs?.invalidate()
         onlineRateObs = nil
         if let observer = onlineFailObserver {
@@ -1193,10 +1274,13 @@ public final class PlaybackController {
             case .failed: statusName = "failed"
             @unknown default: statusName = "other"
             }
-            AppLog.log("Playback", "item.status=\(statusName)")
+            let itemDur = CMTimeGetSeconds(item.duration)
+            let durLabel = (itemDur.isFinite && itemDur > 0) ? String(format: "%.1fs", itemDur) : "-"
+            AppLog.log("Playback", "item.status=\(statusName) itemDur=\(durLabel)")
             if item.status == .readyToPlay {
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == expectedGen else { return }
+                    self.applyOnlineForwardPlaybackEndTimeIfNeeded(for: item, expectedGen: expectedGen)
                     self.refreshAudioSnapshot()
                 }
                 return
@@ -1206,6 +1290,16 @@ public final class PlaybackController {
             AppLog.log("Playback", "item failed: \(message)")
             Task { @MainActor [weak self] in
                 self?.handleOnlineFailure(message, expectedGen: expectedGen)
+            }
+        }
+
+        // 1b) Clamp inflated CoreMedia DASH fMP4 durations (e.g. 2x duration bug on itag=140)
+        // as soon as item.duration resolves so AVPlayer fires AVPlayerItemDidPlayToEndTime at real EOF.
+        onlineDurationObs = item.observe(\.duration, options: [.initial, .new]) { [weak self] item, _ in
+            let dur = CMTimeGetSeconds(item.duration)
+            guard dur.isFinite, dur > 0 else { return }
+            Task { @MainActor [weak self] in
+                self?.applyOnlineForwardPlaybackEndTimeIfNeeded(for: item, expectedGen: expectedGen)
             }
         }
 
@@ -1304,6 +1398,7 @@ public final class PlaybackController {
 
     private func teardownOnlinePlayer() {
         clearOnlineObservers()
+        onlineClampedEndSeconds = nil
         onlineResourceLoader?.invalidate()
         onlineResourceLoader = nil
         if let observer = onlineEndObserver {
@@ -1631,6 +1726,21 @@ public final class PlaybackController {
                     } else {
                         let elapsed = self.computeElapsedSeconds()
                         self.currentTimeSeconds = self.durationSeconds > 0 ? min(self.durationSeconds, elapsed) : elapsed
+                        if Self.shouldTriggerClampedOnlineEOF(
+                            elapsedSeconds: elapsed,
+                            clampedEndSeconds: self.onlineClampedEndSeconds,
+                            isPlaying: self.isPlaying,
+                            hasPendingSeek: false,
+                            isWaitingForBuffer: self.onlinePlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                        ) {
+                            let expectedGen = self.generation
+                            AppLog.log(
+                                "Playback",
+                                String(format: "Clamped EOF fallback triggered at elapsed=%.1fs (forwardEnd=%.1fs)", elapsed, self.onlineClampedEndSeconds ?? 0)
+                            )
+                            self.onlinePlayer.pause()
+                            self.triggerOnlineTrackEndedOnce(expectedGen: expectedGen)
+                        }
                     }
                 } else {
                     self.currentTimeSeconds = min(self.durationSeconds, self.computeElapsedSeconds())
