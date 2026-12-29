@@ -21,8 +21,9 @@ public final class DownloadStore {
 
     /// Minimum free storage headroom required before starting a new download (250 MB).
     public static let minimumFreeDiskSpaceBytes: Int64 = 250 * 1024 * 1024
-    private static let maxArtworkDimension: CGFloat = 1000
-    private static let artworkJPEGQuality: CGFloat = 0.82
+    public static let minimumCrispArtworkDimension: CGFloat = 600
+    private static let maxArtworkDimension: CGFloat = 1200
+    private static let artworkJPEGQuality: CGFloat = 0.90
 
     public private(set) var records: [DownloadedTrackRecord] = []
 
@@ -269,15 +270,19 @@ public final class DownloadStore {
         return "\(hex).jpg"
     }
 
-    /// Stores cover art deduplicated by URL hash and downscaled/compressed to <= 1000px JPEG.
+    /// Stores cover art deduplicated by URL hash and downscaled/compressed to <= 1200px JPEG.
     /// Returns the stored filename relative to `artworkDirectory`.
     @discardableResult
-    public func saveDeduplicatedArtwork(data: Data, sourceURLString: String) -> String? {
+    public func saveDeduplicatedArtwork(
+        data: Data,
+        sourceURLString: String,
+        overwrite: Bool = false
+    ) -> String? {
         let trimmed = sourceURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !data.isEmpty else { return nil }
         let fileName = Self.artworkFileName(forURLString: trimmed)
         let targetURL = artworkDirectory.appendingPathComponent(fileName, isDirectory: false)
-        if FileManager.default.fileExists(atPath: targetURL.path) {
+        if !overwrite && FileManager.default.fileExists(atPath: targetURL.path) {
             return fileName
         }
 
@@ -291,10 +296,27 @@ public final class DownloadStore {
 
         do {
             try outputData.write(to: targetURL, options: [.atomic])
+            artworkMemoryCache.removeValue(forKey: fileName)
             return fileName
         } catch {
             return nil
         }
+    }
+
+    /// Returns the longest pixel dimension of the saved artwork image for `record`, or `nil` if missing/unreadable.
+    public func artworkPixelDimension(for record: DownloadedTrackRecord) -> CGFloat? {
+        guard let image = artworkImage(for: record) else { return nil }
+        return max(image.size.width * image.scale, image.size.height * image.scale)
+    }
+
+    /// Updates a record's stored artwork filename (used when upgrading previously saved low-res thumbnails to HD).
+    public func updateArtworkFileName(_ fileName: String, forVideoId videoId: String) {
+        guard let idx = records.firstIndex(where: { $0.videoId == videoId }) else { return }
+        guard records[idx].artworkFileName != fileName else { return }
+        records[idx].artworkFileName = fileName
+        syncMirror()
+        persistIndex()
+        garbageCollectOrphanArtwork()
     }
 
     public func artworkImage(for record: DownloadedTrackRecord) -> UIImage? {

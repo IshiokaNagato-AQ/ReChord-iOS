@@ -20,6 +20,36 @@ public enum ArtworkURLResolver {
         resolvedURL(from: url, tier: .hero)
     }
 
+    /// Ordered, deduplicated artwork fetch candidates from highest resolution down to the original URL.
+    /// Ensures YouTube thumbnails without a 1280px `maxresdefault.jpg` fall back to `sddefault.jpg` / `hqdefault.jpg`
+    /// instead of failing or sticking with tiny `60px`/`120px` search thumbnails.
+    public static func downloadCandidateURLs(from url: URL) -> [URL] {
+        var candidates: [URL] = []
+        func appendUnique(_ candidate: URL) {
+            if !candidates.contains(candidate) {
+                candidates.append(candidate)
+            }
+        }
+
+        appendUnique(resolvedURL(from: url, tier: .hero))
+
+        if let host = url.host?.lowercased(), host == "i.ytimg.com" || host == "img.youtube.com" {
+            let raw = url.absoluteString
+            let baseWithoutQuery = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+            for suffix in ["/maxresdefault.jpg", "/hqdefault.jpg", "/mqdefault.jpg", "/sddefault.jpg", "/default.jpg"] {
+                if baseWithoutQuery.hasSuffix(suffix),
+                   let sd = URL(string: baseWithoutQuery.replacingOccurrences(of: suffix, with: "/sddefault.jpg")) {
+                    appendUnique(sd)
+                    break
+                }
+            }
+        }
+
+        appendUnique(resolvedURL(from: url, tier: .card))
+        appendUnique(url)
+        return candidates
+    }
+
     public static func resolvedURL(from url: URL, tier: ArtworkResolutionTier) -> URL {
         guard let host = url.host?.lowercased() else { return url }
         let raw = url.absoluteString

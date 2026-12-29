@@ -2,6 +2,7 @@
 // See LICENSE and NOTICE for full license text and upstream credits.
 
 import Foundation
+import UIKit
 import XCTest
 @testable import ReChord
 
@@ -691,5 +692,303 @@ final class DownloadsAndBrandingTests: XCTestCase {
         XCTAssertEqual(req1.receivedData, payload)
         XCTAssertEqual(req2.receivedData, payload.subdata(in: 128..<(128 + 1024)))
         XCTAssertEqual(networkFetches, 1, "Overlapping in-flight request must coalesce and serve from cache without a 2nd HTTP fetch")
+    }
+
+    // MARK: - 9. HD Artwork Upgrade, Fallback & Auto-Refresh
+
+    private func makeSolidPNGData(dimension: Int) -> Data {
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: dimension, height: dimension), format: format)
+        let img = renderer.image { ctx in
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: dimension, height: dimension))
+        }
+        return img.pngData() ?? Data()
+    }
+
+    func testArtworkDownloadCandidatesUpgradeGoogleAndYouTubeURLsWithFallbacks() {
+        let ytm = URL(string: "https://lh3.googleusercontent.com/coverABC=w544-h544-l90-rj")!
+        let ytmCandidates = ArtworkURLResolver.downloadCandidateURLs(from: ytm).map(\.absoluteString)
+        XCTAssertEqual(ytmCandidates.first, "https://lh3.googleusercontent.com/coverABC=s0")
+        XCTAssertTrue(ytmCandidates.contains("https://lh3.googleusercontent.com/coverABC=w544-h544-l90-rj"))
+
+        let ytImg = URL(string: "https://i.ytimg.com/vi/UGfUaFjNNL4/hqdefault.jpg?sqp=abc")!
+        let ytCandidates = ArtworkURLResolver.downloadCandidateURLs(from: ytImg).map(\.absoluteString)
+        XCTAssertEqual(ytCandidates[0], "https://i.ytimg.com/vi/UGfUaFjNNL4/maxresdefault.jpg")
+        XCTAssertEqual(ytCandidates[1], "https://i.ytimg.com/vi/UGfUaFjNNL4/sddefault.jpg")
+        XCTAssertEqual(ytCandidates[2], "https://i.ytimg.com/vi/UGfUaFjNNL4/hqdefault.jpg")
+    }
+
+    @MainActor
+    func testUpgradeLowResDownloadedArtworkReplacesBlurryThumbnailWithHD() async throws {
+        let store = DownloadStore(downloadsDirectory: downloadsDir, metadataDirectory: metadataDir)
+        let cache = AudioDiskCache(directory: cacheDir, userDefaults: defaults)
+        let prefs = DownloadPreferencesStore(defaults: defaults)
+
+        let audioFile = downloadsDir.appendingPathComponent("Artist - Song.m4a")
+        try makeValidMP4Payload(length: 1024).write(to: audioFile)
+
+        // Simulate a legacy blurry 120x120 thumbnail saved previously.
+        let blurryURL = "https://lh3.googleusercontent.com/testcover=w120-h120-l90-rj"
+        let blurryArt = store.saveDeduplicatedArtwork(data: makeSolidPNGData(dimension: 120), sourceURLString: blurryURL)
+        let record = DownloadedTrackRecord(
+            id: "blurry1",
+            videoId: "blurry1",
+            track: makeTrack(videoId: "blurry1", title: "Song", artist: "Artist", artworkURL: blurryURL),
+            fileName: audioFile.lastPathComponent,
+            mimeType: "audio/mp4",
+            fileSizeBytes: 1024,
+            artworkFileName: blurryArt
+        )
+        store.addOrReplaceRecord(record)
+        XCTAssertEqual(store.artworkPixelDimension(for: record), 120)
+
+        let requestedURLsLock = NSLock()
+        var requestedURLs: [String] = []
+        let hdData = makeSolidPNGData(dimension: 900)
+        let manager = DownloadManager(
+            store: store,
+            diskCache: cache,
+            preferences: prefs,
+            userDefaults: defaults,
+            urlSession: makeMockSession(),
+            networkSnapshotProvider: { NetworkPathSnapshot(isConnected: true, isExpensive: false, isConstrained: false) },
+            artworkFetcher: { url in
+                requestedURLsLock.lock()
+                requestedURLs.append(url.absoluteString)
+                requestedURLsLock.unlock()
+                return hdData
+            },
+            lyricsPrefetcher: { _ in }
+        )
+
+        manager.upgradeLowResArtworkIfNeeded()
+        await manager.waitForArtworkUpgradeForTesting()
+
+        let updatedRecord = try XCTUnwrap(store.record(forVideoId: "blurry1"))
+        XCTAssertEqual(store.artworkPixelDimension(for: updatedRecord), 900, "Blurry 120px artwork must upgrade to crisp 900px HD")
+        requestedURLsLock.lock()
+        let firstRequested = requestedURLs.first
+        requestedURLsLock.unlock()
+        XCTAssertEqual(firstRequested, "https://lh3.googleusercontent.com/testcover=s0")
+    }
+
+    // MARK: - 10. Repeat Persistence & Offline Downloaded Playlist Looping
+
+    @MainActor
+    func testRepeatModePersistsAndOfflinePlaylistLoopsWithoutHittingRadio() async throws {
+        let store = DownloadStore(downloadsDirectory: downloadsDir, metadataDirectory: metadataDir)
+        let cache = AudioDiskCache(directory: cacheDir, userDefaults: defaults)
+        let library = LibraryStore()
+
+        let file1 = downloadsDir.appendingPathComponent("A - Track 1.m4a")
+        let file2 = downloadsDir.appendingPathComponent("B - Track 2.m4a")
+        try makeValidMP4Payload(length: 1024).write(to: file1)
+        try makeValidMP4Payload(length: 1024).write(to: file2)
+
+        let t1 = makeTrack(videoId: "dl1", title: "Track 1", artist: "A")
+        let t2 = makeTrack(videoId: "dl2", title: "Track 2", artist: "B")
+        store.addOrReplaceRecord(DownloadedTrackRecord(id: "dl1", videoId: "dl1", track: t1, fileName: file1.lastPathComponent, mimeType: "audio/mp4", fileSizeBytes: 1024))
+        store.addOrReplaceRecord(DownloadedTrackRecord(id: "dl2", videoId: "dl2", track: t2, fileName: file2.lastPathComponent, mimeType: "audio/mp4", fileSizeBytes: 1024))
+
+        let radioCallsLock = NSLock()
+        var radioCalls = 0
+        let offlineSnapshot = NetworkPathSnapshot(isConnected: false, isExpensive: false, isConstrained: false)
+
+        let controller1 = PlaybackController(
+            libraryStore: library,
+            userDefaults: defaults,
+            downloadStore: store,
+            audioDiskCache: cache,
+            radioFetcher: { _, _, _ in
+                radioCallsLock.lock()
+                radioCalls += 1
+                radioCallsLock.unlock()
+                throw URLError(.notConnectedToInternet)
+            },
+            networkPathSnapshotProvider: { offlineSnapshot },
+            radioRetryDelayNanoseconds: 0
+        )
+        defer { controller1.stop() }
+
+        XCTAssertEqual(controller1.queue.repeatMode, .off)
+        controller1.cycleRepeatMode()
+        XCTAssertEqual(controller1.queue.repeatMode, .all)
+
+        // Relaunching PlaybackController must preserve Repeat All across app restarts!
+        let controller2 = PlaybackController(
+            libraryStore: library,
+            userDefaults: defaults,
+            downloadStore: store,
+            audioDiskCache: cache,
+            radioFetcher: { _, _, _ in
+                radioCallsLock.lock()
+                radioCalls += 1
+                radioCallsLock.unlock()
+                throw URLError(.notConnectedToInternet)
+            },
+            networkPathSnapshotProvider: { offlineSnapshot },
+            radioRetryDelayNanoseconds: 0
+        )
+        defer { controller2.stop() }
+        XCTAssertEqual(controller2.queue.repeatMode, .all, "Repeat mode must persist across app relaunch")
+
+        controller2.playInOrder(tracks: [t1, t2], startingAt: 1)
+        XCTAssertEqual(controller2.currentTrack?.youtubeVideoId, "dl2")
+
+        // Repeat All EOF wraps back to Track 1 offline.
+        controller2.handleOnlineTrackEnded()
+        XCTAssertEqual(controller2.currentTrack?.youtubeVideoId, "dl1")
+
+        // Repeat All manual Next from last track wraps back to Track 1 offline.
+        controller2.playTrackAtQueueIndex(1)
+        controller2.nextTrack()
+        XCTAssertEqual(controller2.currentTrack?.youtubeVideoId, "dl1")
+
+        // Repeat One: EOF replays Track 2; manual Next on last track wraps to Track 1 instead of dead-ending.
+        controller2.cycleRepeatMode()
+        XCTAssertEqual(controller2.queue.repeatMode, .one)
+        controller2.playTrackAtQueueIndex(1)
+        controller2.handleOnlineTrackEnded()
+        XCTAssertEqual(controller2.currentTrack?.youtubeVideoId, "dl2")
+        controller2.nextTrack()
+        XCTAssertEqual(controller2.currentTrack?.youtubeVideoId, "dl1")
+
+        // Repeat Off while offline: EOF stops cleanly and never hammers YT-Radio.
+        controller2.cycleRepeatMode()
+        XCTAssertEqual(controller2.queue.repeatMode, .off)
+        controller2.playTrackAtQueueIndex(1)
+        controller2.handleOnlineTrackEnded()
+        XCTAssertFalse(controller2.isPlaying)
+
+        radioCallsLock.lock()
+        let finalRadioCalls = radioCalls
+        radioCallsLock.unlock()
+        XCTAssertEqual(finalRadioCalls, 0, "Offline playback must never fire YouTube Radio requests")
+    }
+
+    // MARK: - 11. Download Chunk Retry on Transient Network Error
+
+    @MainActor
+    func testDownloadManagerRetriesTransientChunkFailureAndSucceeds() async throws {
+        let store = DownloadStore(downloadsDirectory: downloadsDir, metadataDirectory: metadataDir)
+        let cache = AudioDiskCache(directory: cacheDir, userDefaults: defaults)
+        let prefs = DownloadPreferencesStore(defaults: defaults)
+        prefs.quality = .standardAAC
+
+        let payload = makeValidMP4Payload(length: 4096, fillByte: 0x3C)
+        let attemptsLock = NSLock()
+        var attempts = 0
+        DownloadMockURLProtocol.handler = { req in
+            attemptsLock.lock()
+            attempts += 1
+            let current = attempts
+            attemptsLock.unlock()
+            if current == 1 {
+                let errResp = HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (errResp, Data())
+            }
+            let okResp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 206,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Range": "bytes 0-\(payload.count - 1)/\(payload.count)",
+                    "Content-Length": "\(payload.count)",
+                ]
+            )!
+            return (okResp, payload)
+        }
+
+        let manager = DownloadManager(
+            store: store,
+            diskCache: cache,
+            preferences: prefs,
+            userDefaults: defaults,
+            urlSession: makeMockSession(),
+            youtubeResolver: { videoId, _ in
+                ResolvedAudioStream(
+                    url: URL(string: "https://media.example.com/retry.m4a?itag=140&clen=\(payload.count)")!,
+                    headers: [:],
+                    mimeType: "audio/mp4",
+                    bitrateKbps: 128,
+                    sampleRateHz: 44_100,
+                    clientName: "VISIONOS",
+                    isHLS: false,
+                    durationSeconds: 180
+                )
+            },
+            networkSnapshotProvider: { NetworkPathSnapshot(isConnected: true, isExpensive: false, isConstrained: false) },
+            artworkFetcher: { _ in nil },
+            lyricsPrefetcher: { _ in }
+        )
+
+        manager.enqueue(makeTrack(videoId: "retry503", title: "Resilient Song", artist: "Artist"))
+        await manager.waitUntilIdleForTesting()
+
+        XCTAssertTrue(store.isDownloaded(videoId: "retry503"), "Transient HTTP 503 on a chunk must retry and complete download")
+        attemptsLock.lock()
+        let totalAttempts = attempts
+        attemptsLock.unlock()
+        XCTAssertEqual(totalAttempts, 2)
+    }
+
+    // MARK: - 12. Cache Metadata Preservation & Pending-Delete Filtering
+
+    func testCachePreservesTrackMetadataAndHidesPinnedEntriesMarkedForDeletion() throws {
+        let cache = AudioDiskCache(directory: cacheDir, userDefaults: defaults)
+        let key = try XCTUnwrap(AudioDiskCache.makeKey(videoId: "meta1", itag: 140, totalLength: 512))
+        let meta = AudioCacheStreamMetadata(
+            mimeType: "audio/mp4",
+            bitrateKbps: 128,
+            sampleRateHz: 44_100,
+            durationSeconds: 210,
+            clientName: "VISIONOS",
+            trackTitle: "Stars Align",
+            trackArtist: "HOYO-MiX",
+            trackAlbum: "ZZZ OST",
+            trackArtworkURLString: "https://lh3.googleusercontent.com/art=w544-h544-l90-rj"
+        )
+        XCTAssertTrue(cache.writeSync(
+            key: key,
+            videoId: "meta1",
+            itag: 140,
+            totalLength: 512,
+            range: 0..<512,
+            data: makeValidMP4Payload(length: 512),
+            metadata: meta
+        ))
+
+        let entries = cache.allEntriesSync()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.trackTitle, "Stars Align")
+        XCTAssertEqual(entries.first?.trackArtist, "HOYO-MiX")
+        XCTAssertEqual(entries.first?.trackArtworkURLString, "https://lh3.googleusercontent.com/art=w544-h544-l90-rj")
+
+        // Pin entry (as if playing), then removeAllEntries (as after manual download):
+        // allEntriesSync() must immediately hide the pending-delete entry from Cached Songs UI.
+        cache.pinActiveKeySync(key)
+        cache.removeAllEntriesSync(forVideoId: "meta1")
+        XCTAssertTrue(cache.allEntriesSync().isEmpty, "Pinned entries marked for deletion must not linger in Cached Songs UI")
+
+        // Once unpinned, the deferred deletion completes cleanly.
+        cache.unpinActiveKeySync(key)
+        XCTAssertNil(cache.entrySync(forKey: key))
+    }
+
+    // MARK: - 13. Offline Spotify Shelf Guard
+
+    @MainActor
+    func testSpotifyFrontScreenStoreSkipsRefreshWhenOffline() async {
+        let source = Always429SpotifySource()
+        let store = SpotifyFrontScreenStore(
+            dataSource: source,
+            defaults: defaults,
+            networkSnapshotProvider: { NetworkPathSnapshot(isConnected: false, isExpensive: false, isConstrained: false) }
+        )
+
+        await store.loadAllIfNeeded(isConnected: true)
+        XCTAssertEqual(source.topCalls, 0, "Offline cold launches must not kick off Spotify WebView token harvests")
     }
 }

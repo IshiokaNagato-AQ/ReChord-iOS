@@ -120,6 +120,8 @@ public final class PlaybackController {
     @ObservationIgnored private nonisolated(unsafe) var mediaServicesResetObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
 
+    public static let repeatModeDefaultsKey = "rechord.queue.repeatMode"
+
     public init(
         libraryStore: LibraryStore,
         youtubeClient: YouTubeMusicClient = .shared,
@@ -139,6 +141,10 @@ public final class PlaybackController {
         self.userDefaults = userDefaults
         self.downloadStore = downloadStore
         self.audioDiskCache = audioDiskCache
+        if let savedRepeatRaw = userDefaults.string(forKey: Self.repeatModeDefaultsKey),
+           let savedRepeat = RepeatMode(rawValue: savedRepeatRaw) {
+            self.queue.repeatMode = savedRepeat
+        }
         let resolvedUrlCache = streamUrlCache
             ?? ((streamResolver == nil && losslessResolver == nil) ? StreamUrlCache.shared : StreamUrlCache())
         self.streamUrlCache = resolvedUrlCache
@@ -388,6 +394,7 @@ public final class PlaybackController {
             AppLog.log("YT-Radio", "AutoPlay=false mode=\(currentAutoplayModeSetting) count=0", level: .info)
             return
         }
+        guard !networkPathSnapshotProvider().isOffline else { return }
         let expectedGen = generation
         let mode = currentAutoplayModeSetting
         seedUpcomingRadioInBackground(from: track, mode: mode, expectedGen: expectedGen)
@@ -404,6 +411,7 @@ public final class PlaybackController {
             AppLog.log("YT-Radio", "AutoPlay toggled OFF; removed \(removed) auto-added tracks", level: .info)
             return
         }
+        guard !networkPathSnapshotProvider().isOffline else { return }
         guard let current = currentTrack, current.youtubeVideoId != nil else { return }
         guard queue.upNextTracks.isEmpty else { return }
         let expectedGen = generation
@@ -417,6 +425,7 @@ public final class PlaybackController {
         radioFetchTask?.cancel()
         radioFetchTask = nil
         let normalized = mode.lowercased() == "discovery" ? "discovery" : "familiar"
+        guard !networkPathSnapshotProvider().isOffline else { return }
         guard isAutoplayEnabledSetting, let current = currentTrack, current.youtubeVideoId != nil else { return }
         let removed = removeUpcomingAutoAddedTracks()
         guard removed > 0 || queue.upNextTracks.isEmpty else { return }
@@ -512,7 +521,22 @@ public final class PlaybackController {
             startCurrentTrack(seekSeconds: 0)
             return
         }
+        // In Repeat One mode, manually pressing Next on the last track wraps to the start of the
+        // playlist (or restarts a single track) instead of dead-ending or triggering online radio.
+        if queue.repeatMode == .one, !queue.activeTracks.isEmpty {
+            queue.select(index: 0)
+            startCurrentTrack(seekSeconds: 0)
+            return
+        }
         if isAutoplayEnabledSetting, let seedTrack = currentTrack, seedTrack.youtubeVideoId != nil {
+            if networkPathSnapshotProvider().isOffline {
+                // Never hammer YouTube Radio while offline; loop multi-track offline playlists smoothly.
+                if queue.activeTracks.count > 1 {
+                    queue.select(index: 0)
+                    startCurrentTrack(seekSeconds: 0)
+                }
+                return
+            }
             seedAndAdvanceAutoplay(from: seedTrack, reason: "Next", stopOnEmpty: true)
             return
         }
@@ -594,6 +618,8 @@ public final class PlaybackController {
 
     public func cycleRepeatMode() {
         queue.repeatMode = queue.repeatMode.next
+        userDefaults.set(queue.repeatMode.rawValue, forKey: Self.repeatModeDefaultsKey)
+        AppLog.log("Playback", "Repeat mode -> \(queue.repeatMode.rawValue)")
         invalidatePreloadedLocalNext()
     }
 
@@ -982,6 +1008,7 @@ public final class PlaybackController {
                     let loader = OnlineStreamResourceLoader(
                         stream: stream,
                         videoId: videoId,
+                        track: track,
                         diskCache: self.audioDiskCache,
                         onReResolve: {
                             urlCacheForReResolve.removeAll(forVideoId: videoId)
@@ -1116,8 +1143,12 @@ public final class PlaybackController {
 
         // If Up Next is empty at EOF and AutoPlay is enabled, seed radio from the finished track (`B1.5`).
         if isAutoplayEnabledSetting, let finishedTrack = currentTrack, finishedTrack.youtubeVideoId != nil {
-            seedAndAdvanceAutoplay(from: finishedTrack, reason: "EOF", stopOnEmpty: false)
-            return
+            if networkPathSnapshotProvider().isOffline {
+                AppLog.log("YT-Radio", "Skipping EOF AutoPlay radio fetch while offline", level: .debug)
+            } else {
+                seedAndAdvanceAutoplay(from: finishedTrack, reason: "EOF", stopOnEmpty: false)
+                return
+            }
         }
 
         isPlaying = false
@@ -1427,28 +1458,43 @@ public final class PlaybackController {
     }
 
     private func fetchRemoteArtworkIfNeeded(for track: Track, expectedGen: UInt64) {
+        let isOffline = networkPathSnapshotProvider().isOffline
         if let videoId = track.youtubeVideoId,
-           let localArt = downloadStore.artworkImage(forVideoId: videoId),
-           let url = track.remoteArtworkURL {
-            remoteArtworkCache.setObject(localArt, forKey: url as NSURL)
+           let localArt = downloadStore.artworkImage(forVideoId: videoId) {
+            let maxPx = max(localArt.size.width * localArt.scale, localArt.size.height * localArt.scale)
+            // Use saved downloaded artwork immediately if offline or already crisp HD (>= 600px).
+            if isOffline || maxPx >= 600 || track.remoteArtworkURL == nil {
+                if let url = track.remoteArtworkURL {
+                    remoteArtworkCache.setObject(localArt, forKey: url as NSURL)
+                }
+                updateNowPlayingInfo()
+                return
+            }
+        }
+        guard !isOffline, let url = track.remoteArtworkURL else {
             updateNowPlayingInfo()
             return
         }
-        guard let url = track.remoteArtworkURL else { return }
         let key = url as NSURL
         if remoteArtworkCache.object(forKey: key) != nil {
             updateNowPlayingInfo()
             return
         }
+        let candidates = ArtworkURLResolver.downloadCandidateURLs(from: url)
         let session = remoteArtworkSession
         Task { [weak self] in
             guard let self else { return }
-            if let (data, _) = try? await session.data(from: url),
-               let image = UIImage(data: data) {
-                let cost = data.count
-                self.remoteArtworkCache.setObject(image, forKey: key, cost: cost)
-                if self.generation == expectedGen {
-                    self.updateNowPlayingInfo()
+            for candidateURL in candidates {
+                if let (data, resp) = try? await session.data(from: candidateURL),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let image = UIImage(data: data) {
+                    let cost = data.count
+                    self.remoteArtworkCache.setObject(image, forKey: key, cost: cost)
+                    if self.generation == expectedGen {
+                        self.updateNowPlayingInfo()
+                    }
+                    return
                 }
             }
         }
@@ -1988,6 +2034,9 @@ public final class PlaybackController {
         } else if let remoteURL = track.remoteArtworkURL,
                   let remoteImage = remoteArtworkCache.object(forKey: remoteURL as NSURL) {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: remoteImage.size) { _ in remoteImage }
+        } else if let videoId = track.youtubeVideoId,
+                  let downloadedImage = downloadStore.artworkImage(forVideoId: videoId) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: downloadedImage.size) { _ in downloadedImage }
         }
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info

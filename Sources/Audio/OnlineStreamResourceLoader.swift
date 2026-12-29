@@ -139,6 +139,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     private var stream: ResolvedAudioStream
     private var isSyntheticCacheOnlyStream: Bool
     private let videoId: String?
+    private let trackInfo: Track?
     private let diskCache: AudioDiskCache?
     private let onReResolve: (@Sendable () async throws -> ResolvedAudioStream)?
     private let delegateQueue = DispatchQueue(label: "com.rechord.audio.resourceloader", qos: .userInitiated)
@@ -189,6 +190,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     init(
         stream: ResolvedAudioStream,
         videoId: String? = nil,
+        track: Track? = nil,
         diskCache: AudioDiskCache? = nil,
         onReResolve: (@Sendable () async throws -> ResolvedAudioStream)? = nil,
         sessionConfiguration: URLSessionConfiguration? = nil
@@ -196,6 +198,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         self.stream = stream
         self.isSyntheticCacheOnlyStream = (stream.url.host?.lowercased() == Self.cachedOnlySyntheticHost)
         self.videoId = videoId
+        self.trackInfo = track
         self.diskCache = diskCache
         self.onReResolve = onReResolve
         self.knownContentLength = Self.parseClen(from: stream.url)
@@ -458,7 +461,11 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             durationSeconds: stream.durationSeconds,
             clientName: stream.clientName,
             bitDepth: stream.bitDepth,
-            losslessOrigin: stream.losslessOrigin
+            losslessOrigin: stream.losslessOrigin,
+            trackTitle: trackInfo?.title,
+            trackArtist: trackInfo?.artist,
+            trackAlbum: trackInfo?.album,
+            trackArtworkURLString: trackInfo?.artworkURLString
         )
     }
 
@@ -557,15 +564,17 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
 
         let start = state.nextOffset
-        let maxChunkEnd = start + state.chunkSize - 1
+        // Align chunk fetch boundaries to fixed `chunkSize` blocks so shifted AVPlayer startup probes
+        // (e.g. offset 4096..EOF) share the exact same [0, chunkSize-1] block as offset 0..EOF and coalesce cleanly.
+        let alignedBlockEnd = ((start / state.chunkSize) + 1) * state.chunkSize - 1
         let end: Int64
         if let targetEnd = state.targetEnd {
             let clampedTarget = knownContentLength.map { min(targetEnd, $0 - 1) } ?? targetEnd
-            end = min(maxChunkEnd, clampedTarget)
+            end = min(alignedBlockEnd, clampedTarget)
         } else if let known = knownContentLength, known > 0 {
-            end = min(maxChunkEnd, known - 1)
+            end = min(alignedBlockEnd, known - 1)
         } else {
-            end = maxChunkEnd
+            end = alignedBlockEnd
         }
 
         guard end >= start else {
@@ -576,6 +585,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         let requestedChunkBytes = end - start + 1
 
         // B8.3: Cache-first read-through — serve directly from disk if this byte range is fully cached.
+        var missedCache = false
         if let diskCache,
            let videoId, !videoId.isEmpty,
            let cacheKey = activeCacheKey(),
@@ -624,11 +634,7 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                 finish(state, error: nil)
                 return
             } else {
-                AppLog.log(
-                    "Cache",
-                    "Cache miss videoId=\(videoId) itag=\(currentItag) bytes=\(requestedChunkBytes)",
-                    level: .info
-                )
+                missedCache = true
             }
         }
 
@@ -643,9 +649,9 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
 
-        // Coalesce duplicate in-flight byte ranges: if another active chunk task is already fetching a range
-        // that covers `[start, end]` and disk caching is active, wait for it to finish and flush to cache
-        // so overlapping AVPlayer startup probes turn into instant disk cache hits instead of duplicate 1 MB fetches.
+        // Coalesce duplicate or overlapping in-flight byte ranges: if another active chunk task is already
+        // fetching bytes starting at or before `start`, wait for it to finish and flush to cache so shifted
+        // AVPlayer startup probes turn into instant disk cache hits instead of duplicate 1 MB fetches.
         if diskCache != nil,
            let total = knownContentLength, total > 0,
            !isSyntheticCacheOnlyStream,
@@ -653,10 +659,18 @@ final class OnlineStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
                leader.loadingRequest.identity != state.loadingRequest.identity
                    && leader.activeRangeEnd >= leader.activeRangeStart
                    && leader.activeRangeStart <= start
-                   && leader.activeRangeEnd >= end
+                   && leader.activeRangeEnd >= start
            }) {
             waitersByInflightTaskID[leaderTaskID, default: []].append(state)
             return
+        }
+
+        if missedCache, let videoId, !videoId.isEmpty {
+            AppLog.log(
+                "Cache",
+                "Cache miss videoId=\(videoId) itag=\(currentItag) bytes=\(requestedChunkBytes)",
+                level: .info
+            )
         }
 
         let rangeHeader = "bytes=\(start)-\(end)"

@@ -302,6 +302,7 @@ struct NowPlayingView: View {
         .task(id: playback.currentTrack?.id) {
             isScrubbing = false
             scrubValue = 0
+            DownloadManager.shared.upgradeLowResArtworkIfNeeded()
             await updatePalette(for: playback.currentTrack)
             await activeLyricsService.load(for: playback.currentTrack)
         }
@@ -505,14 +506,34 @@ struct NowPlayingView: View {
         }
     }
 
+    /// Resolves crisp hero artwork: uses local downloaded cover art when crisp (>= 600px) or offline,
+    /// and prefers the high-res remote hero URL when online if an older download saved a blurry thumbnail.
+    private func resolvedHeroArtwork(for track: Track) -> (image: UIImage?, remoteURL: URL?) {
+        if let localLib = libraryStore.artworkImage(for: track.artworkFileName) {
+            return (localLib, track.remoteArtworkURL)
+        }
+        if let videoId = track.youtubeVideoId,
+           let downloadedArt = DownloadStore.shared.artworkImage(forVideoId: videoId) {
+            let maxPx = max(downloadedArt.size.width * downloadedArt.scale, downloadedArt.size.height * downloadedArt.scale)
+            let isOffline = NetworkPathMonitor.shared.snapshot.isOffline
+            if isOffline || maxPx >= DownloadStore.minimumCrispArtworkDimension || track.remoteArtworkURL == nil {
+                return (downloadedArt, track.remoteArtworkURL)
+            }
+            // Online with a blurry legacy downloaded thumbnail: render HD remote hero while background upgrade saves HD to disk.
+            return (nil, track.remoteArtworkURL)
+        }
+        return (nil, track.remoteArtworkURL)
+    }
+
     private func portraitArtwork(track: Track, width: CGFloat, height: CGFloat) -> some View {
         let pausedScale: CGFloat = (!playback.isPlaying && !disableMotion) ? (isFramedArtwork ? 0.88 : 0.96) : 1.0
+        let heroArt = resolvedHeroArtwork(for: track)
 
         return Group {
             if isFramedArtwork {
                 ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName) ?? track.youtubeVideoId.flatMap { DownloadStore.shared.artworkImage(forVideoId: $0) },
-                    remoteURL: track.remoteArtworkURL,
+                    image: heroArt.image,
+                    remoteURL: heroArt.remoteURL,
                     cornerRadius: 8,
                     resolution: .hero
                 )
@@ -524,8 +545,8 @@ struct NowPlayingView: View {
                 .frame(minWidth: width, maxWidth: width, minHeight: height, alignment: .center)
             } else {
                 ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName) ?? track.youtubeVideoId.flatMap { DownloadStore.shared.artworkImage(forVideoId: $0) },
-                    remoteURL: track.remoteArtworkURL,
+                    image: heroArt.image,
+                    remoteURL: heroArt.remoteURL,
                     cornerRadius: 0,
                     resolution: .hero
                 )
@@ -556,13 +577,14 @@ struct NowPlayingView: View {
 
     private func landscapePlayerLayout(track: Track, size: CGSize) -> some View {
         let leftWidth = size.width * 0.46
+        let heroArt = resolvedHeroArtwork(for: track)
 
         return HStack(spacing: 0) {
             // Left column: artwork dissolving into right mesh + bottom 3-button strip
             ZStack(alignment: .bottom) {
                 ArtworkView(
-                    image: libraryStore.artworkImage(for: track.artworkFileName) ?? track.youtubeVideoId.flatMap { DownloadStore.shared.artworkImage(forVideoId: $0) },
-                    remoteURL: track.remoteArtworkURL,
+                    image: heroArt.image,
+                    remoteURL: heroArt.remoteURL,
                     cornerRadius: isFramedArtwork ? 8 : 0,
                     resolution: .hero
                 )
@@ -814,7 +836,26 @@ struct NowPlayingView: View {
     }
 
     private var transportRow: some View {
-        HStack(spacing: 40) {
+        HStack(spacing: 16) {
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                playback.toggleShuffle()
+            } label: {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(playback.queue.isShuffled ? style.accentForeground : style.secondaryForeground.opacity(0.82))
+                    .frame(width: 38, height: 38)
+                    .background(
+                        playback.queue.isShuffled ? style.glassDiscFill : Color.clear,
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(playback.queue.isShuffled ? "Shuffle On" : "Shuffle Off")
+            .accessibilityIdentifier("now_playing_shuffle_button")
+
+            Spacer(minLength: 4)
+
             SkipConveyorButton(isForward: false, tint: style.accentForeground) {
                 playback.previousTrack()
             }
@@ -828,8 +869,43 @@ struct NowPlayingView: View {
             SkipConveyorButton(isForward: true, tint: style.accentForeground) {
                 playback.nextTrack()
             }
+
+            Spacer(minLength: 4)
+
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                playback.cycleRepeatMode()
+            } label: {
+                Image(systemName: playback.queue.repeatMode.systemImage)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(playback.queue.repeatMode != .off ? style.accentForeground : style.secondaryForeground.opacity(0.82))
+                    .frame(width: 38, height: 38)
+                    .background(
+                        playback.queue.repeatMode != .off ? style.glassDiscFill : Color.clear,
+                        in: Circle()
+                    )
+                    .overlay(alignment: .bottom) {
+                        if playback.queue.repeatMode != .off {
+                            Circle()
+                                .fill(style.accentForeground)
+                                .frame(width: 4, height: 4)
+                                .offset(y: -4)
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(repeatButtonAccessibilityLabel)
+            .accessibilityIdentifier("now_playing_repeat_button")
         }
         .padding(.vertical, 2)
+    }
+
+    private var repeatButtonAccessibilityLabel: String {
+        switch playback.queue.repeatMode {
+        case .off: return "Repeat Off"
+        case .all: return "Repeat Playlist"
+        case .one: return "Repeat Song"
+        }
     }
 
     private var artworkSwipeGesture: some Gesture {

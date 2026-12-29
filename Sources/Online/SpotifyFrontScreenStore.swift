@@ -165,15 +165,18 @@ public final class SpotifyFrontScreenStore {
     private let dataSource: any SpotifyShelfDataSource
     private let defaults: UserDefaults
     private let rateLimitCooldownSeconds: TimeInterval
+    private let networkSnapshotProvider: @Sendable () -> NetworkPathSnapshot
 
     public init(
         dataSource: any SpotifyShelfDataSource,
         defaults: UserDefaults = .standard,
-        rateLimitCooldownSeconds: TimeInterval = 60
+        rateLimitCooldownSeconds: TimeInterval = 60,
+        networkSnapshotProvider: @escaping @Sendable () -> NetworkPathSnapshot = { NetworkPathMonitor.shared.snapshot }
     ) {
         self.dataSource = dataSource
         self.defaults = defaults
         self.rateLimitCooldownSeconds = max(1, rateLimitCooldownSeconds)
+        self.networkSnapshotProvider = networkSnapshotProvider
         if let raw = defaults.string(forKey: Self.sourceDefaultsKey),
            let parsed = HomeContentSource(rawValue: raw) {
             self.savedSourceOverride = parsed
@@ -237,6 +240,10 @@ public final class SpotifyFrontScreenStore {
     public func loadAllIfNeeded(isConnected: Bool, force: Bool = false) async {
         guard isConnected else {
             resetSessionCache()
+            return
+        }
+        guard !networkSnapshotProvider().isOffline else {
+            AppLog.log("Spotify-UI", "Skipping Spotify shelf refresh while offline", level: .debug)
             return
         }
 

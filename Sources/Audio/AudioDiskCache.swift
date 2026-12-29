@@ -73,6 +73,10 @@ public struct AudioCacheStreamMetadata: Codable, Equatable, Sendable {
     public let clientName: String?
     public let bitDepth: Int?
     public let losslessOrigin: String?
+    public let trackTitle: String?
+    public let trackArtist: String?
+    public let trackAlbum: String?
+    public let trackArtworkURLString: String?
 
     public init(
         mimeType: String,
@@ -81,7 +85,11 @@ public struct AudioCacheStreamMetadata: Codable, Equatable, Sendable {
         durationSeconds: Double? = nil,
         clientName: String? = nil,
         bitDepth: Int? = nil,
-        losslessOrigin: String? = nil
+        losslessOrigin: String? = nil,
+        trackTitle: String? = nil,
+        trackArtist: String? = nil,
+        trackAlbum: String? = nil,
+        trackArtworkURLString: String? = nil
     ) {
         self.mimeType = mimeType
         self.bitrateKbps = bitrateKbps
@@ -90,6 +98,10 @@ public struct AudioCacheStreamMetadata: Codable, Equatable, Sendable {
         self.clientName = clientName
         self.bitDepth = bitDepth
         self.losslessOrigin = losslessOrigin
+        self.trackTitle = trackTitle
+        self.trackArtist = trackArtist
+        self.trackAlbum = trackAlbum
+        self.trackArtworkURLString = trackArtworkURLString
     }
 }
 
@@ -113,6 +125,10 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
     public let clientName: String?
     public let bitDepth: Int?
     public let losslessOrigin: String?
+    public var trackTitle: String?
+    public var trackArtist: String?
+    public var trackAlbum: String?
+    public var trackArtworkURLString: String?
 
     public var cachedBytes: Int64 {
         ranges.reduce(0) { $0 + $1.length }
@@ -138,7 +154,11 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
         durationSeconds: Double? = nil,
         clientName: String? = nil,
         bitDepth: Int? = nil,
-        losslessOrigin: String? = nil
+        losslessOrigin: String? = nil,
+        trackTitle: String? = nil,
+        trackArtist: String? = nil,
+        trackAlbum: String? = nil,
+        trackArtworkURLString: String? = nil
     ) {
         self.version = version
         self.key = key
@@ -156,6 +176,10 @@ public struct AudioDiskCacheEntryIndex: Codable, Equatable, Sendable {
         self.clientName = clientName
         self.bitDepth = bitDepth
         self.losslessOrigin = losslessOrigin
+        self.trackTitle = trackTitle
+        self.trackArtist = trackArtist
+        self.trackAlbum = trackAlbum
+        self.trackArtworkURLString = trackArtworkURLString
     }
 }
 
@@ -862,6 +886,10 @@ public final class AudioDiskCache: @unchecked Sendable {
             }
             existing.ranges = CachedByteRange.merge(existing.ranges + [newRange])
             existing.lastAccessedAt = now
+            if existing.trackTitle == nil { existing.trackTitle = metadata.trackTitle }
+            if existing.trackArtist == nil { existing.trackArtist = metadata.trackArtist }
+            if existing.trackAlbum == nil { existing.trackAlbum = metadata.trackAlbum }
+            if existing.trackArtworkURLString == nil { existing.trackArtworkURLString = metadata.trackArtworkURLString }
             updatedEntry = existing
         } else {
             updatedEntry = AudioDiskCacheEntryIndex(
@@ -879,7 +907,11 @@ public final class AudioDiskCache: @unchecked Sendable {
                 durationSeconds: metadata.durationSeconds,
                 clientName: metadata.clientName,
                 bitDepth: metadata.bitDepth,
-                losslessOrigin: metadata.losslessOrigin
+                losslessOrigin: metadata.losslessOrigin,
+                trackTitle: metadata.trackTitle,
+                trackArtist: metadata.trackArtist,
+                trackAlbum: metadata.trackAlbum,
+                trackArtworkURLString: metadata.trackArtworkURLString
             )
         }
 
@@ -990,12 +1022,14 @@ public final class AudioDiskCache: @unchecked Sendable {
     }
 
     private func allEntriesLocked() -> [AudioDiskCacheEntryIndex] {
-        entriesByKey.values.sorted { lhs, rhs in
-            if lhs.lastAccessedAt != rhs.lastAccessedAt {
-                return lhs.lastAccessedAt > rhs.lastAccessedAt
+        entriesByKey.values
+            .filter { !pendingDeleteAfterUnpinKeys.contains($0.key) }
+            .sorted { lhs, rhs in
+                if lhs.lastAccessedAt != rhs.lastAccessedAt {
+                    return lhs.lastAccessedAt > rhs.lastAccessedAt
+                }
+                return (accessSequenceByKey[lhs.key] ?? 0) > (accessSequenceByKey[rhs.key] ?? 0)
             }
-            return (accessSequenceByKey[lhs.key] ?? 0) > (accessSequenceByKey[rhs.key] ?? 0)
-        }
     }
 
     private func purgeIncompleteEntriesLocked(preservingActive: Bool) -> Int {

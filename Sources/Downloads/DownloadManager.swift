@@ -21,6 +21,7 @@ public final class DownloadManager {
     public static let maxConcurrentDownloads = 2
     public static let maxSingleFileBytes: Int64 = 512 * 1024 * 1024 // 512 MB safety cap
     public static let downloadChunkBytes: Int64 = 1024 * 1024 // 1 MB Range chunks (avoids YouTube single-stream throttling)
+    public static let maxChunkRetryAttempts = 3
 
     private struct PersistedQueueEntry: Codable, Sendable {
         let id: String
@@ -55,6 +56,7 @@ public final class DownloadManager {
 
     @ObservationIgnored private var runningTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var spotifyBatchTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var artworkUpgradeTask: Task<Void, Never>?
     @ObservationIgnored private let queueFileURL: URL
 
     public init(
@@ -148,6 +150,7 @@ public final class DownloadManager {
         for task in spotifyBatchTasks {
             task.cancel()
         }
+        artworkUpgradeTask?.cancel()
         if ownsURLSession {
             urlSession.invalidateAndCancel()
         }
@@ -257,14 +260,26 @@ public final class DownloadManager {
         let matcher = spotifyMatcher
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            var remainingInBatch = references.count
             defer {
-                self.spotifyBatchResolvingCount = max(0, self.spotifyBatchResolvingCount - references.count)
+                if remainingInBatch > 0 {
+                    self.spotifyBatchResolvingCount = max(0, self.spotifyBatchResolvingCount - remainingInBatch)
+                }
             }
+            var unmatchedCount = 0
             for ref in references {
                 if Task.isCancelled { break }
-                if let matched = await matcher(ref) {
+                let matched = await matcher(ref)
+                remainingInBatch = max(0, remainingInBatch - 1)
+                self.spotifyBatchResolvingCount = max(0, self.spotifyBatchResolvingCount - 1)
+                if let matched {
                     self.enqueue(matched)
+                } else {
+                    unmatchedCount += 1
                 }
+            }
+            if unmatchedCount > 0 {
+                AppLog.log("Downloads", "Spotify batch finished with \(unmatchedCount) unmatched track(s)", level: .info)
             }
         }
         spotifyBatchTasks.append(task)
@@ -381,6 +396,7 @@ public final class DownloadManager {
         for task in spotifyBatchTasks {
             task.cancel()
         }
+        artworkUpgradeTask?.cancel()
         spotifyBatchTasks.removeAll()
         spotifyBatchResolvingCount = 0
         let ids = activeItems.map(\.id)
@@ -626,8 +642,32 @@ public final class DownloadManager {
         return total
     }
 
+    nonisolated private static func isRetryableDownloadStatus(_ statusCode: Int) -> Bool {
+        statusCode == 408 || statusCode == 429 || (500...599).contains(statusCode)
+    }
+
+    nonisolated private static func isRetryableDownloadError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorTimedOut,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorDNSLookupFailed,
+                 NSURLErrorResourceUnavailable,
+                 NSURLErrorNotConnectedToInternet:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
     /// Downloads an audio stream using bounded 1 MB `Range: bytes=start-end` requests (matching `StreamPrefetcher`),
-    /// avoiding YouTube `googlevideo.com`'s ~30 KB/s open-ended single-GET throttle and running ~50-100x faster.
+    /// avoiding YouTube `googlevideo.com`'s ~30 KB/s open-ended single-GET throttle and running ~50-100x faster,
+    /// with per-chunk retry on transient network drops (`-1005` / `-1001` / `5xx`).
     nonisolated private static func downloadStreamToFile(
         session: URLSession,
         stream: ResolvedAudioStream,
@@ -670,12 +710,47 @@ public final class DownloadManager {
                 request.setValue(value, forHTTPHeaderField: key)
             }
             request.setValue("bytes=\(offset)-\(chunkEnd)", forHTTPHeaderField: "Range")
-            request.timeoutInterval = 30
+            request.timeoutInterval = 120
 
-            let (data, response) = try await session.data(for: request)
-            if Task.isCancelled { throw CancellationError() }
+            var fetchedData: Data?
+            var fetchedHTTP: HTTPURLResponse?
+            var lastError: Error?
 
-            guard let http = response as? HTTPURLResponse else {
+            for attempt in 1...maxChunkRetryAttempts {
+                if Task.isCancelled { throw CancellationError() }
+                do {
+                    let (data, response) = try await session.data(for: request)
+                    if Task.isCancelled { throw CancellationError() }
+                    guard let http = response as? HTTPURLResponse else {
+                        throw NSError(
+                            domain: "ReChordDownloads",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: "Invalid download response."]
+                        )
+                    }
+                    if isRetryableDownloadStatus(http.statusCode), attempt < maxChunkRetryAttempts {
+                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 350_000_000)
+                        continue
+                    }
+                    fetchedData = data
+                    fetchedHTTP = http
+                    lastError = nil
+                    break
+                } catch {
+                    if Task.isCancelled { throw CancellationError() }
+                    lastError = error
+                    if isRetryableDownloadError(error), attempt < maxChunkRetryAttempts {
+                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 350_000_000)
+                        continue
+                    }
+                    throw error
+                }
+            }
+
+            if let lastError {
+                throw lastError
+            }
+            guard let data = fetchedData, let http = fetchedHTTP else {
                 throw NSError(
                     domain: "ReChordDownloads",
                     code: -1,
@@ -781,20 +856,66 @@ public final class DownloadManager {
         return (try handle.read(upToCount: maxBytes)) ?? Data()
     }
 
-    private func fetchAndStoreArtworkIfPresent(for track: Track) async -> String? {
+    private func fetchAndStoreArtworkIfPresent(for track: Track, forceRefresh: Bool = false) async -> String? {
         guard let urlString = track.artworkURLString,
-              let url = URL(string: urlString)
+              let rawURL = URL(string: urlString)
         else {
             return nil
         }
-        // Skip network if we already have this exact artwork URL deduplicated on disk.
-        let expectedName = DownloadStore.artworkFileName(forURLString: urlString)
+        let candidates = ArtworkURLResolver.downloadCandidateURLs(from: rawURL)
+        let canonicalKeyURLString = candidates.first?.absoluteString ?? urlString
+
+        // Skip network if we already have crisp deduplicated artwork for this canonical HD URL on disk.
+        let expectedName = DownloadStore.artworkFileName(forURLString: canonicalKeyURLString)
         let existingURL = store.artworkDirectory.appendingPathComponent(expectedName, isDirectory: false)
-        if FileManager.default.fileExists(atPath: existingURL.path) {
+        if !forceRefresh, FileManager.default.fileExists(atPath: existingURL.path) {
             return expectedName
         }
-        guard let data = await artworkFetcher(url) else { return nil }
-        return store.saveDeduplicatedArtwork(data: data, sourceURLString: urlString)
+
+        for candidate in candidates {
+            if let data = await artworkFetcher(candidate), !data.isEmpty {
+                return store.saveDeduplicatedArtwork(
+                    data: data,
+                    sourceURLString: canonicalKeyURLString,
+                    overwrite: forceRefresh
+                )
+            }
+        }
+        return nil
+    }
+
+    /// Background helper that upgrades any previously downloaded tracks whose saved cover art is
+    /// blurry (< 600px) or missing to crisp HD artwork in place without re-downloading audio.
+    public func upgradeLowResArtworkIfNeeded() {
+        guard !networkSnapshotProvider().isOffline else { return }
+        guard artworkUpgradeTask == nil else { return }
+        let candidates = store.records.filter { record in
+            guard let raw = record.track.artworkURLString, !raw.isEmpty else { return false }
+            guard let dim = store.artworkPixelDimension(for: record) else { return true }
+            return dim < DownloadStore.minimumCrispArtworkDimension
+        }
+        guard !candidates.isEmpty else { return }
+
+        artworkUpgradeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.artworkUpgradeTask = nil }
+            var upgraded = 0
+            for record in candidates {
+                if Task.isCancelled || self.networkSnapshotProvider().isOffline { break }
+                if let newFileName = await self.fetchAndStoreArtworkIfPresent(for: record.track, forceRefresh: true) {
+                    self.store.updateArtworkFileName(newFileName, forVideoId: record.videoId)
+                    upgraded += 1
+                }
+            }
+            if upgraded > 0 {
+                AppLog.log("Downloads", "Upgraded \(upgraded) downloaded track artwork image(s) to HD")
+            }
+        }
+    }
+
+    /// Deterministic test seam: awaits any in-flight low-res artwork upgrade task.
+    internal func waitForArtworkUpgradeForTesting() async {
+        await artworkUpgradeTask?.value
     }
 
     private func partFileURL(forVideoId videoId: String) -> URL {

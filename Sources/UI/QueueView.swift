@@ -229,10 +229,34 @@ struct QueueView: View {
                     }
                 }
 
-                // 4. AutoPlay
+                // 4. Repeat / AutoPlay status
+                if playback.queue.repeatMode != .off && plan.nextInQueue.isEmpty && plan.nextFromContext.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: playback.queue.repeatMode.systemImage)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(effectiveAccent)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(playback.queue.repeatMode == .one ? "Repeating Current Song" : "Repeating \(plan.contextTitle)")
+                                .rechordTypography(ReChordTypography.titleMedium)
+                                .foregroundStyle(foregroundPrimary)
+                            Text(playback.queue.repeatMode == .one
+                                 ? "Will replay this song when it ends"
+                                 : "Will loop back to the first song (\(playback.queue.activeTracks.count) tracks)")
+                                .rechordTypography(ReChordTypography.labelMedium)
+                                .foregroundStyle(foregroundSecondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, ReChordSpacing.pageGutter)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+                    .accessibilityIdentifier("queue_repeat_status")
+                }
+
                 if preferences.autoplayEnabled {
                     autoPlayHeader(count: plan.autoPlay.count)
-                    if plan.autoPlay.isEmpty && plan.nextInQueue.isEmpty && plan.nextFromContext.isEmpty {
+                    if plan.autoPlay.isEmpty && plan.nextInQueue.isEmpty && plan.nextFromContext.isEmpty && playback.queue.repeatMode == .off {
                         Text("Play an online track or enable Repeat to keep the music going.")
                             .rechordTypography(ReChordTypography.bodyMedium)
                             .foregroundStyle(foregroundSecondary)
@@ -786,7 +810,7 @@ struct QueueView: View {
                     }
                     capsuleModeButton(
                         icon: playback.queue.repeatMode.systemImage,
-                        label: "Repeat",
+                        label: repeatModeAccessibilityLabel,
                         isActive: playback.queue.repeatMode != .off
                     ) {
                         playback.cycleRepeatMode()
@@ -850,6 +874,14 @@ struct QueueView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    private var repeatModeAccessibilityLabel: String {
+        switch playback.queue.repeatMode {
+        case .off: return "Repeat Off"
+        case .all: return "Repeat Playlist"
+        case .one: return "Repeat Song"
+        }
     }
 
     private func capsuleModeButton(

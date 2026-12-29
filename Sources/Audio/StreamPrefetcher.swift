@@ -182,6 +182,7 @@ public final class StreamPrefetcher: @unchecked Sendable {
            !isDownloadedProvider(currentVideoId) {
             await warmStreamToDiskCache(
                 videoId: currentVideoId,
+                track: currentTrack,
                 stream: currentStream,
                 expectedGen: expectedGen,
                 label: "current \"\(currentTrack.title)\""
@@ -293,6 +294,7 @@ public final class StreamPrefetcher: @unchecked Sendable {
 
         await warmStreamToDiskCache(
             videoId: nextVideoId,
+            track: nextTrack,
             stream: nextStream,
             expectedGen: expectedGen,
             label: "next \"\(nextTrack.title)\""
@@ -301,6 +303,7 @@ public final class StreamPrefetcher: @unchecked Sendable {
 
     private func warmStreamToDiskCache(
         videoId: String,
+        track: Track,
         stream: ResolvedAudioStream,
         expectedGen: UInt64,
         label: String
@@ -333,7 +336,11 @@ public final class StreamPrefetcher: @unchecked Sendable {
             durationSeconds: stream.durationSeconds,
             clientName: stream.clientName,
             bitDepth: stream.bitDepth,
-            losslessOrigin: stream.losslessOrigin
+            losslessOrigin: stream.losslessOrigin,
+            trackTitle: track.title,
+            trackArtist: track.artist,
+            trackAlbum: track.album,
+            trackArtworkURLString: track.artworkURLString
         )
 
         var totalLength: Int64? = OnlineStreamResourceLoader.parseClen(from: stream.url)

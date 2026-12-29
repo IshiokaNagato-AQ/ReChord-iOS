@@ -17,6 +17,7 @@ public struct TrackDownloadStatusButton: View {
 
     @State private var manager = DownloadManager.shared
     @State private var store = DownloadStore.shared
+    @State private var showRemoveConfirm = false
 
     public init(
         track: Track,
@@ -57,7 +58,7 @@ public struct TrackDownloadStatusButton: View {
                 case .failed:
                     manager.retry(videoId: videoId)
                 case .downloaded:
-                    store.removeDownload(videoId: videoId)
+                    showRemoveConfirm = true
                 }
             } label: {
                 ZStack {
@@ -113,6 +114,18 @@ public struct TrackDownloadStatusButton: View {
             .buttonStyle(.plain)
             .accessibilityLabel(accessibilityText)
             .accessibilityIdentifier("track_download_status_button")
+            .confirmationDialog(
+                "Remove \"\(track.title)\" from Downloads?",
+                isPresented: $showRemoveConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Remove Download", role: .destructive) {
+                    store.removeDownload(videoId: videoId)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This deletes the offline audio file from your device.")
+            }
         }
     }
 
@@ -319,6 +332,7 @@ struct DownloadsView: View {
         }
         .onAppear {
             store.reconcileWithDisk()
+            manager.upgradeLowResArtworkIfNeeded()
         }
         .confirmationDialog(
             "Delete all \(store.records.count) downloaded songs?",
@@ -1085,17 +1099,25 @@ struct CachedSongsView: View {
             return known
         }
         let isFLAC = entry.source == AudioDiskCache.flacSource || entry.mimeType.lowercased().contains("flac")
+        let title = (entry.trackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Cached Track (\(entry.videoId))"
+        let artist = (entry.trackArtist?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? entry.losslessOrigin
+            ?? "YouTube Music"
+        let album = (entry.trackAlbum?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Cached"
         return Track(
             relativePath: "yt/\(entry.videoId)",
             fileName: "\(entry.videoId).\(isFLAC ? "flac" : "m4a")",
             format: isFLAC ? .flac : .m4a,
-            title: "Cached Track (\(entry.videoId))",
-            artist: entry.losslessOrigin ?? "YouTube Music",
-            album: "Cached",
+            title: title,
+            artist: artist,
+            album: album,
             durationSeconds: entry.durationSeconds ?? 0,
             sampleRateHz: entry.sampleRateHz,
             bitDepth: entry.bitDepth,
             bitrateKbps: entry.bitrateKbps,
+            artworkURLString: entry.trackArtworkURLString,
             youtubeVideoId: entry.videoId
         )
     }
