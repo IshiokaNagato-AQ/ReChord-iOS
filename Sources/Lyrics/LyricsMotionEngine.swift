@@ -252,18 +252,21 @@ public enum LyricsMotionEngine {
 
         let sweepDuration: Double
         if let end = line.endTime, end > start {
-            let isExplicitEnd = (nextLineStartTime == nil) || (end < nextLineStartTime! - 0.05)
+            let rawSpan = end - start
+            let isExplicitEnd = (nextLineStartTime == nil) || abs(end - nextLineStartTime!) > 0.05
             if isExplicitEnd {
-                // Trust explicit TTML / empty-marker end times while guarding against extreme outliers.
-                sweepDuration = max(0.3, min(end - start, max(naturalDuration * 1.65, 9.0)))
+                // Trust explicit TTML / empty-marker end times (including overlapping duet/x-bg
+                // lines where end > nextStart) without overshooting ultra-short ad-lib lines.
+                sweepDuration = max(0.05, min(rawSpan, max(naturalDuration * 1.65, 9.0)))
             } else {
                 // Implicit endTime == nextStart (standard LRC): cap naturally so instrumental gaps don't crawl.
-                let available = max(0.3, (end - start) - 0.15)
-                sweepDuration = min(available, naturalDuration)
+                let available = rawSpan > 0.35 ? (rawSpan - 0.15) : rawSpan
+                sweepDuration = max(0.05, min(available, naturalDuration))
             }
         } else if let nextStart = nextLineStartTime, nextStart > start {
-            let available = max(0.3, (nextStart - start) - 0.15)
-            sweepDuration = min(available, naturalDuration)
+            let rawSpan = nextStart - start
+            let available = rawSpan > 0.35 ? (rawSpan - 0.15) : rawSpan
+            sweepDuration = max(0.05, min(available, naturalDuration))
         } else {
             sweepDuration = naturalDuration
         }

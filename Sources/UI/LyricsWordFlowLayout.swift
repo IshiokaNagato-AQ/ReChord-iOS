@@ -174,6 +174,8 @@ struct KaraokeLineTextView: View {
                 }
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(line.text)
     }
 
     private static func trimmingTrailingSpaces(_ text: String) -> String {

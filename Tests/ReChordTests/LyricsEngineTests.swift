@@ -1049,7 +1049,20 @@ final class LyricsEngineTests: XCTestCase {
         let plainLine = LyricsLine(id: 3, startTime: nil, endTime: nil, text: "Unsynced text")
         XCTAssertTrue(LyricsMotionEngine.estimatedSweepWords(for: plainLine).isEmpty)
 
-        // 5. Estimated visual state keeps identical wipe progress with softer lift & bloom
+        let existingWords = [LyricsWord(id: 0, startTime: 1.0, endTime: 2.0, text: "Exact")]
+        let realWordLine = LyricsLine(id: 4, startTime: 1.0, endTime: 2.0, text: "Exact", words: existingWords)
+        XCTAssertEqual(LyricsMotionEngine.estimatedSweepWords(for: realWordLine), existingWords)
+
+        // 5. Overlapping explicit TTML endTime (end > nextStart) & ultra-short 0.2s ad-lib do not overshoot
+        let overlappingLine = LyricsLine(id: 5, startTime: 10.0, endTime: 16.0, text: "Hold it")
+        let overlappingWords = LyricsMotionEngine.estimatedSweepWords(for: overlappingLine, nextLineStartTime: 12.0)
+        XCTAssertEqual(overlappingWords.last?.endTime ?? 0, 16.0, accuracy: 0.01)
+
+        let shortAdLib = LyricsLine(id: 6, startTime: 20.0, endTime: 20.2, text: "Hey")
+        let shortWords = LyricsMotionEngine.estimatedSweepWords(for: shortAdLib, nextLineStartTime: 22.0)
+        XCTAssertEqual(shortWords.last?.endTime ?? 0, 20.2, accuracy: 0.001)
+
+        // 6. Estimated visual state keeps identical wipe progress with softer lift & bloom
         let exactVisual = LyricsMotionEngine.wordVisualState(for: ttmlWords[4], at: (ttmlWords[4].startTime + ttmlWords[4].endTime) * 0.5, isEstimated: false)
         let estVisual = LyricsMotionEngine.wordVisualState(for: ttmlWords[4], at: (ttmlWords[4].startTime + ttmlWords[4].endTime) * 0.5, isEstimated: true)
         XCTAssertEqual(exactVisual.progress, estVisual.progress, accuracy: 0.001)
@@ -1224,5 +1237,77 @@ final class LyricsEngineTests: XCTestCase {
         XCTAssertEqual(fastService.currentDocument?.syncMode, .wordSynced)
         XCTAssertEqual(pPrimaryWord.callCount, 1)
         XCTAssertEqual(pSecondaryUnused.callCount, 0)
+    }
+
+    func testLyricsPlusPrefersWordSyncedSyllabusOverLineSyncedAndRejectsErrorBooleans() {
+        let query = LyricsQuery(title: "Stars Align", artist: "HOYO-MiX", durationSeconds: 231)
+
+        // When both line-synced LRC and syllable-timed `lyrics` exist, word timings must win
+        let combinedJSON = """
+        {
+          "syncedLyrics": "[00:01.00]Always you",
+          "lyrics": [
+            {
+              "time": 1000,
+              "duration": 2000,
+              "syllabus": [
+                {"time": 1000, "duration": 1000, "text": "Always "},
+                {"time": 2000, "duration": 1000, "text": "you"}
+              ]
+            }
+          ]
+        }
+        """
+        let doc = LyricsPlusProvider.parseResponse(data: Data(combinedJSON.utf8), query: query)
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.first?.words.map(\.text), ["Always ", "you"])
+
+        // Boolean `error: true` must be rejected
+        let errorJSON = #"{"error":true,"lyrics":[]}"#
+        XCTAssertNil(LyricsPlusProvider.parseResponse(data: Data(errorJSON.utf8), query: query))
+    }
+
+    func testDeezerRetriesOnceOnGraphQLTokenErrorAndInvalidatesCachedJWT() async throws {
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int {
+                lock.lock(); defer { lock.unlock() }
+                value += 1
+                return value
+            }
+            var current: Int {
+                lock.lock(); defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let query = LyricsQuery(title: "24/7", artist: "Kehlani", durationSeconds: 182)
+        let authCalls = AtomicCounter()
+        let pipeCalls = AtomicCounter()
+
+        let http = MockLyricsHTTPClient { req in
+            let host = req.url?.host ?? ""
+            if host == "api.deezer.com" {
+                return (Data(#"{"data":[{"id":12345,"title":"24/7","duration":182,"artist":{"name":"Kehlani"}}]}"#.utf8), 200)
+            }
+            if host == "auth.deezer.com" {
+                let n = authCalls.increment()
+                return (Data(#"{"jwt":"jwt-\#(n)"}"#.utf8), 200)
+            }
+            let p = pipeCalls.increment()
+            if p == 1 {
+                // Simulate expired JWT returned as HTTP 200 GraphQL error
+                return (Data(#"{"errors":[{"message":"Unauthorized"}],"data":null}"#.utf8), 200)
+            }
+            let ok = #"{"data":{"track":{"lyrics":{"synchronizedWordByWordLines":[{"start":1000,"words":[{"start":1000,"end":1800,"word":"Hello"}]}]}}}}"#
+            return (Data(ok.utf8), 200)
+        }
+
+        let doc = try await DeezerLyricsProvider(http: http).fetchLyrics(for: query)
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.first?.text, "Hello")
+        XCTAssertEqual(authCalls.current, 2)
+        XCTAssertEqual(pipeCalls.current, 2)
     }
 }

@@ -710,7 +710,10 @@ public struct LyricsPlusProvider: LyricsProvider {
     public func fetchLyrics(for query: LyricsQuery) async throws -> LyricsDocument? {
         guard !query.title.isEmpty else { return nil }
 
+        let perMirrorTimeout = max(1.0, min(timeoutSeconds, timeoutSeconds / Double(max(1, Self.mirrors.count)) + 1.0))
+
         for host in Self.mirrors {
+            if Task.isCancelled { return nil }
             guard var comps = URLComponents(string: "\(host)/v2/lyrics/get") else { continue }
             var items: [URLQueryItem] = [
                 URLQueryItem(name: "title", value: query.title),
@@ -730,12 +733,23 @@ public struct LyricsPlusProvider: LyricsProvider {
             guard let url = comps.url else { continue }
 
             var request = URLRequest(url: url)
-            request.timeoutInterval = timeoutSeconds
+            request.timeoutInterval = perMirrorTimeout
             request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
 
             let origin = LyricsLogHelper.schemeAndHost(url)
-            guard let (data, status) = try? await http.data(for: request) else { continue }
+            let data: Data
+            let status: Int
+            do {
+                (data, status) = try await http.data(for: request)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                continue
+            }
             guard (200...299).contains(status) else {
                 AppLog.log("Lyrics", "\(name) \(origin) HTTP \(status)", level: .debug)
                 continue
@@ -758,7 +772,11 @@ public struct LyricsPlusProvider: LyricsProvider {
             return nil
         }
 
-        if (root["isError"] as? Bool) == true || (root["ok"] as? Bool) == false {
+        if (root["isError"] as? Bool) == true
+            || (root["isError"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            || (root["ok"] as? Bool) == false
+            || (root["ok"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "false"
+            || (root["error"] as? Bool) == true {
             return nil
         }
         if let errStr = root["error"] as? String {
@@ -790,12 +808,9 @@ public struct LyricsPlusProvider: LyricsProvider {
             guard acceptable else { return nil }
         }
 
-        if let synced = root["syncedLyrics"] as? String,
-           !synced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let doc = LRCParser.parseLRC(synced, provider: provider) {
-            return doc
-        }
-
+        // Parse structured `lyrics` (word/syllable timings) BEFORE `syncedLyrics` so a line-synced
+        // LRC field never shadows syllable-level word timings in the same response.
+        var structuredDoc: LyricsDocument?
         if let rawLines = root["lyrics"] as? [[String: Any]], !rawLines.isEmpty {
             var parsed: [(line: LyricsLine, forceOpposite: Bool)] = []
             var anyWordTimings = false
@@ -804,7 +819,7 @@ public struct LyricsPlusProvider: LyricsProvider {
                 guard let lineStartMs = numberValue(item["time"]) else { continue }
                 let lineDurMs = max(0, numberValue(item["duration"]) ?? 0)
                 let lineStartSec = max(0, lineStartMs / 1000.0)
-                let lineEndSec: Double? = lineDurMs > 0 ? (lineStartMs + lineDurMs) / 1000.0 : nil
+                let lineEndSec: Double? = lineDurMs > 0 ? max(lineStartSec, (lineStartMs + lineDurMs) / 1000.0) : nil
 
                 var agent: String?
                 var isBG = false
@@ -841,18 +856,17 @@ public struct LyricsPlusProvider: LyricsProvider {
                     }
                 }
 
-                if !words.isEmpty {
+                let joinedWordsText = words.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                if !words.isEmpty && !joinedWordsText.isEmpty {
                     anyWordTimings = true
-                    let joinedText = words.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !joinedText.isEmpty else { continue }
-                    let effectiveStart = min(lineStartSec, words[0].startTime)
+                    let effectiveStart = lineStartSec > 0 ? min(lineStartSec, words[0].startTime) : words[0].startTime
                     let effectiveEnd = max(lineEndSec ?? words[words.count - 1].endTime, words[words.count - 1].endTime)
                     parsed.append((
                         LyricsLine(
                             id: parsed.count,
                             startTime: effectiveStart,
                             endTime: effectiveEnd,
-                            text: joinedText,
+                            text: joinedWordsText,
                             words: words,
                             isBackground: isBG,
                             agent: agent,
@@ -909,12 +923,28 @@ public struct LyricsPlusProvider: LyricsProvider {
                     }
                     return line
                 }
-                return LyricsDocument(
+                structuredDoc = LyricsDocument(
                     provider: provider,
                     syncMode: anyWordTimings ? .wordSynced : .lineSynced,
                     lines: merged
                 )
             }
+        }
+
+        if let structuredDoc, structuredDoc.syncMode == .wordSynced {
+            return structuredDoc
+        }
+
+        if let synced = root["syncedLyrics"] as? String,
+           !synced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let syncedDoc = LRCParser.parseLRC(synced, provider: provider) {
+            if syncedDoc.syncMode.priorityRank > (structuredDoc?.syncMode.priorityRank ?? 0) {
+                return syncedDoc
+            }
+        }
+
+        if let structuredDoc {
+            return structuredDoc
         }
 
         if let plain = root["plainLyrics"] as? String,
@@ -924,26 +954,15 @@ public struct LyricsPlusProvider: LyricsProvider {
         return nil
     }
 
-    private static func isUnspacedCJK(_ text: String) -> Bool {
-        guard let last = text.unicodeScalars.last else { return false }
-        switch last.value {
-        case 0x3040...0x309F, // Hiragana
-             0x30A0...0x30FF, // Katakana
-             0x31F0...0x31FF, // Katakana Extensions
-             0x3400...0x4DBF, // CJK Extension A
-             0x4E00...0x9FFF, // CJK Unified Ideographs
-             0xF900...0xFAFF: // CJK Compatibility Ideographs
-            return true
-        default:
-            return false
-        }
-    }
-
     private static func numberValue(_ raw: Any?) -> Double? {
-        if let d = raw as? Double { return d }
-        if let i = raw as? Int { return Double(i) }
-        if let n = raw as? NSNumber { return n.doubleValue }
-        return nil
+        let value: Double?
+        if let d = raw as? Double { value = d }
+        else if let i = raw as? Int { value = Double(i) }
+        else if let s = raw as? String { value = Double(s) }
+        else if let n = raw as? NSNumber { value = n.doubleValue }
+        else { value = nil }
+        guard let v = value, v.isFinite else { return nil }
+        return v
     }
 }
 
@@ -970,35 +989,59 @@ public final class DeezerLyricsProvider: LyricsProvider, @unchecked Sendable {
 
     public func fetchLyrics(for query: LyricsQuery) async throws -> LyricsDocument? {
         guard !query.title.isEmpty else { return nil }
-        guard let trackId = try await searchTrackID(for: query) else { return nil }
-        guard let jwt = try await anonymousToken() else { return nil }
-
+        guard let trackId = try await searchTrackID(for: query), trackId > 0 else { return nil }
         guard let pipeURL = URL(string: Self.pipeEndpoint) else { return nil }
-        let gql = "query { track(trackId: \"\(trackId)\") { lyrics { text synchronizedLines { milliseconds line } synchronizedWordByWordLines { start words { start end word } } } } }"
-        var req = URLRequest(url: pipeURL)
-        req.httpMethod = "POST"
-        req.timeoutInterval = timeoutSeconds
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(jwt)", forHTTPHeaderField: "Authorization")
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["query": gql])
 
         let origin = LyricsLogHelper.schemeAndHost(pipeURL)
-        let (data, status) = try await http.data(for: req)
-        if status == 401 || status == 403 {
-            invalidateToken(jwt)
-            AppLog.log("Lyrics", "\(name) \(origin) HTTP \(status)", level: .debug)
-            return nil
-        }
-        guard (200...299).contains(status) else {
-            AppLog.log("Lyrics", "\(name) \(origin) HTTP \(status)", level: .debug)
-            return nil
-        }
+        let gql = "query { track(trackId: \"\(trackId)\") { lyrics { text synchronizedLines { milliseconds line } synchronizedWordByWordLines { start words { start end word } } } } }"
+        let body = try JSONSerialization.data(withJSONObject: ["query": gql])
 
-        let doc = Self.parsePipeResponse(data: data, provider: name)
-        if let doc {
-            AppLog.log("Lyrics", "\(name) \(origin) hit (\(doc.syncMode.rawValue), \(doc.lines.count) lines)", level: .debug)
+        // Retry once with a fresh anonymous JWT if the cached token was rejected (HTTP 401/403 or GraphQL errors).
+        for attempt in 0..<2 {
+            if Task.isCancelled { return nil }
+            guard let jwt = try await anonymousToken() else { return nil }
+
+            var req = URLRequest(url: pipeURL)
+            req.httpMethod = "POST"
+            req.timeoutInterval = timeoutSeconds
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(jwt)", forHTTPHeaderField: "Authorization")
+            req.httpBody = body
+
+            let (data, status) = try await http.data(for: req)
+            if status == 401 || status == 403 {
+                invalidateToken(jwt)
+                AppLog.log("Lyrics", "\(name) \(origin) HTTP \(status) (attempt \(attempt + 1))", level: .debug)
+                continue
+            }
+            guard (200...299).contains(status) else {
+                AppLog.log("Lyrics", "\(name) \(origin) HTTP \(status)", level: .debug)
+                return nil
+            }
+
+            if let doc = Self.parsePipeResponse(data: data, provider: name) {
+                AppLog.log("Lyrics", "\(name) \(origin) hit (\(doc.syncMode.rawValue), \(doc.lines.count) lines)", level: .debug)
+                return doc
+            }
+
+            if Self.responseIndicatesGraphQLError(data: data) {
+                invalidateToken(jwt)
+                AppLog.log("Lyrics", "\(name) \(origin) GraphQL error (attempt \(attempt + 1))", level: .debug)
+                continue
+            }
+            return nil
         }
-        return doc
+        return nil
+    }
+
+    private static func responseIndicatesGraphQLError(data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let errors = root["errors"] as? [Any],
+              !errors.isEmpty
+        else {
+            return false
+        }
+        return true
     }
 
     private func searchTrackID(for query: LyricsQuery) async throws -> Int? {
@@ -1100,10 +1143,10 @@ public final class DeezerLyricsProvider: LyricsProvider, @unchecked Sendable {
                 var tokens: [(start: Double, end: Double, text: String)] = []
                 for rawWord in rawWords {
                     guard let startMs = numberValue(rawWord["start"]),
-                          let endMs = numberValue(rawWord["end"]),
                           let text = (rawWord["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty
                     else { continue }
+                    let endMs = numberValue(rawWord["end"]) ?? startMs
                     let s = max(0, startMs / 1000.0)
                     let e = max(s, endMs / 1000.0)
                     tokens.append((start: s, end: e, text: text))
@@ -1118,11 +1161,17 @@ public final class DeezerLyricsProvider: LyricsProvider, @unchecked Sendable {
                     words.append(LyricsWord(id: wIdx, startTime: tok.start, endTime: tok.end, text: text))
                 }
                 let lineText = words.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
-                let startSec = numberValue(item["start"]).map { max(0, $0 / 1000.0) } ?? words[0].startTime
+                let rawStartSec = numberValue(item["start"]).map { max(0, $0 / 1000.0) }
+                let effectiveStart: Double
+                if let rawStartSec, rawStartSec > 0 {
+                    effectiveStart = min(rawStartSec, words[0].startTime)
+                } else {
+                    effectiveStart = words[0].startTime
+                }
                 let endSec = words.last?.endTime
                 lines.append(LyricsLine(
                     id: lines.count,
-                    startTime: min(startSec, words[0].startTime),
+                    startTime: effectiveStart,
                     endTime: endSec,
                     text: lineText,
                     words: words
@@ -1271,11 +1320,13 @@ public struct UnisonLyricsProvider: LyricsProvider {
         let format = (entry["format"] as? String)?.lowercased() ?? ""
         let syncType = (entry["syncType"] as? String)?.lowercased() ?? ""
 
-        if format == "ttml" || trimmed.hasPrefix("<") {
-            return LRCParser.parseTTML(trimmed, provider: provider)
-        }
         if syncType == "plain" {
             return LRCParser.parsePlain(trimmed, provider: provider)
+        }
+        if format == "ttml" || trimmed.hasPrefix("<") {
+            if let doc = LRCParser.parseTTML(trimmed, provider: provider) {
+                return doc
+            }
         }
         return LRCParser.parseLRC(trimmed, provider: provider)
     }

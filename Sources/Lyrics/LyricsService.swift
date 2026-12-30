@@ -199,9 +199,18 @@ public final class LyricsService {
 
             // 2. If primary missed or only returned lineSynced, race remaining word-capable providers concurrently
             // so a word-synced hit from LyricsPlus / Deezer / NetEase / Unison upgrades over line-only results.
+            // When we already hold a valid lineSynced document, use a tighter 2.5 s upgrade budget so the UI
+            // never stalls for 8 s waiting on slow mirrors for tracks that have no word-sync anywhere.
             let secondaryWordCapable = Array(wordCapable.dropFirst())
             if !secondaryWordCapable.isEmpty && !Task.isCancelled {
-                let raced = await raceWordCapableProviders(secondaryWordCapable, query: query)
+                let upgradeTimeout = bestLineSynced != nil
+                    ? min(providerTimeoutSeconds, 2.5)
+                    : providerTimeoutSeconds
+                let raced = await raceWordCapableProviders(
+                    secondaryWordCapable,
+                    query: query,
+                    timeout: upgradeTimeout
+                )
                 if Task.isCancelled { return nil }
 
                 if let wordDoc = raced.first(where: { $0.doc.syncMode == .wordSynced })?.doc {
@@ -242,9 +251,9 @@ public final class LyricsService {
 
     private func raceWordCapableProviders(
         _ entries: [(offset: Int, element: any LyricsProvider)],
-        query: LyricsQuery
+        query: LyricsQuery,
+        timeout: TimeInterval
     ) async -> [(priority: Int, doc: LyricsDocument)] {
-        let timeout = providerTimeoutSeconds
         return await withTaskGroup(of: (Int, LyricsDocument?).self) { group in
             for entry in entries {
                 let priority = entry.offset

@@ -42,9 +42,9 @@ struct ExpandedLyricsView: View {
     @State private var scrubValue: Double = 0
     @State private var lastFocalIndex: Int?
     @State private var waveImpulse: CGFloat = 0
+    @State private var cachedDocument: LyricsDocument?
     @State private var cachedHasDuet = false
     @State private var cachedClustersByLineId: [Int: [LyricsWordCluster]] = [:]
-    @State private var cachedEstimatedLineIds: Set<Int> = []
     @State private var cachedRomanizedByLineId: [Int: String] = [:]
 
     init(
@@ -211,17 +211,17 @@ struct ExpandedLyricsView: View {
 
     private func rebuildDocumentCaches() {
         guard let document = lyricsService.currentDocument else {
+            cachedDocument = nil
             cachedHasDuet = false
             cachedClustersByLineId = [:]
-            cachedEstimatedLineIds = []
             cachedRomanizedByLineId = [:]
             return
         }
 
+        cachedDocument = document
         cachedHasDuet = document.lines.contains(where: \.isOppositeAligned)
 
         var clusters: [Int: [LyricsWordCluster]] = [:]
-        var estimatedIds: Set<Int> = []
         if document.syncMode.isSynced {
             clusters.reserveCapacity(document.lines.count)
             for (idx, line) in document.lines.enumerated() {
@@ -235,13 +235,11 @@ struct ExpandedLyricsView: View {
                     )
                     if !estimatedWords.isEmpty {
                         clusters[line.id] = LyricsMotionEngine.groupWordClusters(estimatedWords)
-                        estimatedIds.insert(line.id)
                     }
                 }
             }
         }
         cachedClustersByLineId = clusters
-        cachedEstimatedLineIds = estimatedIds
 
         if lyricsService.romanizationEnabled {
             var romanized: [Int: String] = [:]
@@ -816,7 +814,10 @@ struct ExpandedLyricsView: View {
             return isActive ? (isTrailing ? -4 : 4) : 0
         }()
 
-        let romanized = lyricsService.romanizationEnabled ? cachedRomanizedByLineId[line.id] : nil
+        let cacheMatchesDocument = (cachedDocument == document)
+        let romanized = (lyricsService.romanizationEnabled && cacheMatchesDocument)
+            ? cachedRomanizedByLineId[line.id]
+            : (lyricsService.romanizationEnabled ? LyricsRomanizer.romanizeIfNonLatin(line.text) : nil)
         let stackAlignment: HorizontalAlignment = isTrailing ? .trailing : .leading
         let frameAlignment: Alignment = isTrailing ? .trailing : .leading
         let scaleAnchor: UnitPoint = isTrailing ? .trailing : .leading
@@ -824,7 +825,7 @@ struct ExpandedLyricsView: View {
 
         let lineClusters: [LyricsWordCluster]? = {
             guard isSynced else { return nil }
-            if let cached = cachedClustersByLineId[line.id], !cached.isEmpty {
+            if cacheMatchesDocument, let cached = cachedClustersByLineId[line.id], !cached.isEmpty {
                 return cached
             }
             if line.hasWordTimings {
@@ -837,7 +838,7 @@ struct ExpandedLyricsView: View {
             }
             return nil
         }()
-        let isEstimatedLine = !line.hasWordTimings || cachedEstimatedLineIds.contains(line.id)
+        let isEstimatedLine = !line.hasWordTimings
 
         let content = VStack(alignment: stackAlignment, spacing: 5) {
             if let lineClusters, !lineClusters.isEmpty {
