@@ -335,10 +335,16 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func portraitOverlayHost(track: Track, size: CGSize) -> some View {
         if showingLyrics {
+            let heroArt = resolvedHeroArtwork(for: track)
             ExpandedLyricsView(
                 track: track,
                 currentTimeSeconds: playback.currentTimeSeconds,
+                durationSeconds: max(playback.durationSeconds, track.durationSeconds),
+                artworkImage: heroArt.image,
+                remoteArtworkURL: heroArt.remoteURL,
                 accentColor: style.accentForeground,
+                themeStyle: style,
+                isLandscape: false,
                 lyricsService: activeLyricsService,
                 onSeek: { playback.seek(to: $0) },
                 onClose: { showingLyrics = false },
@@ -642,7 +648,12 @@ struct NowPlayingView: View {
                     ExpandedLyricsView(
                         track: track,
                         currentTimeSeconds: playback.currentTimeSeconds,
+                        durationSeconds: max(playback.durationSeconds, track.durationSeconds),
+                        artworkImage: nil,
+                        remoteArtworkURL: nil,
                         accentColor: style.accentForeground,
+                        themeStyle: style,
+                        isLandscape: true,
                         lyricsService: activeLyricsService,
                         onSeek: { playback.seek(to: $0) },
                         onClose: { showingLyrics = false },

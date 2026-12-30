@@ -6,13 +6,20 @@
 import SwiftUI
 import UIKit
 
-/// Full-screen expanded lyrics overlay supporting word-synced, line-synced, and plain-text lyrics,
-/// four animation styles (`Motion`, `Lift`, `Wave`, `Plain`), auto-scroll, tap-to-seek,
-/// per-song `0.1 s` offset control, `StringTransform.toLatin` romanization, and `"source: <provider>"` footer.
+/// Full-screen expanded lyrics overlay with a 60–120 Hz interpolated playhead clock,
+/// feathered syllable-by-syllable karaoke wipes, staggered spring wave scrolling,
+/// simultaneous overlapping vocal highlights, breathing 3-dot instrumental interludes,
+/// instant drag-to-unblur with a floating `Resume Autoscroll` pill, compact top glass pill,
+/// and a floating glass scrubber dock (portrait + compact landscape modes).
 struct ExpandedLyricsView: View {
     let track: Track
     let currentTimeSeconds: Double
+    let durationSeconds: Double
+    let artworkImage: UIImage?
+    let remoteArtworkURL: URL?
     let accentColor: Color
+    let themeStyle: NowPlayingThemeStyle?
+    let isLandscape: Bool
     let lyricsService: LyricsService
     let onSeek: (Double) -> Void
     let onClose: () -> Void
@@ -26,11 +33,73 @@ struct ExpandedLyricsView: View {
     @Environment(\.rechordReduceBlur) private var reduceBlur
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
+    @State private var playheadClock = LyricsPlayheadClock()
     @State private var isManualScrolling = false
     @State private var manualScrollResetTask: Task<Void, Never>?
+    @State private var showingOffsetBar = false
+    @State private var isScrubbing = false
+    @State private var scrubValue: Double = 0
+    @State private var lastFocalIndex: Int?
+    @State private var waveImpulse: CGFloat = 0
+
+    init(
+        track: Track,
+        currentTimeSeconds: Double,
+        durationSeconds: Double = 0,
+        artworkImage: UIImage? = nil,
+        remoteArtworkURL: URL? = nil,
+        accentColor: Color,
+        themeStyle: NowPlayingThemeStyle? = nil,
+        isLandscape: Bool = false,
+        lyricsService: LyricsService,
+        onSeek: @escaping (Double) -> Void,
+        onClose: @escaping () -> Void,
+        onOpenQueue: @escaping () -> Void,
+        isPlaying: Bool,
+        onPrevious: @escaping () -> Void,
+        onTogglePlayPause: @escaping () -> Void,
+        onNext: @escaping () -> Void
+    ) {
+        self.track = track
+        self.currentTimeSeconds = currentTimeSeconds
+        self.durationSeconds = durationSeconds
+        self.artworkImage = artworkImage
+        self.remoteArtworkURL = remoteArtworkURL
+        self.accentColor = accentColor
+        self.themeStyle = themeStyle
+        self.isLandscape = isLandscape
+        self.lyricsService = lyricsService
+        self.onSeek = onSeek
+        self.onClose = onClose
+        self.onOpenQueue = onOpenQueue
+        self.isPlaying = isPlaying
+        self.onPrevious = onPrevious
+        self.onTogglePlayPause = onTogglePlayPause
+        self.onNext = onNext
+    }
 
     private var effectiveReduceAnimation: Bool {
         reduceAnimation || systemReduceMotion
+    }
+
+    private var effectiveDuration: Double {
+        max(1, max(durationSeconds, track.durationSeconds))
+    }
+
+    private var effectiveTheme: NowPlayingThemeStyle {
+        themeStyle ?? NowPlayingThemeStyle(
+            isLightMode: false,
+            isTrueBlack: false,
+            primaryForeground: .white,
+            secondaryForeground: .white.opacity(0.72),
+            accentForeground: accentColor,
+            glassDiscFill: .white.opacity(0.14),
+            glassDiscStroke: .white.opacity(0.16)
+        )
+    }
+
+    private var hasNonZeroOffset: Bool {
+        abs(lyricsService.currentOffsetSeconds) >= 0.05
     }
 
     private var formattedOffset: String {
@@ -39,191 +108,344 @@ struct ExpandedLyricsView: View {
         return String(format: "%+.1fs", value)
     }
 
+    private var shouldRunHighFrequencyClock: Bool {
+        guard isPlaying,
+              !effectiveReduceAnimation,
+              !isScrubbing,
+              let doc = lyricsService.currentDocument,
+              doc.syncMode.isSynced
+        else {
+            return false
+        }
+        return true
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            topHeader
-            controlsBar
-
-            ZStack(alignment: .bottomTrailing) {
-                lyricsBody
-
-                if isManualScrolling, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
-                    Button {
-                        isManualScrolling = false
-                    } label: {
-                        Label("Sync", systemImage: "arrow.down.to.line")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.white, in: Capsule())
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 20)
-                    .padding(.bottom, 12)
-                    .accessibilityLabel("Resume lyrics auto-scroll")
+        TimelineView(.animation(paused: !shouldRunHighFrequencyClock)) { context in
+            let liveTime: Double = {
+                if isScrubbing { return scrubValue }
+                if shouldRunHighFrequencyClock {
+                    return playheadClock.interpolatedTime(at: context.date)
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                return currentTimeSeconds
+            }()
 
-            bottomDock
+            VStack(spacing: 0) {
+                topHeaderPill
+                    .padding(.top, isLandscape ? 8 : 10)
+                    .padding(.horizontal, isLandscape ? 14 : 16)
+
+                if showingOffsetBar, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
+                    inlineOffsetStepperBar
+                        .padding(.top, 8)
+                        .padding(.horizontal, isLandscape ? 14 : 16)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                ZStack(alignment: .bottom) {
+                    lyricsBody(liveTime: liveTime)
+
+                    if isManualScrolling, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
+                        resumeAutoscrollPill
+                            .padding(.bottom, 16)
+                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomGlassDock(displayedTime: liveTime)
+                    .padding(.horizontal, isLandscape ? 14 : 16)
+                    .padding(.bottom, isLandscape ? 10 : 14)
+            }
+        }
+        .animation(effectiveReduceAnimation ? nil : .easeOut(duration: 0.20), value: showingOffsetBar)
+        .animation(effectiveReduceAnimation ? nil : .easeOut(duration: 0.20), value: isManualScrolling)
+        .onAppear {
+            syncPlayheadClock(forceReset: true)
+        }
+        .onChange(of: currentTimeSeconds) { _, _ in
+            syncPlayheadClock(forceReset: false)
+        }
+        .onChange(of: isPlaying) { _, _ in
+            syncPlayheadClock(forceReset: false)
+        }
+        .onChange(of: track.id) { _, _ in
+            isScrubbing = false
+            scrubValue = 0
+            isManualScrolling = false
+            showingOffsetBar = false
+            lastFocalIndex = nil
+            waveImpulse = 0
+            manualScrollResetTask?.cancel()
+            syncPlayheadClock(forceReset: true)
         }
         .onDisappear {
             manualScrollResetTask?.cancel()
         }
     }
 
-    // MARK: - Header & Controls
-
-    private var topHeader: some View {
-        VStack(spacing: 10) {
-            Capsule()
-                .fill(.white.opacity(0.45))
-                .frame(width: 38, height: 5)
-                .padding(.top, 12)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title)
-                        .font(.headline.bold())
-                        .foregroundStyle(accentColor)
-                        .lineLimit(1)
-                    Text(track.artist)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .lineLimit(1)
-                }
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(.white.opacity(0.14), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close Lyrics")
-            }
-            .padding(.horizontal, 20)
+    private func syncPlayheadClock(forceReset: Bool) {
+        let now = Date()
+        if forceReset {
+            playheadClock = LyricsPlayheadClock(
+                anchorPlaybackTime: currentTimeSeconds,
+                anchorDate: now,
+                isPlaying: isPlaying,
+                durationSeconds: effectiveDuration
+            )
+        } else {
+            playheadClock = playheadClock.synced(
+                playbackTime: currentTimeSeconds,
+                isPlaying: isPlaying,
+                durationSeconds: effectiveDuration,
+                now: now
+            )
         }
-        .padding(.bottom, 10)
     }
 
-    private var controlsBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                // Animation style selector (`Motion`, `Lift`, `Wave`, `Plain`)
-                Menu {
-                    ForEach(LyricsAnimationStyle.allCases) { style in
-                        Button {
-                            lyricsService.animationStyle = style
-                        } label: {
-                            if lyricsService.animationStyle == style {
-                                Label(style.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(style.displayName)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles")
-                            .font(.caption2.weight(.semibold))
-                        Text(lyricsService.animationStyle.displayName)
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(.white.opacity(0.14), in: Capsule())
-                }
-                .accessibilityIdentifier("lyrics_style_picker")
+    private func jumpPlayhead(to targetSeconds: Double) {
+        let clamped = min(effectiveDuration, max(0, targetSeconds))
+        playheadClock = LyricsPlayheadClock(
+            anchorPlaybackTime: clamped,
+            anchorDate: Date(),
+            isPlaying: isPlaying,
+            durationSeconds: effectiveDuration
+        )
+        onSeek(clamped)
+    }
 
-                // Romanization toggle (`StringTransform.toLatin`)
+    // MARK: - Compact Top Glass Pill & On-Demand Offset Bar
+
+    private var topHeaderPill: some View {
+        HStack(spacing: 10) {
+            Button(action: onClose) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(effectiveTheme.primaryForeground)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close Lyrics")
+
+            if !isLandscape {
+                ArtworkView(
+                    image: artworkImage,
+                    remoteURL: remoteArtworkURL,
+                    cornerRadius: 17,
+                    resolution: .thumbnail
+                )
+                .frame(width: 34, height: 34)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.6))
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                ReChordMarqueeText(
+                    text: track.title,
+                    font: .subheadline.weight(.bold),
+                    color: effectiveTheme.primaryForeground
+                )
+                Text(track.artist)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(effectiveTheme.secondaryForeground)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if hasNonZeroOffset, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
                 Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    lyricsService.romanizationEnabled.toggle()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showingOffsetBar.toggle()
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "character.book.closed")
-                            .font(.caption2.weight(.semibold))
-                        Text("Romanize")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(lyricsService.romanizationEnabled ? .black : .white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(lyricsService.romanizationEnabled ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                    Text(formattedOffset)
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(effectiveTheme.isLightMode ? .white : .black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(effectiveTheme.accentForeground, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("lyrics_romanize_toggle")
+                .accessibilityLabel("Lyrics timing offset \(formattedOffset)")
+            }
 
-                // Per-song timing offset in 0.1 s steps + reset (synced lyrics only)
-                if let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
-                    HStack(spacing: 4) {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            lyricsService.adjustOffset(by: -0.1)
-                        } label: {
-                            Image(systemName: "minus")
-                                .font(.caption2.bold())
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Delay lyrics 0.1 seconds")
+            toolsMenuButton
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(glassSurfaceBackground(cornerRadius: 24))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(effectiveTheme.isLightMode ? 0.08 : 0.24), radius: 12, y: 4)
+    }
 
-                        Text(formattedOffset)
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .frame(minWidth: 42)
-
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            lyricsService.adjustOffset(by: 0.1)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.caption2.bold())
-                                .frame(width: 24, height: 24)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Advance lyrics 0.1 seconds")
-
-                        if abs(lyricsService.currentOffsetSeconds) >= 0.05 {
-                            Button("Reset") {
-                                lyricsService.resetOffset()
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(accentColor)
-                            .padding(.horizontal, 4)
-                            .buttonStyle(.plain)
+    private var toolsMenuButton: some View {
+        Menu {
+            Menu {
+                ForEach(LyricsAnimationStyle.allCases) { style in
+                    Button {
+                        lyricsService.animationStyle = style
+                    } label: {
+                        if lyricsService.animationStyle == style {
+                            Label(style.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(style.displayName)
                         }
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.white.opacity(0.14), in: Capsule())
-                    .accessibilityIdentifier("lyrics_offset_controls")
+                }
+            } label: {
+                Label("Animation: \(lyricsService.animationStyle.displayName)", systemImage: "sparkles")
+            }
+            .accessibilityIdentifier("lyrics_style_picker")
+
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                lyricsService.romanizationEnabled.toggle()
+            } label: {
+                if lyricsService.romanizationEnabled {
+                    Label("Romanize Lyrics", systemImage: "checkmark")
+                } else {
+                    Label("Romanize Lyrics", systemImage: "character.book.closed")
                 }
             }
-            .padding(.horizontal, 20)
+            .accessibilityIdentifier("lyrics_romanize_toggle")
+
+            if let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
+                Divider()
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showingOffsetBar.toggle()
+                } label: {
+                    let suffix = hasNonZeroOffset ? " (\(formattedOffset))" : ""
+                    Label(
+                        showingOffsetBar ? "Hide Timing Offset" : "Timing Offset…\(suffix)",
+                        systemImage: "timer"
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(effectiveTheme.primaryForeground)
+                .frame(width: 32, height: 32)
+                .contentShape(Circle())
         }
-        .padding(.bottom, 8)
+        .accessibilityLabel("Lyrics Options")
+        .accessibilityIdentifier("lyrics_tools_menu")
+    }
+
+    private var inlineOffsetStepperBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "timer")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(effectiveTheme.secondaryForeground)
+
+            Text("Sync Offset")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(effectiveTheme.secondaryForeground)
+
+            Spacer(minLength: 4)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                lyricsService.adjustOffset(by: -0.1)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.caption.bold())
+                    .foregroundStyle(effectiveTheme.primaryForeground)
+                    .frame(width: 28, height: 28)
+                    .background(effectiveTheme.glassDiscFill, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Delay lyrics 0.1 seconds")
+
+            Text(formattedOffset)
+                .font(.caption.monospacedDigit().weight(.bold))
+                .foregroundStyle(effectiveTheme.primaryForeground)
+                .frame(minWidth: 46)
+                .contentTransition(.numericText())
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                lyricsService.adjustOffset(by: 0.1)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption.bold())
+                    .foregroundStyle(effectiveTheme.primaryForeground)
+                    .frame(width: 28, height: 28)
+                    .background(effectiveTheme.glassDiscFill, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Advance lyrics 0.1 seconds")
+
+            if hasNonZeroOffset {
+                Button("Reset") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    lyricsService.resetOffset()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(effectiveTheme.accentForeground)
+                .buttonStyle(.plain)
+            }
+
+            Button("Done") {
+                showingOffsetBar = false
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(effectiveTheme.primaryForeground)
+            .padding(.leading, 4)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(glassSurfaceBackground(cornerRadius: 18))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.6)
+        )
+        .accessibilityIdentifier("lyrics_offset_controls")
+    }
+
+    private var resumeAutoscrollPill: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            manualScrollResetTask?.cancel()
+            isManualScrolling = false
+        } label: {
+            Text("Resume Autoscroll")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(effectiveTheme.primaryForeground)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(glassSurfaceBackground(cornerRadius: 22))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.8)
+                )
+                .shadow(color: .black.opacity(effectiveTheme.isLightMode ? 0.10 : 0.34), radius: 14, y: 6)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Resume lyrics auto-scroll")
+        .accessibilityIdentifier("lyrics_resume_autoscroll")
     }
 
     // MARK: - Main Lyrics Content
 
     @ViewBuilder
-    private var lyricsBody: some View {
+    private func lyricsBody(liveTime: Double) -> some View {
         switch lyricsService.state {
         case .idle, .loading:
             VStack(spacing: 14) {
                 Spacer()
                 ProgressView()
-                    .tint(.white)
+                    .tint(effectiveTheme.primaryForeground)
                     .scaleEffect(1.2)
                 Text("Searching lyrics…")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(effectiveTheme.secondaryForeground)
                 Spacer()
             }
             .frame(maxWidth: .infinity)
@@ -233,71 +455,128 @@ struct ExpandedLyricsView: View {
                 Spacer()
                 Image(systemName: "quote.bubble")
                     .font(.system(size: 38, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(effectiveTheme.secondaryForeground.opacity(0.6))
                 Text("No lyrics found")
                     .font(.headline)
-                    .foregroundStyle(.white)
-                Text("Checked BetterLyrics, LRCLIB, NetEase, and YouTube Music.")
+                    .foregroundStyle(effectiveTheme.primaryForeground)
+                Text("Checked BiniLyrics, BetterLyrics, LRCLIB, NetEase, and YouTube Music.")
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(effectiveTheme.secondaryForeground)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
                 Button("Retry") {
                     Task { await lyricsService.load(for: track, forceRefresh: true) }
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.black)
+                .foregroundStyle(effectiveTheme.isLightMode ? .white : .black)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 9)
-                .background(Color.white, in: Capsule())
+                .background(effectiveTheme.primaryForeground, in: Capsule())
                 .buttonStyle(.plain)
                 Spacer()
             }
             .frame(maxWidth: .infinity)
 
         case .loaded(let document):
-            lyricsScrollView(document: document)
+            lyricsScrollView(document: document, liveTime: liveTime)
         }
     }
 
-    private func lyricsScrollView(document: LyricsDocument) -> some View {
-        let activeIdx = document.activeLineIndex(
-            at: currentTimeSeconds,
-            userOffsetSeconds: lyricsService.currentOffsetSeconds
+    private func lyricsScrollView(document: LyricsDocument, liveTime: Double) -> some View {
+        let userOffset = lyricsService.currentOffsetSeconds
+        let effectiveTime = liveTime + document.offsetSeconds + userOffset
+        let activeIndices = document.activeLineIndices(at: liveTime, userOffsetSeconds: userOffset)
+        let focalIdx = document.focalLineIndex(
+            at: liveTime,
+            userOffsetSeconds: userOffset,
+            lookaheadSeconds: LyricsMotionEngine.defaultPreScrollLookaheadSeconds
+        )
+        let interlude = LyricsMotionEngine.interludeState(
+            in: document,
+            at: liveTime,
+            userOffsetSeconds: userOffset
         )
         let hasDuet = document.lines.contains(where: \.isOppositeAligned)
+        let focalAnchor = UnitPoint(x: 0.5, y: 0.38)
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: document.syncMode.isSynced ? 22 : 16) {
-                    Color.clear.frame(height: 18)
+                LazyVStack(alignment: .leading, spacing: document.syncMode.isSynced ? (isLandscape ? 16 : 22) : 14) {
+                    Color.clear.frame(height: isLandscape ? 16 : 36)
+
+                    // Intro breathing 3-dot interlude before line 0
+                    if let interlude, interlude.anchorAfterLineIndex == nil {
+                        let introAlignment: HorizontalAlignment = (document.lines.first?.isOppositeAligned == true)
+                            ? .trailing
+                            : .leading
+                        InstrumentalInterludeView(
+                            interlude: interlude,
+                            alignment: introAlignment,
+                            tint: effectiveTheme.primaryForeground,
+                            reduceAnimation: effectiveReduceAnimation
+                        )
+                        .id("lyrics_intro_interlude")
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    }
 
                     ForEach(Array(document.lines.enumerated()), id: \.element.id) { index, line in
-                        lyricLineRow(
-                            document: document,
-                            line: line,
-                            index: index,
-                            activeIndex: activeIdx,
-                            hasDuet: hasDuet
-                        )
+                        VStack(alignment: line.isOppositeAligned ? .trailing : .leading, spacing: 14) {
+                            lyricLineRow(
+                                document: document,
+                                line: line,
+                                index: index,
+                                focalIndex: focalIdx,
+                                isActive: activeIndices.contains(index),
+                                effectiveTime: effectiveTime,
+                                hasDuet: hasDuet
+                            )
+
+                            if let interlude, interlude.anchorAfterLineIndex == index {
+                                let nextTrailing = (index + 1 < document.lines.count)
+                                    ? document.lines[index + 1].isOppositeAligned
+                                    : line.isOppositeAligned
+                                InstrumentalInterludeView(
+                                    interlude: interlude,
+                                    alignment: nextTrailing ? .trailing : .leading,
+                                    tint: effectiveTheme.primaryForeground,
+                                    reduceAnimation: effectiveReduceAnimation
+                                )
+                                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                            }
+                        }
                         .id(line.id)
                     }
 
                     // Required provider attribution footer
                     Text("source: \(document.provider)")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .padding(.top, 20)
-                        .padding(.bottom, 48)
+                        .foregroundStyle(effectiveTheme.secondaryForeground.opacity(0.75))
+                        .padding(.top, 18)
+                        .padding(.bottom, isLandscape ? 44 : 96)
                         .accessibilityIdentifier("lyrics_source_footer")
                 }
-                .padding(.horizontal, 24)
+                .padding(.horizontal, isLandscape ? 20 : 24)
             }
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.05),
+                        .init(color: .black, location: 0.87),
+                        .init(color: .clear, location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
             .simultaneousGesture(
                 DragGesture(minimumDistance: 12)
                     .onChanged { _ in
                         guard document.syncMode.isSynced else { return }
-                        isManualScrolling = true
+                        if !isManualScrolling {
+                            isManualScrolling = true
+                            waveImpulse = 0
+                        }
                         manualScrollResetTask?.cancel()
                     }
                     .onEnded { _ in
@@ -311,28 +590,61 @@ struct ExpandedLyricsView: View {
                         }
                     }
             )
-            .onChange(of: activeIdx) { _, newIdx in
+            .onAppear {
+                lastFocalIndex = focalIdx
+                if let focalIdx, document.lines.indices.contains(focalIdx) {
+                    proxy.scrollTo(document.lines[focalIdx].id, anchor: focalAnchor)
+                }
+            }
+            .onChange(of: focalIdx) { _, newIdx in
+                let previous = lastFocalIndex
+                lastFocalIndex = newIdx
                 guard !isManualScrolling, let newIdx, document.lines.indices.contains(newIdx) else { return }
+
                 let targetId = document.lines[newIdx].id
                 if effectiveReduceAnimation {
-                    proxy.scrollTo(targetId, anchor: .center)
+                    proxy.scrollTo(targetId, anchor: focalAnchor)
                 } else {
-                    withAnimation(.timingCurve(0.41, 0.0, 0.12, 0.99, duration: 0.40)) {
-                        proxy.scrollTo(targetId, anchor: .center)
+                    triggerWaveCascadeIfAdvancing(from: previous, to: newIdx)
+                    withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
+                        proxy.scrollTo(targetId, anchor: focalAnchor)
                     }
                 }
             }
             .onChange(of: isManualScrolling) { _, manual in
-                guard !manual, let activeIdx, document.lines.indices.contains(activeIdx) else { return }
-                let targetId = document.lines[activeIdx].id
+                guard !manual, let focalIdx, document.lines.indices.contains(focalIdx) else { return }
+                let targetId = document.lines[focalIdx].id
                 if effectiveReduceAnimation {
-                    proxy.scrollTo(targetId, anchor: .center)
+                    proxy.scrollTo(targetId, anchor: focalAnchor)
                 } else {
-                    withAnimation(.timingCurve(0.41, 0.0, 0.12, 0.99, duration: 0.40)) {
-                        proxy.scrollTo(targetId, anchor: .center)
+                    withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
+                        proxy.scrollTo(targetId, anchor: focalAnchor)
                     }
                 }
             }
+        }
+    }
+
+    private func triggerWaveCascadeIfAdvancing(from previous: Int?, to next: Int) {
+        let style = lyricsService.animationStyle
+        guard !effectiveReduceAnimation,
+              style == .motion || style == .wave,
+              let previous,
+              next > previous,
+              next - previous <= 2
+        else {
+            return
+        }
+
+        // Prime lower lines with a brief downward lag without animation, then release to 0 so
+        // each line catches up along its per-line cascade delay like a soft elastic wave.
+        var instant = Transaction()
+        instant.disablesAnimations = true
+        withTransaction(instant) {
+            waveImpulse = 1.0
+        }
+        DispatchQueue.main.async {
+            waveImpulse = 0.0
         }
     }
 
@@ -341,98 +653,74 @@ struct ExpandedLyricsView: View {
         document: LyricsDocument,
         line: LyricsLine,
         index: Int,
-        activeIndex: Int?,
+        focalIndex: Int?,
+        isActive: Bool,
+        effectiveTime: Double,
         hasDuet: Bool
     ) -> some View {
         let isSynced = document.syncMode.isSynced
-        let isActive = isSynced && activeIndex == index
-        let distance = activeIndex.map { abs(index - $0) } ?? 0
+        let visual = LyricsMotionEngine.lineVisualState(
+            style: lyricsService.animationStyle,
+            lineIndex: index,
+            focalIndex: focalIndex,
+            isActive: isActive,
+            isBackground: line.isBackground,
+            isManualScrolling: isManualScrolling,
+            isSynced: isSynced,
+            reduceAnimation: effectiveReduceAnimation,
+            reduceBlur: reduceBlur
+        )
+
+        let fontSize = isLandscape ? max(18, visual.baseFontSize - 4) : visual.baseFontSize
+        let isTrailing = line.isOppositeAligned
         let style: LyricsAnimationStyle = effectiveReduceAnimation ? .plain : lyricsService.animationStyle
 
-        let baseFontSize: CGFloat = line.isBackground ? 23 : (isSynced ? 34 : 30)
-        let lineOpacity: Double = {
-            if !isSynced {
-                return line.isBackground ? 0.72 : 0.92
-            }
-            if isActive {
-                return line.isBackground ? 0.78 : 1.0
-            }
-            switch style {
-            case .motion:
-                return line.isBackground ? 0.28 : max(0.24, 0.46 - Double(min(distance, 4)) * 0.05)
-            case .lift:
-                return line.isBackground ? 0.30 : 0.40
-            case .wave:
-                return line.isBackground ? 0.30 : max(0.26, 0.55 - Double(min(distance, 5)) * 0.06)
-            case .plain:
-                return line.isBackground ? 0.36 : 0.45
-            }
-        }()
-
-        let lineScale: CGFloat = {
-            guard isSynced, !effectiveReduceAnimation else { return 1.0 }
-            switch style {
-            case .motion:
-                return isActive ? 1.03 : 0.98
-            case .lift:
-                return isActive ? 1.02 : 1.0
-            case .wave:
-                return isActive ? 1.04 : (distance == 1 ? 1.01 : 0.98)
-            case .plain:
-                return 1.0
-            }
-        }()
-
-        let yOffset: CGFloat = {
+        let liftOffsetY: CGFloat = {
             guard isSynced, !effectiveReduceAnimation else { return 0 }
             switch style {
             case .lift:
                 return isActive ? -4 : 0
             case .wave:
-                return isActive ? -3 : (distance == 1 ? -1 : 0)
+                let dist = focalIndex.map { abs(index - $0) } ?? 0
+                return isActive ? -3 : (dist == 1 ? -1 : 0)
             case .motion, .plain:
                 return 0
             }
         }()
 
-        let isTrailing = line.isOppositeAligned
         let xOffset: CGFloat = {
             guard isSynced, !effectiveReduceAnimation, style == .wave else { return 0 }
             return isActive ? (isTrailing ? -4 : 4) : 0
-        }()
-
-        let blurRadius: CGFloat = {
-            guard isSynced, !isActive, !effectiveReduceAnimation, !reduceBlur, style == .motion else {
-                return 0
-            }
-            return min(2.2, CGFloat(distance) * 0.55)
         }()
 
         let romanized = lyricsService.romanizationEnabled ? LyricsRomanizer.romanizeIfNonLatin(line.text) : nil
         let stackAlignment: HorizontalAlignment = isTrailing ? .trailing : .leading
         let frameAlignment: Alignment = isTrailing ? .trailing : .leading
         let scaleAnchor: UnitPoint = isTrailing ? .trailing : .leading
-        let duetInset: CGFloat = hasDuet ? 48 : 0
+        let duetInset: CGFloat = hasDuet ? (isLandscape ? 28 : 42) : 0
 
         let content = VStack(alignment: stackAlignment, spacing: 5) {
             if document.syncMode == .wordSynced && line.hasWordTimings {
-                wordSyncedText(
-                    document: document,
+                KaraokeLineTextView(
                     line: line,
                     isActiveLine: isActive,
-                    fontSize: baseFontSize
+                    effectiveTime: effectiveTime,
+                    fontSize: fontSize,
+                    primaryColor: effectiveTheme.primaryForeground,
+                    glowTint: effectiveTheme.isLightMode ? effectiveTheme.accentForeground : .white,
+                    reduceAnimation: effectiveReduceAnimation
                 )
             } else {
                 Text(line.text)
-                    .font(.system(size: baseFontSize, weight: line.isBackground ? .bold : .heavy))
-                    .foregroundStyle(.white)
+                    .font(.system(size: fontSize, weight: line.isBackground ? .bold : .heavy))
+                    .foregroundStyle(effectiveTheme.primaryForeground)
                     .lineSpacing(isSynced ? 6 : 5)
             }
 
             if let romanized {
                 Text(romanized)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .font(.system(size: isLandscape ? 16 : 19, weight: .bold))
+                    .foregroundStyle(effectiveTheme.primaryForeground.opacity(0.84))
                     .lineSpacing(4)
             }
         }
@@ -440,21 +728,38 @@ struct ExpandedLyricsView: View {
         .padding(.leading, isTrailing ? duetInset : 0)
         .padding(.trailing, isTrailing ? 0 : duetInset)
         .frame(maxWidth: .infinity, alignment: frameAlignment)
-        .opacity(lineOpacity)
-        .scaleEffect(lineScale, anchor: scaleAnchor)
-        .offset(x: xOffset, y: yOffset)
-        .blur(radius: blurRadius)
+        .opacity(visual.opacity)
+        .scaleEffect(visual.scale, anchor: scaleAnchor)
+        .offset(x: xOffset, y: liftOffsetY)
+        .blur(radius: visual.blurRadius)
         .animation(
-            effectiveReduceAnimation ? nil : .timingCurve(0.41, 0.0, 0.12, 0.99, duration: 0.36),
-            value: activeIndex
+            effectiveReduceAnimation ? nil : .easeOut(duration: 0.22),
+            value: isManualScrolling
+        )
+        .animation(
+            effectiveReduceAnimation ? nil : .spring(response: 0.44, dampingFraction: 0.86),
+            value: isActive
+        )
+        .animation(
+            effectiveReduceAnimation ? nil : .spring(response: 0.46, dampingFraction: 0.86),
+            value: focalIndex
+        )
+        // Staggered wave catch-up offset with per-line cascade delay
+        .offset(y: effectiveReduceAnimation ? 0 : waveImpulse * visual.waveOffsetPoints)
+        .animation(
+            effectiveReduceAnimation
+                ? nil
+                : .spring(response: 0.48, dampingFraction: 0.82).delay(visual.cascadeDelaySeconds),
+            value: waveImpulse
         )
 
         if let start = line.startTime {
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                manualScrollResetTask?.cancel()
                 isManualScrolling = false
                 let target = max(0, start - document.offsetSeconds - lyricsService.currentOffsetSeconds)
-                onSeek(target)
+                jumpPlayhead(to: target)
             } label: {
                 content
                     .contentShape(Rectangle())
@@ -466,84 +771,225 @@ struct ExpandedLyricsView: View {
         }
     }
 
-    /// Renders word-by-word highlighting strictly when the provider supplied real word timings.
-    private func wordSyncedText(
-        document: LyricsDocument,
-        line: LyricsLine,
-        isActiveLine: Bool,
-        fontSize: CGFloat
-    ) -> Text {
-        let activeWordIdx = isActiveLine
-            ? document.activeWordIndex(
-                in: line,
-                at: currentTimeSeconds,
-                userOffsetSeconds: lyricsService.currentOffsetSeconds
-            )
-            : nil
-        let weight: Font.Weight = line.isBackingVocal ? .bold : .heavy
+    // MARK: - Floating Bottom Glass Dock (Portrait & Compact Landscape)
 
-        return line.words.enumerated().reduce(Text("")) { partial, pair in
-            let (idx, word) = pair
-            let color: Color
-            if !isActiveLine {
-                color = .white
-            } else if let activeWordIdx {
-                color = idx <= activeWordIdx ? .white : .white.opacity(0.42)
-            } else {
-                color = .white.opacity(0.42)
-            }
-            return partial + Text(word.text)
-                .font(.system(size: fontSize, weight: weight))
-                .foregroundColor(color)
+    @ViewBuilder
+    private func bottomGlassDock(displayedTime: Double) -> some View {
+        if isLandscape {
+            compactLandscapeDock(displayedTime: displayedTime)
+        } else {
+            portraitGlassDock(displayedTime: displayedTime)
         }
     }
 
-    // MARK: - Compact Bottom Dock
+    private func portraitGlassDock(displayedTime: Double) -> some View {
+        VStack(spacing: 10) {
+            VStack(spacing: 4) {
+                ReChordThinSlider(
+                    value: Binding(
+                        get: { displayedTime },
+                        set: { scrubValue = $0 }
+                    ),
+                    in: 0...effectiveDuration,
+                    idleHeight: 5,
+                    activeHeight: 9,
+                    tint: effectiveTheme.primaryForeground,
+                    accessibilityLabel: "Playback Position",
+                    onEditingChanged: { editing in
+                        isScrubbing = editing
+                        if !editing {
+                            jumpPlayhead(to: scrubValue)
+                        } else {
+                            scrubValue = displayedTime
+                        }
+                    }
+                )
+                .accessibilityIdentifier("lyrics_scrubber")
 
-    private var bottomDock: some View {
-        HStack(spacing: 16) {
-            dockButton("backward.fill", label: "Previous Track", action: onPrevious)
-            dockButton(isPlaying ? "pause.fill" : "play.fill", label: isPlaying ? "Pause" : "Play", action: onTogglePlayPause)
-            dockButton("forward.fill", label: "Next Track", action: onNext)
-
-            Spacer()
-
-            Button(action: onClose) {
-                Image(systemName: "quote.bubble.fill")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.black)
-                    .frame(width: 44, height: 44)
-                    .background(accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                HStack {
+                    Text(TimeFormatting.mmss(displayedTime))
+                        .contentTransition(.numericText(countsDown: false))
+                        .animation(
+                            effectiveReduceAnimation ? nil : .easeInOut(duration: 0.22),
+                            value: Int(displayedTime)
+                        )
+                    Spacer()
+                    Text(TimeFormatting.mmss(effectiveDuration))
+                }
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(effectiveTheme.secondaryForeground)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Hide Lyrics")
 
-            Button(action: onOpenQueue) {
-                Image(systemName: "list.bullet")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 44, height: 44)
-                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            HStack(spacing: 0) {
+                Button(action: onClose) {
+                    Image(systemName: "quote.bubble.fill")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(effectiveTheme.accentForeground)
+                        .frame(width: 40, height: 40)
+                        .background(effectiveTheme.glassDiscFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Hide Lyrics")
+
+                Spacer()
+
+                SkipConveyorButton(
+                    isForward: false,
+                    tint: effectiveTheme.primaryForeground,
+                    iconSize: 22,
+                    action: onPrevious
+                )
+
+                circularPlayPauseButton(diameter: 54, iconSize: 23)
+                    .padding(.horizontal, 14)
+
+                SkipConveyorButton(
+                    isForward: true,
+                    tint: effectiveTheme.primaryForeground,
+                    iconSize: 22,
+                    action: onNext
+                )
+
+                Spacer()
+
+                Button(action: onOpenQueue) {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(effectiveTheme.primaryForeground.opacity(0.88))
+                        .frame(width: 40, height: 40)
+                        .background(effectiveTheme.glassDiscFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Show Queue")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Show Queue")
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
         .padding(.top, 12)
-        .padding(.bottom, 18)
-        .background(.black.opacity(0.24))
+        .padding(.bottom, 12)
+        .background(glassSurfaceBackground(cornerRadius: 24))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(effectiveTheme.isLightMode ? 0.10 : 0.30), radius: 16, y: 6)
     }
 
-    private func dockButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(accentColor)
-                .frame(width: 46, height: 46)
-                .background(.white.opacity(0.14), in: Circle())
+    private func compactLandscapeDock(displayedTime: Double) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onPrevious) {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(effectiveTheme.primaryForeground)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Previous Track")
+
+            circularPlayPauseButton(diameter: 34, iconSize: 15)
+
+            Button(action: onNext) {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(effectiveTheme.primaryForeground)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Next Track")
+
+            Text(TimeFormatting.mmss(displayedTime))
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(effectiveTheme.secondaryForeground)
+                .contentTransition(.numericText(countsDown: false))
+                .animation(
+                    effectiveReduceAnimation ? nil : .easeInOut(duration: 0.22),
+                    value: Int(displayedTime)
+                )
+                .frame(minWidth: 34, alignment: .trailing)
+
+            ReChordThinSlider(
+                value: Binding(
+                    get: { displayedTime },
+                    set: { scrubValue = $0 }
+                ),
+                in: 0...effectiveDuration,
+                idleHeight: 4,
+                activeHeight: 8,
+                tint: effectiveTheme.primaryForeground,
+                accessibilityLabel: "Playback Position",
+                onEditingChanged: { editing in
+                    isScrubbing = editing
+                    if !editing {
+                        jumpPlayhead(to: scrubValue)
+                    } else {
+                        scrubValue = displayedTime
+                    }
+                }
+            )
+            .accessibilityIdentifier("lyrics_scrubber")
+
+            Text(TimeFormatting.mmss(effectiveDuration))
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(effectiveTheme.secondaryForeground)
+                .frame(minWidth: 34, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(glassSurfaceBackground(cornerRadius: 20))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.7)
+        )
+    }
+
+    private func circularPlayPauseButton(diameter: CGFloat, iconSize: CGFloat) -> some View {
+        let iconTint: Color = effectiveTheme.isLightMode ? .white : .black
+        return Button {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            onTogglePlayPause()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(effectiveTheme.primaryForeground)
+                    .frame(width: diameter, height: diameter)
+                    .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+
+                Image(systemName: "play.fill")
+                    .font(.system(size: iconSize, weight: .bold))
+                    .foregroundStyle(iconTint)
+                    .opacity(isPlaying ? 0 : 1)
+                    .scaleEffect(isPlaying ? 0.55 : 1.0)
+                    .offset(x: 1)
+
+                Image(systemName: "pause.fill")
+                    .font(.system(size: iconSize, weight: .bold))
+                    .foregroundStyle(iconTint)
+                    .opacity(isPlaying ? 1 : 0)
+                    .scaleEffect(isPlaying ? 1.0 : 0.55)
+            }
+            .animation(
+                effectiveReduceAnimation ? nil : .spring(response: 0.30, dampingFraction: 0.68),
+                value: isPlaying
+            )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .accessibilityLabel(isPlaying ? "Pause" : "Play")
+    }
+
+    @ViewBuilder
+    private func glassSurfaceBackground(cornerRadius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if effectiveTheme.isLightMode {
+            shape
+                .fill(.regularMaterial)
+                .overlay(shape.fill(effectiveTheme.glassDiscFill.opacity(0.45)))
+        } else if reduceBlur {
+            shape
+                .fill(Color.black.opacity(0.72))
+        } else {
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay(shape.fill(Color.black.opacity(0.28)))
+        }
     }
 }
 
@@ -554,42 +1000,59 @@ private enum PreviewLyricsFixtures {
         relativePath: "ytm://preview",
         fileName: "preview.m4a",
         format: .m4a,
-        title: "Lemon",
-        artist: "Kenshi Yonezu",
-        album: "STRAY SHEEP",
-        durationSeconds: 256,
+        title: "Just the Way You Are",
+        artist: "Bruno Mars",
+        album: "Doo-Wops & Hooligans",
+        durationSeconds: 220,
         youtubeVideoId: "preview"
     )
 
     static let wordSyncedDoc = LyricsDocument(
-        provider: "BetterLyrics",
+        provider: "BiniLyrics",
         syncMode: .wordSynced,
         lines: [
             LyricsLine(
                 id: 0,
-                startTime: 10,
-                endTime: 14,
-                text: "Midnight city lights are fading slow",
+                startTime: 6.0,
+                endTime: 9.5,
+                text: "Oh, oh-oh-oh",
                 words: [
-                    LyricsWord(id: 0, startTime: 10.0, endTime: 11.0, text: "Midnight "),
-                    LyricsWord(id: 1, startTime: 11.0, endTime: 11.8, text: "city "),
-                    LyricsWord(id: 2, startTime: 11.8, endTime: 12.6, text: "lights "),
-                    LyricsWord(id: 3, startTime: 12.6, endTime: 13.3, text: "are fading "),
-                    LyricsWord(id: 4, startTime: 13.3, endTime: 14.0, text: "slow"),
-                ]
+                    LyricsWord(id: 0, startTime: 6.0, endTime: 7.4, text: "Oh, "),
+                    LyricsWord(id: 1, startTime: 7.4, endTime: 8.1, text: "oh-"),
+                    LyricsWord(id: 2, startTime: 8.1, endTime: 8.8, text: "oh-"),
+                    LyricsWord(id: 3, startTime: 8.8, endTime: 9.5, text: "oh"),
+                ],
+                isBackground: true,
+                isOppositeAligned: true
             ),
             LyricsLine(
                 id: 1,
-                startTime: 14,
-                endTime: 18,
-                text: "Waiting on the avenue",
+                startTime: 10.0,
+                endTime: 14.5,
+                text: "Oh, her eyes, her eyes make the stars look like they're not shinin'",
                 words: [
-                    LyricsWord(id: 0, startTime: 14.0, endTime: 15.2, text: "Waiting "),
-                    LyricsWord(id: 1, startTime: 15.2, endTime: 16.5, text: "on the "),
-                    LyricsWord(id: 2, startTime: 16.5, endTime: 18.0, text: "avenue"),
+                    LyricsWord(id: 0, startTime: 10.0, endTime: 10.5, text: "Oh, "),
+                    LyricsWord(id: 1, startTime: 10.5, endTime: 10.9, text: "her "),
+                    LyricsWord(id: 2, startTime: 10.9, endTime: 11.4, text: "eyes, "),
+                    LyricsWord(id: 3, startTime: 11.4, endTime: 11.8, text: "her "),
+                    LyricsWord(id: 4, startTime: 11.8, endTime: 12.2, text: "eyes "),
+                    LyricsWord(id: 5, startTime: 12.2, endTime: 12.6, text: "make "),
+                    LyricsWord(id: 6, startTime: 12.6, endTime: 12.9, text: "the "),
+                    LyricsWord(id: 7, startTime: 12.9, endTime: 13.3, text: "stars "),
+                    LyricsWord(id: 8, startTime: 13.3, endTime: 13.6, text: "look "),
+                    LyricsWord(id: 9, startTime: 13.6, endTime: 13.9, text: "like "),
+                    LyricsWord(id: 10, startTime: 13.9, endTime: 14.1, text: "they're "),
+                    LyricsWord(id: 11, startTime: 14.1, endTime: 14.3, text: "not "),
+                    LyricsWord(id: 12, startTime: 14.3, endTime: 14.4, text: "shi"),
+                    LyricsWord(id: 13, startTime: 14.4, endTime: 14.5, text: "nin'"),
                 ]
             ),
-            LyricsLine(id: 2, startTime: 18, endTime: 22, text: "(ooh, ooh)", isBackingVocal: true),
+            LyricsLine(
+                id: 2,
+                startTime: 15.0,
+                endTime: 19.0,
+                text: "Her hair, her hair falls perfectly without her tryin'"
+            ),
         ]
     )
 
@@ -617,7 +1080,8 @@ private enum PreviewLyricsFixtures {
     service.applyPreviewState(.loaded(PreviewLyricsFixtures.wordSyncedDoc), query: LyricsQuery(track: PreviewLyricsFixtures.sampleTrack))
     return ExpandedLyricsView(
         track: PreviewLyricsFixtures.sampleTrack,
-        currentTimeSeconds: 12.2,
+        currentTimeSeconds: 13.1,
+        durationSeconds: 220,
         accentColor: .white,
         lyricsService: service,
         onSeek: { _ in },
@@ -640,6 +1104,7 @@ private enum PreviewLyricsFixtures {
     return ExpandedLyricsView(
         track: PreviewLyricsFixtures.sampleTrack,
         currentTimeSeconds: 11.0,
+        durationSeconds: 256,
         accentColor: .white,
         lyricsService: service,
         onSeek: { _ in },
@@ -660,6 +1125,7 @@ private enum PreviewLyricsFixtures {
     return ExpandedLyricsView(
         track: PreviewLyricsFixtures.sampleTrack,
         currentTimeSeconds: 0,
+        durationSeconds: 220,
         accentColor: .white,
         lyricsService: service,
         onSeek: { _ in },
@@ -680,6 +1146,7 @@ private enum PreviewLyricsFixtures {
     return ExpandedLyricsView(
         track: PreviewLyricsFixtures.sampleTrack,
         currentTimeSeconds: 0,
+        durationSeconds: 220,
         accentColor: .white,
         lyricsService: service,
         onSeek: { _ in },
