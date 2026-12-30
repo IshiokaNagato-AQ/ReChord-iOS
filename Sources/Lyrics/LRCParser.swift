@@ -20,6 +20,7 @@ public enum LRCParser {
 
         var offsetSeconds: Double = 0
         var parsedEntries: [(start: Double, text: String, words: [LyricsWord], agent: String?)] = []
+        var emptyEndTimestamps: [Double] = []
         var hasAnyWordTimings = false
 
         let lineTagPattern = #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
@@ -69,7 +70,12 @@ public enum LRCParser {
             }
 
             var bodyRaw = String(trimmed[lastMatchEnd...]).trimmingCharacters(in: .whitespaces)
-            guard !bodyRaw.isEmpty else { continue }
+            guard !bodyRaw.isEmpty else {
+                // Preserve blank timestamp markers (e.g. `[01:15.20]`) as explicit end-of-line caps
+                // so mid-song instrumental interludes can trigger without guessing fake end times.
+                emptyEndTimestamps.append(contentsOf: timestamps)
+                continue
+            }
 
             var lineAgent: String?
             let bodyNSRange = NSRange(bodyRaw.startIndex..., in: bodyRaw)
@@ -106,11 +112,16 @@ public enum LRCParser {
         }
 
         parsedEntries.sort { $0.start < $1.start }
+        emptyEndTimestamps.sort()
 
         var lines: [LyricsLine] = []
         lines.reserveCapacity(parsedEntries.count)
         for (idx, entry) in parsedEntries.enumerated() {
             let nextStart = (idx + 1 < parsedEntries.count) ? parsedEntries[idx + 1].start : nil
+            let explicitEmptyCap = emptyEndTimestamps.first { ts in
+                ts > entry.start && (nextStart == nil || ts < nextStart!)
+            }
+            let upperBound = explicitEmptyCap ?? nextStart
             let finalizedWords: [LyricsWord]
             if !entry.words.isEmpty {
                 var updated: [LyricsWord] = []
@@ -119,8 +130,8 @@ public enum LRCParser {
                     let end: Double
                     if wIdx + 1 < entry.words.count {
                         end = max(word.startTime, entry.words[wIdx + 1].startTime)
-                    } else if let nextStart, nextStart > word.startTime {
-                        end = nextStart
+                    } else if let upperBound, upperBound > word.startTime {
+                        end = upperBound
                     } else {
                         end = word.startTime + 0.8
                     }
@@ -131,7 +142,7 @@ public enum LRCParser {
                 finalizedWords = []
             }
 
-            let lineEnd = finalizedWords.last?.endTime ?? nextStart
+            let lineEnd = finalizedWords.last?.endTime ?? upperBound
             lines.append(LyricsLine(
                 id: idx,
                 startTime: entry.start,

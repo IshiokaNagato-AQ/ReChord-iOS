@@ -585,4 +585,353 @@ final class LyricsEngineTests: XCTestCase {
         let custom = URL(string: "https://example.com/cover.png")!
         XCTAssertEqual(ArtworkURLResolver.highResURL(from: custom), custom)
     }
+
+    // MARK: - Cinematic Lyrics Motion Engine Tests
+
+    func testPlayheadClockInterpolatesPausedSeekAndDriftClamp() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let playingClock = LyricsPlayheadClock(
+            anchorPlaybackTime: 10.0,
+            anchorDate: t0,
+            isPlaying: true,
+            durationSeconds: 200.0
+        )
+
+        XCTAssertEqual(playingClock.interpolatedTime(at: t0.addingTimeInterval(0.2)), 10.2, accuracy: 0.001)
+        // Clamps forward extrapolation at 0.6 s to guard against audio buffer stalls
+        XCTAssertEqual(
+            playingClock.interpolatedTime(at: t0.addingTimeInterval(2.0)),
+            10.0 + LyricsPlayheadClock.maxForwardExtrapolationSeconds,
+            accuracy: 0.001
+        )
+
+        // Paused clock freezes at anchor
+        let pausedClock = LyricsPlayheadClock(
+            anchorPlaybackTime: 10.0,
+            anchorDate: t0,
+            isPlaying: false,
+            durationSeconds: 200.0
+        )
+        XCTAssertEqual(pausedClock.interpolatedTime(at: t0.addingTimeInterval(1.0)), 10.0, accuracy: 0.001)
+
+        // Unknown duration (0) must not clamp playhead to 0
+        let unknownDurationClock = LyricsPlayheadClock(
+            anchorPlaybackTime: 10.0,
+            anchorDate: t0,
+            isPlaying: true,
+            durationSeconds: 0
+        )
+        XCTAssertEqual(unknownDurationClock.interpolatedTime(at: t0.addingTimeInterval(0.2)), 10.2, accuracy: 0.001)
+
+        // Backward and forward seek discontinuities snap immediately
+        let seekBack = playingClock.synced(
+            playbackTime: 5.0,
+            isPlaying: true,
+            durationSeconds: 200.0,
+            now: t0.addingTimeInterval(0.2)
+        )
+        XCTAssertEqual(seekBack.interpolatedTime(at: t0.addingTimeInterval(0.2)), 5.0, accuracy: 0.001)
+
+        let seekForward = playingClock.synced(
+            playbackTime: 180.0,
+            isPlaying: true,
+            durationSeconds: 200.0,
+            now: t0.addingTimeInterval(0.2)
+        )
+        XCTAssertEqual(seekForward.interpolatedTime(at: t0.addingTimeInterval(0.2)), 180.0, accuracy: 0.001)
+    }
+
+    func testOverlappingActiveLinesAndPreScrollLookahead() {
+        let doc = LyricsDocument(
+            provider: "BiniLyrics",
+            syncMode: .wordSynced,
+            lines: [
+                LyricsLine(id: 0, startTime: 7.5, endTime: 11.0, text: "Main verse lead", isBackground: false),
+                LyricsLine(id: 1, startTime: 8.5, endTime: 11.0, text: "echo backing", isBackground: true),
+                LyricsLine(id: 2, startTime: 11.2, endTime: 14.0, text: "Next lead vocal", isBackground: false, agent: "v1", isOppositeAligned: false),
+                LyricsLine(id: 3, startTime: 12.0, endTime: 14.0, text: "Duet harmony", isBackground: false, agent: "v2", isOppositeAligned: true),
+            ]
+        )
+
+        // Overlapping x-bg stays simultaneously active while lead keeps scroll focus
+        XCTAssertEqual(doc.activeLineIndices(at: 9.0), Set([0, 1]))
+        XCTAssertEqual(doc.focalLineIndex(at: 9.0), 0)
+
+        // ~180ms pre-scroll lookahead advances focal line before line 2 begins
+        XCTAssertEqual(doc.focalLineIndex(at: 11.05), 2)
+
+        // Overlapping duet leads both active; newest active lead takes scroll focus
+        XCTAssertEqual(doc.activeLineIndices(at: 12.5), Set([2, 3]))
+        XCTAssertEqual(doc.focalLineIndex(at: 12.5), 3)
+
+        // Standalone intro backing vocal takes focus when no lead is active
+        let introBGDoc = LyricsDocument(
+            provider: "BiniLyrics",
+            syncMode: .wordSynced,
+            lines: [
+                LyricsLine(id: 0, startTime: 1.0, endTime: 4.0, text: "Oh, oh-oh-oh", isBackground: true, isOppositeAligned: true),
+                LyricsLine(id: 1, startTime: 5.0, endTime: 8.0, text: "Oh, her eyes", isBackground: false),
+            ]
+        )
+        XCTAssertEqual(introBGDoc.activeLineIndices(at: 2.0), Set([0]))
+        XCTAssertEqual(introBGDoc.focalLineIndex(at: 2.0), 0)
+
+        // Line with nil endTime must not stay stuck once the next line starts
+        let openEndedDoc = LyricsDocument(
+            provider: "LRCLIB",
+            syncMode: .lineSynced,
+            lines: [
+                LyricsLine(id: 0, startTime: 1.0, endTime: nil, text: "First"),
+                LyricsLine(id: 1, startTime: 5.0, endTime: nil, text: "Second"),
+            ]
+        )
+        XCTAssertEqual(openEndedDoc.activeLineIndices(at: 5.5), Set([1]))
+    }
+
+    func testWordSweepProgressAndDurationScaledBloomAndLift() {
+        let fastWord = LyricsWord(id: 0, startTime: 10.0, endTime: 10.15, text: "execute")
+        let fastMid = LyricsMotionEngine.wordVisualState(for: fastWord, at: 10.075)
+        XCTAssertEqual(fastMid.progress, 0.5, accuracy: 0.01)
+        XCTAssertTrue(fastMid.isActive)
+        XCTAssertLessThanOrEqual(fastMid.liftPoints, 0.7)
+        XCTAssertLessThanOrEqual(fastMid.glowIntensity, 0.25)
+
+        let sustainedWord = LyricsWord(id: 1, startTime: 10.0, endTime: 11.2, text: "shinin'")
+        let sustainedMid = LyricsMotionEngine.wordVisualState(for: sustainedWord, at: 10.6)
+        XCTAssertEqual(sustainedMid.progress, 0.5, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(sustainedMid.liftPoints, 2.2)
+        XCTAssertGreaterThanOrEqual(sustainedMid.glowIntensity, 0.65)
+
+        let sustainedDone = LyricsMotionEngine.wordVisualState(for: sustainedWord, at: 11.3)
+        XCTAssertEqual(sustainedDone.progress, 1.0, accuracy: 0.001)
+        XCTAssertEqual(sustainedDone.liftPoints, 0, accuracy: 0.001)
+        XCTAssertEqual(sustainedDone.glowIntensity, 0, accuracy: 0.001)
+        XCTAssertFalse(sustainedDone.isActive)
+
+        // Zero-duration word never yields NaN or invalid bounds
+        let zeroWord = LyricsWord(id: 2, startTime: 5.0, endTime: 5.0, text: "!")
+        let zeroState = LyricsMotionEngine.wordVisualState(for: zeroWord, at: 5.01)
+        XCTAssertFalse(zeroState.progress.isNaN)
+        XCTAssertGreaterThanOrEqual(zeroState.progress, 0)
+        XCTAssertLessThanOrEqual(zeroState.progress, 1)
+
+        // Reduce Animation disables lift & glow while keeping progress accurate
+        let reduced = LyricsMotionEngine.wordVisualState(for: sustainedWord, at: 10.6, reduceAnimation: true)
+        XCTAssertEqual(reduced.progress, 0.5, accuracy: 0.01)
+        XCTAssertEqual(reduced.liftPoints, 0, accuracy: 0.001)
+        XCTAssertEqual(reduced.glowIntensity, 0, accuracy: 0.001)
+    }
+
+    func testInstrumentalInterludeDetectionAndThreeDotProgress() {
+        let doc = LyricsDocument(
+            provider: "BiniLyrics",
+            syncMode: .wordSynced,
+            lines: [
+                LyricsLine(id: 0, startTime: 6.0, endTime: 10.0, text: "First verse"),
+                LyricsLine(id: 1, startTime: 16.0, endTime: 18.0, text: "After interlude"),
+                LyricsLine(id: 2, startTime: 20.5, endTime: 24.0, text: "Short breath only"),
+            ]
+        )
+
+        // Intro interlude (>= 4s before line 0)
+        let intro = LyricsMotionEngine.interludeState(in: doc, at: 3.0)
+        XCTAssertNotNil(intro)
+        XCTAssertNil(intro?.anchorAfterLineIndex)
+        XCTAssertEqual(intro?.progress ?? -1, 3.0 / 5.75, accuracy: 0.05)
+        XCTAssertEqual(intro?.dotActivations.count, 3)
+        XCTAssertGreaterThan(intro?.dotActivations[0] ?? 0, intro?.dotActivations[2] ?? 1)
+
+        // Collapses right before vocals enter (< 0.25s remaining)
+        XCTAssertNil(LyricsMotionEngine.interludeState(in: doc, at: 5.9))
+
+        // Mid-song interlude (6s gap: 10.0 -> 16.0)
+        let mid = LyricsMotionEngine.interludeState(in: doc, at: 13.0)
+        XCTAssertNotNil(mid)
+        XCTAssertEqual(mid?.anchorAfterLineIndex, 0)
+        XCTAssertGreaterThan(mid?.progress ?? 0, 0.4)
+        XCTAssertLessThan(mid?.progress ?? 1, 0.6)
+
+        // Short gap (2.5s: 18.0 -> 20.5) does not trigger interlude dots
+        XCTAssertNil(LyricsMotionEngine.interludeState(in: doc, at: 19.2))
+
+        // Standard LRC without explicit empty end markers: intro works, mid-song never fakes end times
+        let lrcDoc = LyricsDocument(
+            provider: "LRCLIB",
+            syncMode: .lineSynced,
+            lines: [
+                LyricsLine(id: 0, startTime: 8.0, endTime: 20.0, text: "Line one"),
+                LyricsLine(id: 1, startTime: 20.0, endTime: 25.0, text: "Line two"),
+            ]
+        )
+        XCTAssertNotNil(LyricsMotionEngine.interludeState(in: lrcDoc, at: 4.0))
+        XCTAssertNil(LyricsMotionEngine.interludeState(in: lrcDoc, at: 15.0))
+    }
+
+    func testLineVisualStateBlurCascadeAndDragToUnblur() {
+        let idle = LyricsMotionEngine.lineVisualState(
+            style: .motion,
+            lineIndex: 5,
+            focalIndex: 2,
+            isActive: false,
+            isBackground: false,
+            isManualScrolling: false,
+            isSynced: true,
+            reduceAnimation: false,
+            reduceBlur: false
+        )
+        XCTAssertEqual(idle.blurRadius, 3.45, accuracy: 0.05)
+        XCTAssertEqual(idle.cascadeDelaySeconds, 0.084, accuracy: 0.005)
+        XCTAssertGreaterThan(idle.waveOffsetPoints, 0)
+
+        let dragging = LyricsMotionEngine.lineVisualState(
+            style: .motion,
+            lineIndex: 5,
+            focalIndex: 2,
+            isActive: false,
+            isBackground: false,
+            isManualScrolling: true,
+            isSynced: true,
+            reduceAnimation: false,
+            reduceBlur: false
+        )
+        XCTAssertEqual(dragging.blurRadius, 0, accuracy: 0.001)
+        XCTAssertEqual(dragging.cascadeDelaySeconds, 0, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(dragging.opacity, 0.55)
+
+        let noBlur = LyricsMotionEngine.lineVisualState(
+            style: .motion,
+            lineIndex: 5,
+            focalIndex: 2,
+            isActive: false,
+            isBackground: false,
+            isManualScrolling: false,
+            isSynced: true,
+            reduceAnimation: false,
+            reduceBlur: true
+        )
+        XCTAssertEqual(noBlur.blurRadius, 0, accuracy: 0.001)
+
+        // Lead vs background fixed typography (no mid-song reflow)
+        let activeLead = LyricsMotionEngine.lineVisualState(
+            style: .motion,
+            lineIndex: 2,
+            focalIndex: 2,
+            isActive: true,
+            isBackground: false,
+            isManualScrolling: false,
+            isSynced: true,
+            reduceAnimation: false,
+            reduceBlur: false
+        )
+        let activeBG = LyricsMotionEngine.lineVisualState(
+            style: .motion,
+            lineIndex: 3,
+            focalIndex: 2,
+            isActive: true,
+            isBackground: true,
+            isManualScrolling: false,
+            isSynced: true,
+            reduceAnimation: false,
+            reduceBlur: false
+        )
+        XCTAssertEqual(activeLead.baseFontSize, 30, accuracy: 0.001)
+        XCTAssertEqual(activeLead.opacity, 1.0, accuracy: 0.001)
+        XCTAssertEqual(activeBG.baseFontSize, 21, accuracy: 0.001)
+        XCTAssertEqual(activeBG.opacity, 0.82, accuracy: 0.001)
+    }
+
+    func testWordClusterGroupingKeepsMultiSyllableWordsTogetherAndWrapsCJK() {
+        let latinWords = [
+            LyricsWord(id: 0, startTime: 1.0, endTime: 1.3, text: "shi"),
+            LyricsWord(id: 1, startTime: 1.3, endTime: 1.8, text: "nin' "),
+            LyricsWord(id: 2, startTime: 1.8, endTime: 2.2, text: "bright"),
+        ]
+        let latinClusters = LyricsMotionEngine.groupWordClusters(latinWords)
+        XCTAssertEqual(latinClusters.count, 2)
+        XCTAssertEqual(latinClusters[0].words.map(\.text), ["shi", "nin' "])
+        XCTAssertTrue(latinClusters[0].hasTrailingSpace)
+        XCTAssertEqual(latinClusters[1].words.map(\.text), ["bright"])
+
+        let cjkWords = [
+            LyricsWord(id: 0, startTime: 1.0, endTime: 1.2, text: "夢"),
+            LyricsWord(id: 1, startTime: 1.2, endTime: 1.4, text: "な"),
+            LyricsWord(id: 2, startTime: 1.4, endTime: 1.6, text: "ら"),
+            LyricsWord(id: 3, startTime: 1.6, endTime: 1.8, text: "ば"),
+            LyricsWord(id: 4, startTime: 1.8, endTime: 2.0, text: "。"),
+        ]
+        let cjkClusters = LyricsMotionEngine.groupWordClusters(cjkWords)
+        XCTAssertEqual(cjkClusters.count, 4)
+        XCTAssertEqual(cjkClusters.map { $0.words.map(\.text) }, [["夢"], ["な"], ["ら"], ["ば", "。"]])
+
+        // Mixed Latin + punctuation + empty token + CJK
+        let mixedWords = [
+            LyricsWord(id: 0, startTime: 0.0, endTime: 0.2, text: "world."),
+            LyricsWord(id: 1, startTime: 0.2, endTime: 0.4, text: "exe"),
+            LyricsWord(id: 2, startTime: 0.4, endTime: 0.6, text: "cute"),
+            LyricsWord(id: 3, startTime: 0.6, endTime: 0.9, text: "(me); "),
+            LyricsWord(id: 4, startTime: 0.9, endTime: 0.9, text: ""),
+            LyricsWord(id: 5, startTime: 1.0, endTime: 1.2, text: "夢"),
+            LyricsWord(id: 6, startTime: 1.2, endTime: 1.3, text: "。"),
+        ]
+        let mixedClusters = LyricsMotionEngine.groupWordClusters(mixedWords)
+        XCTAssertEqual(mixedClusters.count, 2)
+        XCTAssertEqual(mixedClusters[0].words.map(\.text), ["world.", "exe", "cute", "(me); "])
+        XCTAssertEqual(mixedClusters[1].words.map(\.text), ["夢", "。"])
+    }
+
+    func testLRCEmptyTimestampCapsEndTimeForMidSongInterludes() {
+        let raw = """
+        [00:02.00]
+        [00:05.00]First line
+        [00:09.00]
+        [00:11.00]
+        [00:16.00]Second line
+        """
+        let doc = LRCParser.parseLRC(raw, provider: "LRCLIB")
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.lines.count, 2)
+        XCTAssertEqual(doc?.lines[0].id, 0)
+        XCTAssertEqual(doc?.lines[0].startTime ?? -1, 5.0, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[0].endTime ?? -1, 9.0, accuracy: 0.001)
+        XCTAssertEqual(doc?.lines[1].id, 1)
+        XCTAssertEqual(doc?.lines[1].startTime ?? -1, 16.0, accuracy: 0.001)
+
+        if let doc {
+            let interlude = LyricsMotionEngine.interludeState(in: doc, at: 12.5)
+            XCTAssertNotNil(interlude)
+            XCTAssertEqual(interlude?.anchorAfterLineIndex, 0)
+        }
+    }
+
+    func testLyricsMatchValidatorHandlesPunctuatedTitlesLikeWorldExecuteMe() {
+        let query = LyricsQuery(
+            title: "world.execute(me);",
+            artist: "Mili",
+            durationSeconds: 211
+        )
+        XCTAssertTrue(LyricsMatchValidator.isAcceptableMatch(
+            query: query,
+            candidateTitle: "world.execute(me);",
+            candidateArtist: "Mili",
+            candidateDuration: 211
+        ))
+        XCTAssertTrue(LyricsMatchValidator.isAcceptableMatch(
+            query: query,
+            candidateTitle: "world.execute (me)",
+            candidateArtist: "Project Mili",
+            candidateDuration: 212
+        ))
+        XCTAssertTrue(LyricsMatchValidator.isAcceptableMatch(
+            query: query,
+            candidateTitle: "world execute me",
+            candidateArtist: "Mili",
+            candidateDuration: 210
+        ))
+        XCTAssertFalse(LyricsMatchValidator.isAcceptableMatch(
+            query: query,
+            candidateTitle: "world.execute(me);",
+            candidateArtist: "Mili",
+            candidateDuration: 250
+        ))
+    }
 }

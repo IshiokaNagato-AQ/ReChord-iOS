@@ -229,6 +229,68 @@ public struct LyricsDocument: Codable, Equatable, Sendable {
         }
         return active
     }
+
+    /// Returns all concurrently active line indices at `playbackTime`, supporting simultaneous
+    /// overlapping lead, duet (`v1`/`v2`), and `x-bg` backing vocal lines.
+    public func activeLineIndices(at playbackTime: Double, userOffsetSeconds: Double = 0) -> Set<Int> {
+        guard syncMode.isSynced, !lines.isEmpty else { return [] }
+        let effective = playbackTime + offsetSeconds + userOffsetSeconds
+        var active: Set<Int> = []
+
+        for (idx, line) in lines.enumerated() {
+            guard let start = line.startTime else { continue }
+            if effective < start { break }
+
+            let endBoundary = resolvedEndTime(forLineAt: idx, startTime: start)
+            if effective < endBoundary {
+                active.insert(idx)
+            }
+        }
+
+        if !active.isEmpty {
+            return active
+        }
+        if let fallback = activeLineIndex(at: playbackTime, userOffsetSeconds: userOffsetSeconds) {
+            return [fallback]
+        }
+        return []
+    }
+
+    /// Returns the primary scroll-focus line index, applying pre-scroll `lookaheadSeconds` and
+    /// preserving lead-vocal precedence over mid-phrase overlapping `x-bg` backing vocals.
+    public func focalLineIndex(
+        at playbackTime: Double,
+        userOffsetSeconds: Double = 0,
+        lookaheadSeconds: Double = LyricsMotionEngine.defaultPreScrollLookaheadSeconds
+    ) -> Int? {
+        guard syncMode.isSynced, !lines.isEmpty else { return nil }
+        let probeTime = playbackTime + max(0, lookaheadSeconds)
+        let active = activeLineIndices(at: probeTime, userOffsetSeconds: userOffsetSeconds)
+        if !active.isEmpty {
+            // Prefer the newest concurrently active lead vocal over overlapping x-bg lines.
+            if let lead = active.filter({ !lines[$0].isBackground }).max() {
+                return lead
+            }
+            return active.max()
+        }
+        return activeLineIndex(at: probeTime, userOffsetSeconds: userOffsetSeconds)
+    }
+
+    private func resolvedEndTime(forLineAt index: Int, startTime: Double) -> Double {
+        let line = lines[index]
+        if let explicitEnd = line.endTime, explicitEnd > startTime {
+            return explicitEnd
+        }
+        if let lastWordEnd = line.words.last?.endTime, lastWordEnd > startTime {
+            return lastWordEnd
+        }
+        for nextIdx in (index + 1)..<lines.count {
+            if let nextStart = lines[nextIdx].startTime, nextStart > startTime {
+                return nextStart
+            }
+        }
+        return Double.infinity
+    }
 }
 
 /// Four Expanded Lyrics animation styles matching Android `PlayerLyrics.kt`.
