@@ -184,10 +184,12 @@ public enum LyricsMotionEngine {
     }
 
     /// Computes feathered wipe `progress` (`0...1`), duration-weighted vertical lift, and glow intensity.
+    /// Set `isEstimated = true` for character-weighted `lineSynced` fallback sweeps to soften lift & bloom.
     public static func wordVisualState(
         for word: LyricsWord,
         at effectiveTime: Double,
-        reduceAnimation: Bool = false
+        reduceAnimation: Bool = false,
+        isEstimated: Bool = false
     ) -> LyricsWordVisualState {
         let duration = max(0.05, word.endTime - word.startTime)
         let rawProgress = (effectiveTime - word.startTime) / duration
@@ -206,8 +208,10 @@ public enum LyricsMotionEngine {
         // Fast syllables (<= 0.30 s) stay crisp & calm; sustained notes (>= 0.85 s) bloom expressively.
         let sustainFactor = min(1.0, max(0.0, (duration - 0.30) / 0.55))
         let bell = Foundation.sin(Double.pi * progress)
-        let liftPoints = CGFloat(bell * (0.6 + sustainFactor * 2.0))
-        let glowIntensity = bell * (0.22 + sustainFactor * 0.53)
+        let liftScale: Double = isEstimated ? 0.45 : 1.0
+        let glowScale: Double = isEstimated ? 0.55 : 1.0
+        let liftPoints = CGFloat(bell * (0.6 + sustainFactor * 2.0) * liftScale)
+        let glowIntensity = bell * (0.22 + sustainFactor * 0.53) * glowScale
 
         return LyricsWordVisualState(
             progress: progress,
@@ -215,6 +219,69 @@ public enum LyricsMotionEngine {
             glowIntensity: glowIntensity,
             isActive: true
         )
+    }
+
+    /// Generates character- and punctuation-weighted sweep spans across a `lineSynced` `LyricsLine`
+    /// so songs without provider word timings still glide smoothly at 60–120 Hz without crawling
+    /// across long instrumental gaps. Returns existing `line.words` unchanged if already present.
+    public static func estimatedSweepWords(
+        for line: LyricsLine,
+        nextLineStartTime: Double? = nil
+    ) -> [LyricsWord] {
+        if !line.words.isEmpty {
+            return line.words
+        }
+        guard let start = line.startTime else { return [] }
+        let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let tokens = tokenizeForEstimatedSweep(trimmed)
+        guard !tokens.isEmpty else { return [] }
+
+        var totalLatin = 0
+        var totalCJK = 0
+        for scalar in trimmed.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+            if isCJKOrKanaOrHangul(scalar) {
+                totalCJK += 1
+            } else {
+                totalLatin += 1
+            }
+        }
+        let effectiveCharLength = Double(totalLatin) + Double(totalCJK) * 1.8
+        let naturalDuration = max(1.8, min(8.5, effectiveCharLength * 0.19 + 1.1))
+
+        let sweepDuration: Double
+        if let end = line.endTime, end > start {
+            let isExplicitEnd = (nextLineStartTime == nil) || (end < nextLineStartTime! - 0.05)
+            if isExplicitEnd {
+                // Trust explicit TTML / empty-marker end times while guarding against extreme outliers.
+                sweepDuration = max(0.3, min(end - start, max(naturalDuration * 1.65, 9.0)))
+            } else {
+                // Implicit endTime == nextStart (standard LRC): cap naturally so instrumental gaps don't crawl.
+                let available = max(0.3, (end - start) - 0.15)
+                sweepDuration = min(available, naturalDuration)
+            }
+        } else if let nextStart = nextLineStartTime, nextStart > start {
+            let available = max(0.3, (nextStart - start) - 0.15)
+            sweepDuration = min(available, naturalDuration)
+        } else {
+            sweepDuration = naturalDuration
+        }
+
+        let totalWeight = max(0.001, tokens.reduce(0.0) { $0 + $1.weight })
+        var cursor = start
+        let finalEnd = start + sweepDuration
+        var words: [LyricsWord] = []
+        words.reserveCapacity(tokens.count)
+
+        for (idx, token) in tokens.enumerated() {
+            let nextCursor = (idx == tokens.count - 1)
+                ? finalEnd
+                : min(finalEnd, cursor + sweepDuration * (token.weight / totalWeight))
+            words.append(LyricsWord(id: idx, startTime: cursor, endTime: nextCursor, text: token.text))
+            cursor = nextCursor
+        }
+        return words
     }
 
     /// Detects intro or mid-song instrumental breaks (`>= minimumGapSeconds`) without fabricating fake end times.
@@ -425,6 +492,74 @@ public enum LyricsMotionEngine {
     }
 
     // MARK: - Private Helpers
+
+    private static func tokenizeForEstimatedSweep(_ text: String) -> [(text: String, weight: Double)] {
+        var rawTokens: [String] = []
+        var buffer = ""
+
+        func flushBuffer() {
+            guard !buffer.isEmpty else { return }
+            rawTokens.append(buffer)
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        for char in text {
+            if char.isWhitespace {
+                if !buffer.isEmpty {
+                    buffer.append(" ")
+                    flushBuffer()
+                } else if let last = rawTokens.last, !(last.last?.isWhitespace ?? false) {
+                    rawTokens[rawTokens.count - 1] = last + " "
+                }
+                continue
+            }
+
+            let firstScalar = char.unicodeScalars.first
+            if isCJKOrKanaOrHangul(firstScalar) {
+                flushBuffer()
+                rawTokens.append(String(char))
+                continue
+            }
+
+            if let firstScalar,
+               closingPunctuationScalars.contains(firstScalar),
+               buffer.isEmpty,
+               let last = rawTokens.last,
+               !(last.last?.isWhitespace ?? false) {
+                rawTokens[rawTokens.count - 1] = last + String(char)
+                continue
+            }
+
+            buffer.append(char)
+        }
+        flushBuffer()
+
+        return rawTokens.map { token in
+            var latin = 0
+            var cjk = 0
+            var lastNonSpace: Unicode.Scalar?
+            for scalar in token.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                lastNonSpace = scalar
+                if isCJKOrKanaOrHangul(scalar) {
+                    cjk += 1
+                } else {
+                    latin += 1
+                }
+            }
+            var weight = max(1.4, Double(latin) + Double(cjk) * 1.8)
+            if let last = lastNonSpace {
+                switch last {
+                case ",", "、", ";", ":":
+                    weight += 1.5
+                case ".", "!", "?", "。", "！", "？", "…":
+                    weight += 2.0
+                default:
+                    break
+                }
+            }
+            return (text: token, weight: weight)
+        }
+    }
 
     private static func dotActivations(for progress: Double) -> [Double] {
         (0..<3).map { index in

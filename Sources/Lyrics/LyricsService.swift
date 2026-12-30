@@ -42,9 +42,12 @@ public final class LyricsService {
     public init(
         providers: [any LyricsProvider] = [
             BiniLyricsProvider(),
+            LyricsPlusProvider(),
+            DeezerLyricsProvider(),
+            NetEaseLyricsProvider(),
+            UnisonLyricsProvider(),
             BetterLyricsProvider(),
             LRCLIBProvider(),
-            NetEaseLyricsProvider(),
             YouTubeMusicLyricsProvider(),
         ],
         cache: LyricsCache = .shared,
@@ -161,27 +164,71 @@ public final class LyricsService {
         self.state = previewState
     }
 
-    // MARK: - Priority Fallback Engine
+    // MARK: - Priority Fallback & Concurrent Word-Sync Upgrade Engine
 
     private func resolveAcrossProviders(query: LyricsQuery) async -> LyricsDocument? {
         var bestPlain: LyricsDocument? = parseEmbeddedFallback(from: query)
+        var bestLineSynced: LyricsDocument?
 
-        // If local embedded tags already contain synced LRC, prefer it immediately only if no online word-synced exists,
-        // or keep as immediate fallback if online providers miss.
-        var bestSyncedFallback: LyricsDocument?
         if let embedded = bestPlain, embedded.syncMode.isSynced {
-            bestSyncedFallback = embedded
+            if embedded.syncMode == .wordSynced {
+                return embedded
+            }
+            bestLineSynced = embedded
             bestPlain = nil
         }
 
-        for provider in providers {
+        // Partition into word-sync-capable providers and line/plain fallback providers while preserving order.
+        let wordCapable = providers.enumerated().filter { $0.element.supportsWordSync }
+        let lineOrPlainOnly = providers.enumerated().filter { !$0.element.supportsWordSync }
+
+        // 1. Try the leading word-capable provider first (fast 1-call path when BiniLyrics already has wordSynced).
+        if let primary = wordCapable.first {
             if Task.isCancelled { return nil }
-            let result = await fetchWithTimeout(provider: provider, query: query, timeout: providerTimeoutSeconds)
+            if let doc = await fetchWithTimeout(provider: primary.element, query: query, timeout: providerTimeoutSeconds),
+               !doc.lines.isEmpty {
+                if doc.syncMode == .wordSynced {
+                    return doc
+                }
+                if doc.syncMode == .lineSynced {
+                    bestLineSynced = doc
+                } else if bestPlain == nil {
+                    bestPlain = doc
+                }
+            }
+
+            // 2. If primary missed or only returned lineSynced, race remaining word-capable providers concurrently
+            // so a word-synced hit from LyricsPlus / Deezer / NetEase / Unison upgrades over line-only results.
+            let secondaryWordCapable = Array(wordCapable.dropFirst())
+            if !secondaryWordCapable.isEmpty && !Task.isCancelled {
+                let raced = await raceWordCapableProviders(secondaryWordCapable, query: query)
+                if Task.isCancelled { return nil }
+
+                if let wordDoc = raced.first(where: { $0.doc.syncMode == .wordSynced })?.doc {
+                    return wordDoc
+                }
+                if bestLineSynced == nil,
+                   let lineDoc = raced.first(where: { $0.doc.syncMode == .lineSynced })?.doc {
+                    bestLineSynced = lineDoc
+                }
+                if bestPlain == nil,
+                   let plainDoc = raced.first(where: { $0.doc.syncMode == .plain })?.doc {
+                    bestPlain = plainDoc
+                }
+            }
+        }
+
+        if let bestLineSynced {
+            return bestLineSynced
+        }
+
+        // 3. Fallback sequentially through non-word-sync providers (e.g. LRCLIB, YouTube Music).
+        for entry in lineOrPlainOnly {
+            if Task.isCancelled { return nil }
+            let result = await fetchWithTimeout(provider: entry.element, query: query, timeout: providerTimeoutSeconds)
             if Task.isCancelled { return nil }
 
             guard let doc = result, !doc.lines.isEmpty else { continue }
-
-            // Prefer synced over plain: return immediately on word-synced or line-synced hit.
             if doc.syncMode.isSynced {
                 return doc
             }
@@ -190,7 +237,35 @@ public final class LyricsService {
             }
         }
 
-        return bestSyncedFallback ?? bestPlain
+        return bestPlain
+    }
+
+    private func raceWordCapableProviders(
+        _ entries: [(offset: Int, element: any LyricsProvider)],
+        query: LyricsQuery
+    ) async -> [(priority: Int, doc: LyricsDocument)] {
+        let timeout = providerTimeoutSeconds
+        return await withTaskGroup(of: (Int, LyricsDocument?).self) { group in
+            for entry in entries {
+                let priority = entry.offset
+                let provider = entry.element
+                group.addTask {
+                    let doc = await self.fetchWithTimeout(provider: provider, query: query, timeout: timeout)
+                    return (priority, doc)
+                }
+            }
+
+            var collected: [(priority: Int, doc: LyricsDocument)] = []
+            while let (priority, doc) = await group.next() {
+                guard let doc, !doc.lines.isEmpty else { continue }
+                collected.append((priority: priority, doc: doc))
+                if doc.syncMode == .wordSynced {
+                    group.cancelAll()
+                    break
+                }
+            }
+            return collected.sorted { $0.priority < $1.priority }
+        }
     }
 
     private func parseEmbeddedFallback(from query: LyricsQuery) -> LyricsDocument? {

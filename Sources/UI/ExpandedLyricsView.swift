@@ -44,6 +44,7 @@ struct ExpandedLyricsView: View {
     @State private var waveImpulse: CGFloat = 0
     @State private var cachedHasDuet = false
     @State private var cachedClustersByLineId: [Int: [LyricsWordCluster]] = [:]
+    @State private var cachedEstimatedLineIds: Set<Int> = []
     @State private var cachedRomanizedByLineId: [Int: String] = [:]
 
     init(
@@ -212,6 +213,7 @@ struct ExpandedLyricsView: View {
         guard let document = lyricsService.currentDocument else {
             cachedHasDuet = false
             cachedClustersByLineId = [:]
+            cachedEstimatedLineIds = []
             cachedRomanizedByLineId = [:]
             return
         }
@@ -219,13 +221,27 @@ struct ExpandedLyricsView: View {
         cachedHasDuet = document.lines.contains(where: \.isOppositeAligned)
 
         var clusters: [Int: [LyricsWordCluster]] = [:]
-        if document.syncMode == .wordSynced {
+        var estimatedIds: Set<Int> = []
+        if document.syncMode.isSynced {
             clusters.reserveCapacity(document.lines.count)
-            for line in document.lines where line.hasWordTimings {
-                clusters[line.id] = LyricsMotionEngine.groupWordClusters(line.words)
+            for (idx, line) in document.lines.enumerated() {
+                if line.hasWordTimings {
+                    clusters[line.id] = LyricsMotionEngine.groupWordClusters(line.words)
+                } else if line.startTime != nil {
+                    let nextStart = (idx + 1 < document.lines.count) ? document.lines[idx + 1].startTime : nil
+                    let estimatedWords = LyricsMotionEngine.estimatedSweepWords(
+                        for: line,
+                        nextLineStartTime: nextStart
+                    )
+                    if !estimatedWords.isEmpty {
+                        clusters[line.id] = LyricsMotionEngine.groupWordClusters(estimatedWords)
+                        estimatedIds.insert(line.id)
+                    }
+                }
             }
         }
         cachedClustersByLineId = clusters
+        cachedEstimatedLineIds = estimatedIds
 
         if lyricsService.romanizationEnabled {
             var romanized: [Int: String] = [:]
@@ -532,7 +548,7 @@ struct ExpandedLyricsView: View {
                 Text("No lyrics found")
                     .font(.headline)
                     .foregroundStyle(effectiveTheme.primaryForeground)
-                Text("Checked BiniLyrics, BetterLyrics, LRCLIB, NetEase, and YouTube Music.")
+                Text("Checked BiniLyrics, LyricsPlus, Deezer, NetEase, LRCLIB, and YouTube Music.")
                     .font(.caption)
                     .foregroundStyle(effectiveTheme.secondaryForeground)
                     .multilineTextAlignment(.center)
@@ -806,17 +822,35 @@ struct ExpandedLyricsView: View {
         let scaleAnchor: UnitPoint = isTrailing ? .trailing : .leading
         let duetInset: CGFloat = hasDuet ? (isLandscape ? 28 : 42) : 0
 
+        let lineClusters: [LyricsWordCluster]? = {
+            guard isSynced else { return nil }
+            if let cached = cachedClustersByLineId[line.id], !cached.isEmpty {
+                return cached
+            }
+            if line.hasWordTimings {
+                return LyricsMotionEngine.groupWordClusters(line.words)
+            }
+            if line.startTime != nil {
+                let nextStart = (index + 1 < document.lines.count) ? document.lines[index + 1].startTime : nil
+                let fallbackWords = LyricsMotionEngine.estimatedSweepWords(for: line, nextLineStartTime: nextStart)
+                return fallbackWords.isEmpty ? nil : LyricsMotionEngine.groupWordClusters(fallbackWords)
+            }
+            return nil
+        }()
+        let isEstimatedLine = !line.hasWordTimings || cachedEstimatedLineIds.contains(line.id)
+
         let content = VStack(alignment: stackAlignment, spacing: 5) {
-            if document.syncMode == .wordSynced && line.hasWordTimings {
+            if let lineClusters, !lineClusters.isEmpty {
                 KaraokeLineTextView(
                     line: line,
-                    precomputedClusters: cachedClustersByLineId[line.id],
+                    precomputedClusters: lineClusters,
                     isActiveLine: isActive,
                     effectiveTime: effectiveTime,
                     fontSize: fontSize,
                     primaryColor: effectiveTheme.primaryForeground,
                     glowTint: effectiveTheme.isLightMode ? effectiveTheme.accentForeground : .white,
-                    reduceAnimation: effectiveReduceAnimation
+                    reduceAnimation: effectiveReduceAnimation,
+                    isEstimated: isEstimatedLine
                 )
                 .transaction { $0.animation = nil }
             } else {

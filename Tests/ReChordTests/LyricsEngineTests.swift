@@ -32,15 +32,22 @@ private final class MockLyricsHTTPClient: LyricsHTTPClient, @unchecked Sendable 
 
 private final class MockLyricsProvider: LyricsProvider, @unchecked Sendable {
     let name: String
+    let supportsWordSync: Bool
     private let delayNanoseconds: UInt64
     private let result: LyricsDocument?
     private let lock = NSLock()
     private var calls = 0
 
-    init(name: String, result: LyricsDocument?, delayNanoseconds: UInt64 = 0) {
+    init(
+        name: String,
+        result: LyricsDocument?,
+        delayNanoseconds: UInt64 = 0,
+        supportsWordSync: Bool = false
+    ) {
         self.name = name
         self.result = result
         self.delayNanoseconds = delayNanoseconds
+        self.supportsWordSync = supportsWordSync
     }
 
     var callCount: Int {
@@ -996,5 +1003,226 @@ final class LyricsEngineTests: XCTestCase {
             candidateArtist: "Mili",
             candidateDuration: 250
         ))
+    }
+
+    // MARK: - Universal Line-Synced Paced Sweep & Multi-Provider Word-Sync Tests
+
+    func testEstimatedSweepWordsDistributesExplicitTTMLAndCapsImplicitLRCGaps() {
+        // 1. Explicit Apple TTML line timing (e.g. Stars Align: 2.927 -> 8.908, next at 11.247)
+        let ttmlLine = LyricsLine(
+            id: 0,
+            startTime: 2.927,
+            endTime: 8.908,
+            text: "I lost my name, yesterday"
+        )
+        let ttmlWords = LyricsMotionEngine.estimatedSweepWords(for: ttmlLine, nextLineStartTime: 11.247)
+        XCTAssertEqual(ttmlWords.map(\.text), ["I ", "lost ", "my ", "name, ", "yesterday"])
+        XCTAssertEqual(ttmlWords.first?.startTime ?? -1, 2.927, accuracy: 0.001)
+        XCTAssertEqual(ttmlWords.last?.endTime ?? -1, 8.908, accuracy: 0.001)
+        // Longer word ("yesterday") gets more sweep duration than short word ("I ")
+        let firstDur = (ttmlWords[0].endTime - ttmlWords[0].startTime)
+        let lastDur = (ttmlWords[4].endTime - ttmlWords[4].startTime)
+        XCTAssertGreaterThan(lastDur, firstDur * 2.0)
+
+        // 2. Implicit LRCLIB gap (endTime == nextStart = 25.0 -> 19s guitar solo after 3 words)
+        let lrcLine = LyricsLine(
+            id: 1,
+            startTime: 6.0,
+            endTime: 25.0,
+            text: "Take me away"
+        )
+        let lrcWords = LyricsMotionEngine.estimatedSweepWords(for: lrcLine, nextLineStartTime: 25.0)
+        XCTAssertEqual(lrcWords.count, 3)
+        let lrcSpan = (lrcWords.last?.endTime ?? 0) - (lrcWords.first?.startTime ?? 0)
+        // Must cap naturally instead of crawling across the full 19-second instrumental gap
+        XCTAssertGreaterThan(lrcSpan, 2.0)
+        XCTAssertLessThan(lrcSpan, 6.0)
+
+        // 3. CJK line splits into individual characters with closing punctuation attached
+        let cjkLine = LyricsLine(id: 2, startTime: 5.0, endTime: 9.0, text: "夢ならば。")
+        let cjkWords = LyricsMotionEngine.estimatedSweepWords(for: cjkLine, nextLineStartTime: 10.0)
+        XCTAssertEqual(cjkWords.map(\.text), ["夢", "な", "ら", "ば。"])
+        XCTAssertEqual(cjkWords.first?.startTime ?? -1, 5.0, accuracy: 0.001)
+        XCTAssertEqual(cjkWords.last?.endTime ?? -1, 9.0, accuracy: 0.001)
+
+        // 4. Plain unsynced line returns empty; real word-synced line passes through untouched
+        let plainLine = LyricsLine(id: 3, startTime: nil, endTime: nil, text: "Unsynced text")
+        XCTAssertTrue(LyricsMotionEngine.estimatedSweepWords(for: plainLine).isEmpty)
+
+        // 5. Estimated visual state keeps identical wipe progress with softer lift & bloom
+        let exactVisual = LyricsMotionEngine.wordVisualState(for: ttmlWords[4], at: (ttmlWords[4].startTime + ttmlWords[4].endTime) * 0.5, isEstimated: false)
+        let estVisual = LyricsMotionEngine.wordVisualState(for: ttmlWords[4], at: (ttmlWords[4].startTime + ttmlWords[4].endTime) * 0.5, isEstimated: true)
+        XCTAssertEqual(exactVisual.progress, estVisual.progress, accuracy: 0.001)
+        XCTAssertLessThan(estVisual.liftPoints, exactVisual.liftPoints)
+        XCTAssertLessThan(estVisual.glowIntensity, exactVisual.glowIntensity)
+    }
+
+    func testLyricsPlusProviderParsesSyllableTimingsAndDuetAlignment() async throws {
+        let query = LyricsQuery(title: "Stars Align", artist: "HOYO-MiX", durationSeconds: 231)
+        let http = MockLyricsHTTPClient { _ in
+            let json = """
+            {
+              "type": "Word",
+              "metadata": {"title": "Stars Align", "artist": "Sān-Z, HOYO-MiX"},
+              "lyrics": [
+                {
+                  "time": 1000,
+                  "duration": 2500,
+                  "element": {"singer": "v1", "isBackground": false},
+                  "syllabus": [
+                    {"time": 1000, "duration": 600, "text": "Al"},
+                    {"time": 1600, "duration": 700, "text": "ways "},
+                    {"time": 2300, "duration": 1200, "text": "you"}
+                  ]
+                },
+                {
+                  "time": 4000,
+                  "duration": 2000,
+                  "element": {"singer": "v2", "isBackground": true},
+                  "syllabus": [
+                    {"time": 4000, "duration": 1000, "text": "shin"},
+                    {"time": 5000, "duration": 1000, "text": "ing"}
+                  ]
+                }
+              ]
+            }
+            """
+            return (Data(json.utf8), 200)
+        }
+
+        let doc = try await LyricsPlusProvider(http: http).fetchLyrics(for: query)
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.provider, "LyricsPlus")
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.count, 2)
+        XCTAssertEqual(doc?.lines[0].text, "Always you")
+        XCTAssertEqual(doc?.lines[0].words.map(\.text), ["Al", "ways ", "you"])
+        XCTAssertEqual(doc?.lines[0].isOppositeAligned, false)
+        XCTAssertEqual(doc?.lines[1].isBackground, true)
+        XCTAssertEqual(doc?.lines[1].isOppositeAligned, true)
+    }
+
+    func testDeezerLyricsProviderParsesWordByWordLinesWithProperSpacing() async throws {
+        let query = LyricsQuery(title: "24/7", artist: "Kehlani", durationSeconds: 182)
+        let http = MockLyricsHTTPClient { req in
+            let host = req.url?.host ?? ""
+            if host == "api.deezer.com" {
+                let search = #"{"data":[{"id":12345,"title":"24/7","duration":182,"artist":{"name":"Kehlani"}}]}"#
+                return (Data(search.utf8), 200)
+            }
+            if host == "auth.deezer.com" {
+                return (Data(#"{"jwt":"test-anon-jwt"}"#.utf8), 200)
+            }
+            let gql = """
+            {
+              "data": {
+                "track": {
+                  "lyrics": {
+                    "synchronizedWordByWordLines": [
+                      {
+                        "start": 5000,
+                        "words": [
+                          {"start": 5000, "end": 5400, "word": "It's"},
+                          {"start": 5400, "end": 5900, "word": "okay"},
+                          {"start": 5900, "end": 6500, "word": "now"}
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+            """
+            return (Data(gql.utf8), 200)
+        }
+
+        let doc = try await DeezerLyricsProvider(http: http).fetchLyrics(for: query)
+        XCTAssertNotNil(doc)
+        XCTAssertEqual(doc?.provider, "Deezer")
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.first?.text, "It's okay now")
+        XCTAssertEqual(doc?.lines.first?.words.map(\.text), ["It's ", "okay ", "now"])
+    }
+
+    func testUnisonLyricsProviderParsesTTMLAndValidatesMetadata() async throws {
+        let query = LyricsQuery(title: "24/7", artist: "Kehlani", durationSeconds: 182)
+        let http = MockLyricsHTTPClient { _ in
+            let json = #"{"success":true,"data":{"song":"24/7","artist":"Kehlani","format":"ttml","syncType":"wordsync","lyrics":"<tt><body><div><p begin=\"2.0s\" end=\"4.0s\"><span begin=\"2.0s\" end=\"3.0s\">All </span><span begin=\"3.0s\" end=\"4.0s\">day</span></p></div></body></tt>"}}"#
+            return (Data(json.utf8), 200)
+        }
+
+        let doc = try await UnisonLyricsProvider(http: http).fetchLyrics(for: query)
+        XCTAssertEqual(doc?.provider, "Unison")
+        XCTAssertEqual(doc?.syncMode, .wordSynced)
+        XCTAssertEqual(doc?.lines.first?.words.map(\.text), ["All ", "day"])
+
+        // Mismatched song title must be rejected
+        let wrongQuery = LyricsQuery(title: "Completely Different", artist: "Other", durationSeconds: 200)
+        let rejected = try await UnisonLyricsProvider(http: http).fetchLyrics(for: wrongQuery)
+        XCTAssertNil(rejected)
+    }
+
+    @MainActor
+    func testLyricsServiceUpgradesLineSyncedPrimaryHitToWordSyncedFromConcurrentProvider() async {
+        let suiteName = "rechord.test.lyrics.upgrade.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let lineDoc = LyricsDocument(
+            provider: "BiniLyrics",
+            syncMode: .lineSynced,
+            lines: [LyricsLine(id: 0, startTime: 2.0, endTime: 6.0, text: "Line only")]
+        )
+        let wordDoc = LyricsDocument(
+            provider: "Deezer",
+            syncMode: .wordSynced,
+            lines: [LyricsLine(
+                id: 0,
+                startTime: 2.0,
+                endTime: 6.0,
+                text: "Line only",
+                words: [
+                    LyricsWord(id: 0, startTime: 2.0, endTime: 4.0, text: "Line "),
+                    LyricsWord(id: 1, startTime: 4.0, endTime: 6.0, text: "only"),
+                ]
+            )]
+        )
+        let plainFallback = LyricsDocument(
+            provider: "LRCLIB",
+            syncMode: .plain,
+            lines: [LyricsLine(id: 0, text: "Plain")]
+        )
+
+        let pPrimary = MockLyricsProvider(name: "BiniLyrics", result: lineDoc, supportsWordSync: true)
+        let pUpgrade = MockLyricsProvider(name: "Deezer", result: wordDoc, supportsWordSync: true)
+        let pFallback = MockLyricsProvider(name: "LRCLIB", result: plainFallback, supportsWordSync: false)
+
+        let service = LyricsService(
+            providers: [pPrimary, pUpgrade, pFallback],
+            cache: LyricsCache(cacheFileURL: nil),
+            preferences: LyricsPreferencesStore(defaults: defaults)
+        )
+
+        let query = LyricsQuery(title: "24/7", artist: "Kehlani", durationSeconds: 182)
+        await service.load(query: query)
+
+        XCTAssertEqual(service.currentDocument?.provider, "Deezer")
+        XCTAssertEqual(service.currentDocument?.syncMode, .wordSynced)
+        XCTAssertEqual(pPrimary.callCount, 1)
+        XCTAssertEqual(pUpgrade.callCount, 1)
+        XCTAssertEqual(pFallback.callCount, 0)
+
+        // When primary already returns wordSynced, secondary word-capable providers are skipped
+        let pPrimaryWord = MockLyricsProvider(name: "BiniLyrics", result: wordDoc, supportsWordSync: true)
+        let pSecondaryUnused = MockLyricsProvider(name: "LyricsPlus", result: wordDoc, supportsWordSync: true)
+        let fastService = LyricsService(
+            providers: [pPrimaryWord, pSecondaryUnused],
+            cache: LyricsCache(cacheFileURL: nil),
+            preferences: LyricsPreferencesStore(defaults: defaults)
+        )
+        await fastService.load(query: query)
+        XCTAssertEqual(fastService.currentDocument?.syncMode, .wordSynced)
+        XCTAssertEqual(pPrimaryWord.callCount, 1)
+        XCTAssertEqual(pSecondaryUnused.callCount, 0)
     }
 }

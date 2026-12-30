@@ -110,6 +110,7 @@ struct KaraokeLineTextView: View {
     let primaryColor: Color
     let glowTint: Color
     let reduceAnimation: Bool
+    let isEstimated: Bool
 
     init(
         line: LyricsLine,
@@ -119,7 +120,8 @@ struct KaraokeLineTextView: View {
         fontSize: CGFloat,
         primaryColor: Color,
         glowTint: Color,
-        reduceAnimation: Bool
+        reduceAnimation: Bool,
+        isEstimated: Bool = false
     ) {
         self.line = line
         self.precomputedClusters = precomputedClusters
@@ -129,6 +131,7 @@ struct KaraokeLineTextView: View {
         self.primaryColor = primaryColor
         self.glowTint = glowTint
         self.reduceAnimation = reduceAnimation
+        self.isEstimated = isEstimated
     }
 
     var body: some View {
@@ -152,7 +155,8 @@ struct KaraokeLineTextView: View {
                             ? LyricsMotionEngine.wordVisualState(
                                 for: word,
                                 at: effectiveTime,
-                                reduceAnimation: reduceAnimation
+                                reduceAnimation: reduceAnimation,
+                                isEstimated: isEstimated
                             )
                             : LyricsWordVisualState(progress: 0, liftPoints: 0, glowIntensity: 0, isActive: false)
 
