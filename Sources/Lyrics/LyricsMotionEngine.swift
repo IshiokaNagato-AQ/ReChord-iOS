@@ -50,14 +50,32 @@ public struct LyricsPlayheadClock: Equatable, Sendable {
         let clampedTime = max(0, playbackTime)
         let clampedDuration = max(0, durationSeconds)
         let current = interpolatedTime(at: now)
-        let didSeekOrJump = abs(clampedTime - current) > Self.seekSnapThresholdSeconds
         let didTickAdvance = abs(clampedTime - anchorPlaybackTime) > 0.001
 
-        if isPlaying == self.isPlaying && !didSeekOrJump && !didTickAdvance {
-            // Preserve the existing anchorDate so mid-tick SwiftUI re-renders never stall interpolation.
+        // Never reset `anchorDate` when both `isPlaying` and `playbackTime` are unchanged;
+        // otherwise an audio stall > seekSnapThresholdSeconds would sawtooth-reset to 0..0.6 s.
+        if isPlaying == self.isPlaying && !didTickAdvance {
             return LyricsPlayheadClock(
                 anchorPlaybackTime: anchorPlaybackTime,
                 anchorDate: anchorDate,
+                isPlaying: isPlaying,
+                durationSeconds: clampedDuration
+            )
+        }
+
+        let didSeekOrJump = abs(clampedTime - current) > Self.seekSnapThresholdSeconds
+
+        // Absorb tiny 15–40 ms negative timer arrival jitter during steady forward playback
+        // so rapid syllables never step slightly backward on 4 Hz ticks.
+        if isPlaying == self.isPlaying,
+           isPlaying,
+           !didSeekOrJump,
+           clampedTime >= anchorPlaybackTime,
+           current > clampedTime,
+           (current - clampedTime) <= 0.04 {
+            return LyricsPlayheadClock(
+                anchorPlaybackTime: current,
+                anchorDate: now,
                 isPlaying: isPlaying,
                 durationSeconds: clampedDuration
             )
@@ -150,6 +168,20 @@ public struct LyricsWordCluster: Identifiable, Equatable, Sendable {
 public enum LyricsMotionEngine {
     public static let defaultPreScrollLookaheadSeconds: Double = 0.18
     public static let defaultMinimumInterludeGapSeconds: Double = 4.0
+
+    /// Computes feathered gradient stop locations `(litStart, litEnd)` in `0...1` so the soft
+    /// edge glides smoothly from the first pixel through 100% completion without stalling early.
+    public static func featheredWipeStops(
+        progress: Double,
+        feather: Double = 0.18
+    ) -> (litStart: Double, litEnd: Double) {
+        let p = progress.isFinite ? min(1.0, max(0.0, progress)) : 0.0
+        let f = max(0.001, feather)
+        let rawEnd = p * (1.0 + f)
+        let litStart = min(1.0, max(0.0, rawEnd - f))
+        let litEnd = min(1.0, max(0.0, rawEnd))
+        return (litStart: litStart, litEnd: litEnd)
+    }
 
     /// Computes feathered wipe `progress` (`0...1`), duration-weighted vertical lift, and glow intensity.
     public static func wordVisualState(

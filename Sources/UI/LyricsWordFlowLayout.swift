@@ -28,7 +28,8 @@ struct LyricsWordFlowLayout: Layout {
         let totalHeight = rows.reduce(CGFloat(0)) { $0 + $1.height }
             + CGFloat(max(0, rows.count - 1)) * lineSpacing
         let measuredWidth = rows.map(\.width).max() ?? 0
-        let resolvedWidth = proposal.width ?? measuredWidth
+        let finiteProposedWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        let resolvedWidth = finiteProposedWidth ?? measuredWidth
         return CGSize(width: resolvedWidth, height: totalHeight)
     }
 
@@ -102,6 +103,7 @@ struct LyricsWordFlowLayout: Layout {
 /// syllable wipes, duration-weighted micro-lift, and soft singing bloom on active lines.
 struct KaraokeLineTextView: View {
     let line: LyricsLine
+    let precomputedClusters: [LyricsWordCluster]?
     let isActiveLine: Bool
     let effectiveTime: Double
     let fontSize: CGFloat
@@ -109,8 +111,28 @@ struct KaraokeLineTextView: View {
     let glowTint: Color
     let reduceAnimation: Bool
 
+    init(
+        line: LyricsLine,
+        precomputedClusters: [LyricsWordCluster]? = nil,
+        isActiveLine: Bool,
+        effectiveTime: Double,
+        fontSize: CGFloat,
+        primaryColor: Color,
+        glowTint: Color,
+        reduceAnimation: Bool
+    ) {
+        self.line = line
+        self.precomputedClusters = precomputedClusters
+        self.isActiveLine = isActiveLine
+        self.effectiveTime = effectiveTime
+        self.fontSize = fontSize
+        self.primaryColor = primaryColor
+        self.glowTint = glowTint
+        self.reduceAnimation = reduceAnimation
+    }
+
     var body: some View {
-        let clusters = LyricsMotionEngine.groupWordClusters(line.words)
+        let clusters = precomputedClusters ?? LyricsMotionEngine.groupWordClusters(line.words)
         let weight: Font.Weight = line.isBackground ? .bold : .heavy
         let flowAlignment: HorizontalAlignment = line.isOppositeAligned ? .trailing : .leading
 
@@ -176,10 +198,10 @@ struct KaraokeWordTokenView: View {
                 .font(.system(size: fontSize, weight: weight))
                 .foregroundStyle(primaryColor)
         } else {
-            let feather: Double = 0.18
             let progress = visualState.progress
-            let litEnd = min(1.0, max(0.0, progress * (1.0 + feather)))
-            let litStart = min(litEnd, max(0.0, litEnd - feather))
+            let stops = LyricsMotionEngine.featheredWipeStops(progress: progress)
+            let litStart = CGFloat(stops.litStart)
+            let litEnd = CGFloat(stops.litEnd)
             let showGlow = !reduceAnimation && visualState.glowIntensity > 0.02
 
             Text(text)

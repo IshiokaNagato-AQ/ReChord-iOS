@@ -715,11 +715,74 @@ final class LyricsEngineTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(zeroState.progress, 0)
         XCTAssertLessThanOrEqual(zeroState.progress, 1)
 
+        // Inverted-duration word decoded from malformed JSON never yields NaN or invalid bounds
+        let invertedJSON = #"{"id":3,"startTime":10.0,"endTime":8.0,"text":"oops"}"#
+        if let invertedWord = try? JSONDecoder().decode(LyricsWord.self, from: Data(invertedJSON.utf8)) {
+            let invertedState = LyricsMotionEngine.wordVisualState(for: invertedWord, at: 10.02)
+            XCTAssertFalse(invertedState.progress.isNaN)
+            XCTAssertGreaterThanOrEqual(invertedState.progress, 0)
+            XCTAssertLessThanOrEqual(invertedState.progress, 1)
+        } else {
+            XCTFail("Expected malformed inverted-duration LyricsWord JSON to decode")
+        }
+
         // Reduce Animation disables lift & glow while keeping progress accurate
         let reduced = LyricsMotionEngine.wordVisualState(for: sustainedWord, at: 10.6, reduceAnimation: true)
         XCTAssertEqual(reduced.progress, 0.5, accuracy: 0.01)
         XCTAssertEqual(reduced.liftPoints, 0, accuracy: 0.001)
         XCTAssertEqual(reduced.glowIntensity, 0, accuracy: 0.001)
+    }
+
+    func testPlayheadClockStallUnchangedTickDoesNotSawtoothAndAbsorbsJitter() {
+        let t0 = Date(timeIntervalSince1970: 2_000)
+        let clock = LyricsPlayheadClock(
+            anchorPlaybackTime: 10.0,
+            anchorDate: t0,
+            isPlaying: true,
+            durationSeconds: 200.0
+        )
+
+        // Unchanged playbackTime after a >0.35 s stall must NOT reset anchorDate into a sawtooth loop
+        let stalledSync = clock.synced(
+            playbackTime: 10.0,
+            isPlaying: true,
+            durationSeconds: 210.0,
+            now: t0.addingTimeInterval(0.5)
+        )
+        XCTAssertEqual(stalledSync.anchorDate, t0)
+        XCTAssertEqual(
+            stalledSync.interpolatedTime(at: t0.addingTimeInterval(1.0)),
+            10.0 + LyricsPlayheadClock.maxForwardExtrapolationSeconds,
+            accuracy: 0.001
+        )
+
+        // Minor negative timer jitter (25 ms behind extrapolated position) stays monotonic
+        let jitterSync = clock.synced(
+            playbackTime: 10.225,
+            isPlaying: true,
+            durationSeconds: 200.0,
+            now: t0.addingTimeInterval(0.25)
+        )
+        XCTAssertEqual(jitterSync.interpolatedTime(at: t0.addingTimeInterval(0.25)), 10.25, accuracy: 0.001)
+    }
+
+    func testFeatheredGradientStopsSweepSmoothlyThrough100Percent() {
+        let mid = LyricsMotionEngine.featheredWipeStops(progress: 0.5, feather: 0.18)
+        XCTAssertEqual(mid.litStart, 0.41, accuracy: 0.001)
+        XCTAssertEqual(mid.litEnd, 0.59, accuracy: 0.001)
+
+        // Past 0.85, litStart must keep advancing toward 1.0 instead of stalling at 0.82
+        let late = LyricsMotionEngine.featheredWipeStops(progress: 0.90, feather: 0.18)
+        XCTAssertEqual(late.litEnd, 1.0, accuracy: 0.001)
+        XCTAssertGreaterThan(late.litStart, 0.88)
+
+        let nearlyDone = LyricsMotionEngine.featheredWipeStops(progress: 0.98, feather: 0.18)
+        XCTAssertGreaterThan(nearlyDone.litStart, 0.97)
+        XCTAssertEqual(nearlyDone.litEnd, 1.0, accuracy: 0.001)
+
+        let done = LyricsMotionEngine.featheredWipeStops(progress: 1.0, feather: 0.18)
+        XCTAssertEqual(done.litStart, 1.0, accuracy: 0.001)
+        XCTAssertEqual(done.litEnd, 1.0, accuracy: 0.001)
     }
 
     func testInstrumentalInterludeDetectionAndThreeDotProgress() {

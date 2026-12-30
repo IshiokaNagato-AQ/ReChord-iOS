@@ -36,11 +36,15 @@ struct ExpandedLyricsView: View {
     @State private var playheadClock = LyricsPlayheadClock()
     @State private var isManualScrolling = false
     @State private var manualScrollResetTask: Task<Void, Never>?
+    @State private var waveReleaseTask: Task<Void, Never>?
     @State private var showingOffsetBar = false
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var lastFocalIndex: Int?
     @State private var waveImpulse: CGFloat = 0
+    @State private var cachedHasDuet = false
+    @State private var cachedClustersByLineId: [Int: [LyricsWordCluster]] = [:]
+    @State private var cachedRomanizedByLineId: [Int: String] = [:]
 
     init(
         track: Track,
@@ -82,8 +86,13 @@ struct ExpandedLyricsView: View {
         reduceAnimation || systemReduceMotion
     }
 
-    private var effectiveDuration: Double {
-        max(1, max(durationSeconds, track.durationSeconds))
+    /// True known track duration (`0` when an online stream has not reported duration yet).
+    private var knownDuration: Double {
+        max(0, max(durationSeconds, track.durationSeconds))
+    }
+
+    private func sliderUpperBound(for displayedTime: Double) -> Double {
+        max(1, knownDuration, displayedTime)
     }
 
     private var effectiveTheme: NowPlayingThemeStyle {
@@ -121,53 +130,65 @@ struct ExpandedLyricsView: View {
     }
 
     var body: some View {
-        TimelineView(.animation(paused: !shouldRunHighFrequencyClock)) { context in
-            let liveTime: Double = {
-                if isScrubbing { return scrubValue }
-                if shouldRunHighFrequencyClock {
-                    return playheadClock.interpolatedTime(at: context.date)
-                }
-                return currentTimeSeconds
-            }()
+        VStack(spacing: 0) {
+            topHeaderPill
+                .padding(.top, isLandscape ? 8 : 10)
+                .padding(.horizontal, isLandscape ? 14 : 16)
 
-            VStack(spacing: 0) {
-                topHeaderPill
-                    .padding(.top, isLandscape ? 8 : 10)
+            if showingOffsetBar, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
+                inlineOffsetStepperBar
+                    .padding(.top, 8)
                     .padding(.horizontal, isLandscape ? 14 : 16)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
-                if showingOffsetBar, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
-                    inlineOffsetStepperBar
-                        .padding(.top, 8)
-                        .padding(.horizontal, isLandscape ? 14 : 16)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                ZStack(alignment: .bottom) {
-                    lyricsBody(liveTime: liveTime)
-
-                    if isManualScrolling, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
-                        resumeAutoscrollPill
-                            .padding(.bottom, 16)
-                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            TimelineView(.animation(paused: !shouldRunHighFrequencyClock)) { context in
+                let liveTime: Double = {
+                    if isScrubbing { return scrubValue }
+                    if shouldRunHighFrequencyClock {
+                        return playheadClock.interpolatedTime(at: context.date)
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    return currentTimeSeconds
+                }()
 
-                bottomGlassDock(displayedTime: liveTime)
-                    .padding(.horizontal, isLandscape ? 14 : 16)
-                    .padding(.bottom, isLandscape ? 10 : 14)
+                VStack(spacing: 0) {
+                    ZStack(alignment: .bottom) {
+                        lyricsBody(liveTime: liveTime)
+
+                        if isManualScrolling, let doc = lyricsService.currentDocument, doc.syncMode.isSynced {
+                            resumeAutoscrollPill
+                                .padding(.bottom, 16)
+                                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    bottomGlassDock(displayedTime: liveTime)
+                        .padding(.horizontal, isLandscape ? 14 : 16)
+                        .padding(.bottom, isLandscape ? 10 : 14)
+                }
             }
         }
         .animation(effectiveReduceAnimation ? nil : .easeOut(duration: 0.20), value: showingOffsetBar)
         .animation(effectiveReduceAnimation ? nil : .easeOut(duration: 0.20), value: isManualScrolling)
         .onAppear {
             syncPlayheadClock(forceReset: true)
+            rebuildDocumentCaches()
         }
         .onChange(of: currentTimeSeconds) { _, _ in
             syncPlayheadClock(forceReset: false)
         }
+        .onChange(of: durationSeconds) { _, _ in
+            syncPlayheadClock(forceReset: false)
+        }
         .onChange(of: isPlaying) { _, _ in
             syncPlayheadClock(forceReset: false)
+        }
+        .onChange(of: lyricsService.currentDocument) { _, _ in
+            rebuildDocumentCaches()
+        }
+        .onChange(of: lyricsService.romanizationEnabled) { _, _ in
+            rebuildDocumentCaches()
         }
         .onChange(of: track.id) { _, _ in
             isScrubbing = false
@@ -177,10 +198,46 @@ struct ExpandedLyricsView: View {
             lastFocalIndex = nil
             waveImpulse = 0
             manualScrollResetTask?.cancel()
+            waveReleaseTask?.cancel()
             syncPlayheadClock(forceReset: true)
+            rebuildDocumentCaches()
         }
         .onDisappear {
             manualScrollResetTask?.cancel()
+            waveReleaseTask?.cancel()
+        }
+    }
+
+    private func rebuildDocumentCaches() {
+        guard let document = lyricsService.currentDocument else {
+            cachedHasDuet = false
+            cachedClustersByLineId = [:]
+            cachedRomanizedByLineId = [:]
+            return
+        }
+
+        cachedHasDuet = document.lines.contains(where: \.isOppositeAligned)
+
+        var clusters: [Int: [LyricsWordCluster]] = [:]
+        if document.syncMode == .wordSynced {
+            clusters.reserveCapacity(document.lines.count)
+            for line in document.lines where line.hasWordTimings {
+                clusters[line.id] = LyricsMotionEngine.groupWordClusters(line.words)
+            }
+        }
+        cachedClustersByLineId = clusters
+
+        if lyricsService.romanizationEnabled {
+            var romanized: [Int: String] = [:]
+            romanized.reserveCapacity(document.lines.count)
+            for line in document.lines {
+                if let rom = LyricsRomanizer.romanizeIfNonLatin(line.text) {
+                    romanized[line.id] = rom
+                }
+            }
+            cachedRomanizedByLineId = romanized
+        } else {
+            cachedRomanizedByLineId = [:]
         }
     }
 
@@ -191,27 +248,39 @@ struct ExpandedLyricsView: View {
                 anchorPlaybackTime: currentTimeSeconds,
                 anchorDate: now,
                 isPlaying: isPlaying,
-                durationSeconds: effectiveDuration
+                durationSeconds: knownDuration
             )
         } else {
             playheadClock = playheadClock.synced(
                 playbackTime: currentTimeSeconds,
                 isPlaying: isPlaying,
-                durationSeconds: effectiveDuration,
+                durationSeconds: knownDuration,
                 now: now
             )
         }
     }
 
     private func jumpPlayhead(to targetSeconds: Double) {
-        let clamped = min(effectiveDuration, max(0, targetSeconds))
+        let clamped = knownDuration > 0
+            ? min(knownDuration, max(0, targetSeconds))
+            : max(0, targetSeconds)
         playheadClock = LyricsPlayheadClock(
             anchorPlaybackTime: clamped,
             anchorDate: Date(),
             isPlaying: isPlaying,
-            durationSeconds: effectiveDuration
+            durationSeconds: knownDuration
         )
         onSeek(clamped)
+    }
+
+    private func scheduleManualScrollAutoResume() {
+        manualScrollResetTask?.cancel()
+        manualScrollResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if !Task.isCancelled {
+                isManualScrolling = false
+            }
+        }
     }
 
     // MARK: - Compact Top Glass Pill & On-Demand Offset Bar
@@ -337,14 +406,15 @@ struct ExpandedLyricsView: View {
     }
 
     private var inlineOffsetStepperBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             Image(systemName: "timer")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(effectiveTheme.secondaryForeground)
 
-            Text("Sync Offset")
+            Text("Offset")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(effectiveTheme.secondaryForeground)
+                .lineLimit(1)
 
             Spacer(minLength: 4)
 
@@ -355,7 +425,7 @@ struct ExpandedLyricsView: View {
                 Image(systemName: "minus")
                     .font(.caption.bold())
                     .foregroundStyle(effectiveTheme.primaryForeground)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
                     .background(effectiveTheme.glassDiscFill, in: Circle())
             }
             .buttonStyle(.plain)
@@ -364,7 +434,8 @@ struct ExpandedLyricsView: View {
             Text(formattedOffset)
                 .font(.caption.monospacedDigit().weight(.bold))
                 .foregroundStyle(effectiveTheme.primaryForeground)
-                .frame(minWidth: 46)
+                .lineLimit(1)
+                .frame(minWidth: 42)
                 .contentTransition(.numericText())
 
             Button {
@@ -374,7 +445,7 @@ struct ExpandedLyricsView: View {
                 Image(systemName: "plus")
                     .font(.caption.bold())
                     .foregroundStyle(effectiveTheme.primaryForeground)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
                     .background(effectiveTheme.glassDiscFill, in: Circle())
             }
             .buttonStyle(.plain)
@@ -387,6 +458,7 @@ struct ExpandedLyricsView: View {
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(effectiveTheme.accentForeground)
+                .lineLimit(1)
                 .buttonStyle(.plain)
             }
 
@@ -395,10 +467,11 @@ struct ExpandedLyricsView: View {
             }
             .font(.caption.weight(.bold))
             .foregroundStyle(effectiveTheme.primaryForeground)
-            .padding(.leading, 4)
+            .lineLimit(1)
+            .padding(.leading, 2)
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(glassSurfaceBackground(cornerRadius: 18))
         .overlay(
@@ -496,7 +569,8 @@ struct ExpandedLyricsView: View {
             at: liveTime,
             userOffsetSeconds: userOffset
         )
-        let hasDuet = document.lines.contains(where: \.isOppositeAligned)
+        let interludeKey: Int = interlude.map { $0.anchorAfterLineIndex ?? -1 } ?? -2
+        let hasDuet = cachedHasDuet
         let focalAnchor = UnitPoint(x: 0.5, y: 0.38)
 
         return ScrollViewReader { proxy in
@@ -526,7 +600,7 @@ struct ExpandedLyricsView: View {
                                 line: line,
                                 index: index,
                                 focalIndex: focalIdx,
-                                isActive: activeIndices.contains(index),
+                                isActive: interlude == nil && activeIndices.contains(index),
                                 effectiveTime: effectiveTime,
                                 hasDuet: hasDuet
                             )
@@ -556,6 +630,10 @@ struct ExpandedLyricsView: View {
                         .accessibilityIdentifier("lyrics_source_footer")
                 }
                 .padding(.horizontal, isLandscape ? 20 : 24)
+                .animation(
+                    effectiveReduceAnimation ? nil : .easeInOut(duration: 0.28),
+                    value: interludeKey
+                )
             }
             .mask(
                 LinearGradient(
@@ -575,54 +653,80 @@ struct ExpandedLyricsView: View {
                         guard document.syncMode.isSynced else { return }
                         if !isManualScrolling {
                             isManualScrolling = true
+                            waveReleaseTask?.cancel()
                             waveImpulse = 0
                         }
-                        manualScrollResetTask?.cancel()
+                        // Also arm the inactivity timer here so iOS 17 UIScrollView gesture
+                        // cancellation mid-drag never strands the user in manual-scroll mode.
+                        scheduleManualScrollAutoResume()
                     }
                     .onEnded { _ in
                         guard document.syncMode.isSynced else { return }
-                        manualScrollResetTask?.cancel()
-                        manualScrollResetTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 5_000_000_000)
-                            if !Task.isCancelled {
-                                isManualScrolling = false
-                            }
-                        }
+                        scheduleManualScrollAutoResume()
                     }
             )
             .onAppear {
                 lastFocalIndex = focalIdx
                 if let focalIdx, document.lines.indices.contains(focalIdx) {
                     proxy.scrollTo(document.lines[focalIdx].id, anchor: focalAnchor)
+                } else if interlude?.anchorAfterLineIndex == nil {
+                    proxy.scrollTo("lyrics_intro_interlude", anchor: .top)
                 }
             }
             .onChange(of: focalIdx) { _, newIdx in
                 let previous = lastFocalIndex
                 lastFocalIndex = newIdx
-                guard !isManualScrolling, let newIdx, document.lines.indices.contains(newIdx) else { return }
+                guard !isManualScrolling else { return }
 
-                let targetId = document.lines[newIdx].id
-                if effectiveReduceAnimation {
-                    proxy.scrollTo(targetId, anchor: focalAnchor)
-                } else {
-                    triggerWaveCascadeIfAdvancing(from: previous, to: newIdx)
-                    withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
+                if let newIdx, document.lines.indices.contains(newIdx) {
+                    let targetId = document.lines[newIdx].id
+                    if effectiveReduceAnimation {
                         proxy.scrollTo(targetId, anchor: focalAnchor)
+                    } else {
+                        triggerWaveCascadeIfAdvancing(from: previous, to: newIdx)
+                        withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
+                            proxy.scrollTo(targetId, anchor: focalAnchor)
+                        }
+                    }
+                } else if previous != nil {
+                    // Returned to intro (e.g. seek to 0 or Repeat-One restart)
+                    let scrollToIntro = {
+                        if interlude?.anchorAfterLineIndex == nil {
+                            proxy.scrollTo("lyrics_intro_interlude", anchor: .top)
+                        } else if let firstId = document.lines.first?.id {
+                            proxy.scrollTo(firstId, anchor: focalAnchor)
+                        }
+                    }
+                    if effectiveReduceAnimation {
+                        scrollToIntro()
+                    } else {
+                        withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
+                            scrollToIntro()
+                        }
                     }
                 }
             }
             .onChange(of: isManualScrolling) { _, manual in
-                guard !manual, let focalIdx, document.lines.indices.contains(focalIdx) else { return }
-                let targetId = document.lines[focalIdx].id
+                guard !manual else { return }
+                let scrollToTarget = {
+                    if let focalIdx, document.lines.indices.contains(focalIdx) {
+                        proxy.scrollTo(document.lines[focalIdx].id, anchor: focalAnchor)
+                    } else if interlude?.anchorAfterLineIndex == nil {
+                        proxy.scrollTo("lyrics_intro_interlude", anchor: .top)
+                    } else if let firstId = document.lines.first?.id {
+                        proxy.scrollTo(firstId, anchor: focalAnchor)
+                    }
+                }
                 if effectiveReduceAnimation {
-                    proxy.scrollTo(targetId, anchor: focalAnchor)
+                    scrollToTarget()
                 } else {
                     withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
-                        proxy.scrollTo(targetId, anchor: focalAnchor)
+                        scrollToTarget()
                     }
                 }
             }
         }
+        .id(track.id)
     }
 
     private func triggerWaveCascadeIfAdvancing(from previous: Int?, to next: Int) {
@@ -636,14 +740,17 @@ struct ExpandedLyricsView: View {
             return
         }
 
-        // Prime lower lines with a brief downward lag without animation, then release to 0 so
-        // each line catches up along its per-line cascade delay like a soft elastic wave.
+        // Prime lower lines with a brief downward lag without animation, then release after
+        // one display frame (~16 ms) so SwiftUI does not coalesce 0 -> 1 -> 0 into a no-op.
+        waveReleaseTask?.cancel()
         var instant = Transaction()
         instant.disablesAnimations = true
         withTransaction(instant) {
             waveImpulse = 1.0
         }
-        DispatchQueue.main.async {
+        waveReleaseTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled else { return }
             waveImpulse = 0.0
         }
     }
@@ -693,7 +800,7 @@ struct ExpandedLyricsView: View {
             return isActive ? (isTrailing ? -4 : 4) : 0
         }()
 
-        let romanized = lyricsService.romanizationEnabled ? LyricsRomanizer.romanizeIfNonLatin(line.text) : nil
+        let romanized = lyricsService.romanizationEnabled ? cachedRomanizedByLineId[line.id] : nil
         let stackAlignment: HorizontalAlignment = isTrailing ? .trailing : .leading
         let frameAlignment: Alignment = isTrailing ? .trailing : .leading
         let scaleAnchor: UnitPoint = isTrailing ? .trailing : .leading
@@ -703,6 +810,7 @@ struct ExpandedLyricsView: View {
             if document.syncMode == .wordSynced && line.hasWordTimings {
                 KaraokeLineTextView(
                     line: line,
+                    precomputedClusters: cachedClustersByLineId[line.id],
                     isActiveLine: isActive,
                     effectiveTime: effectiveTime,
                     fontSize: fontSize,
@@ -710,6 +818,7 @@ struct ExpandedLyricsView: View {
                     glowTint: effectiveTheme.isLightMode ? effectiveTheme.accentForeground : .white,
                     reduceAnimation: effectiveReduceAnimation
                 )
+                .transaction { $0.animation = nil }
             } else {
                 Text(line.text)
                     .font(.system(size: fontSize, weight: line.isBackground ? .bold : .heavy))
@@ -783,14 +892,17 @@ struct ExpandedLyricsView: View {
     }
 
     private func portraitGlassDock(displayedTime: Double) -> some View {
-        VStack(spacing: 10) {
+        let sliderMax = sliderUpperBound(for: displayedTime)
+        let displayedDuration = knownDuration > 0 ? knownDuration : sliderMax
+
+        return VStack(spacing: 10) {
             VStack(spacing: 4) {
                 ReChordThinSlider(
                     value: Binding(
                         get: { displayedTime },
                         set: { scrubValue = $0 }
                     ),
-                    in: 0...effectiveDuration,
+                    in: 0...sliderMax,
                     idleHeight: 5,
                     activeHeight: 9,
                     tint: effectiveTheme.primaryForeground,
@@ -798,6 +910,8 @@ struct ExpandedLyricsView: View {
                     onEditingChanged: { editing in
                         isScrubbing = editing
                         if !editing {
+                            manualScrollResetTask?.cancel()
+                            isManualScrolling = false
                             jumpPlayhead(to: scrubValue)
                         } else {
                             scrubValue = displayedTime
@@ -814,7 +928,7 @@ struct ExpandedLyricsView: View {
                             value: Int(displayedTime)
                         )
                     Spacer()
-                    Text(TimeFormatting.mmss(effectiveDuration))
+                    Text(TimeFormatting.mmss(displayedDuration))
                 }
                 .font(.caption2.monospacedDigit().weight(.medium))
                 .foregroundStyle(effectiveTheme.secondaryForeground)
@@ -875,7 +989,10 @@ struct ExpandedLyricsView: View {
     }
 
     private func compactLandscapeDock(displayedTime: Double) -> some View {
-        HStack(spacing: 10) {
+        let sliderMax = sliderUpperBound(for: displayedTime)
+        let displayedDuration = knownDuration > 0 ? knownDuration : sliderMax
+
+        return HStack(spacing: 10) {
             Button(action: onPrevious) {
                 Image(systemName: "backward.fill")
                     .font(.system(size: 14, weight: .bold))
@@ -911,7 +1028,7 @@ struct ExpandedLyricsView: View {
                     get: { displayedTime },
                     set: { scrubValue = $0 }
                 ),
-                in: 0...effectiveDuration,
+                in: 0...sliderMax,
                 idleHeight: 4,
                 activeHeight: 8,
                 tint: effectiveTheme.primaryForeground,
@@ -919,6 +1036,8 @@ struct ExpandedLyricsView: View {
                 onEditingChanged: { editing in
                     isScrubbing = editing
                     if !editing {
+                        manualScrollResetTask?.cancel()
+                        isManualScrolling = false
                         jumpPlayhead(to: scrubValue)
                     } else {
                         scrubValue = displayedTime
@@ -927,7 +1046,7 @@ struct ExpandedLyricsView: View {
             )
             .accessibilityIdentifier("lyrics_scrubber")
 
-            Text(TimeFormatting.mmss(effectiveDuration))
+            Text(TimeFormatting.mmss(displayedDuration))
                 .font(.caption2.monospacedDigit().weight(.medium))
                 .foregroundStyle(effectiveTheme.secondaryForeground)
                 .frame(minWidth: 34, alignment: .leading)
@@ -978,13 +1097,12 @@ struct ExpandedLyricsView: View {
     @ViewBuilder
     private func glassSurfaceBackground(cornerRadius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if effectiveTheme.isLightMode {
+        if reduceBlur {
+            shape.fill(effectiveTheme.isLightMode ? Color.white.opacity(0.92) : Color.black.opacity(0.76))
+        } else if effectiveTheme.isLightMode {
             shape
                 .fill(.regularMaterial)
                 .overlay(shape.fill(effectiveTheme.glassDiscFill.opacity(0.45)))
-        } else if reduceBlur {
-            shape
-                .fill(Color.black.opacity(0.72))
         } else {
             shape
                 .fill(.ultraThinMaterial)
