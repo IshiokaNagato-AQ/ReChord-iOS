@@ -138,7 +138,7 @@ struct MiniPlayerBar: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .rechordGlassCapsule()
+            .rechordGlassCapsule(style: .regular, interactive: true)
             .shadow(color: .black.opacity(palette.isDark ? 0.48 : 0.14), radius: 14, y: 6)
             .frame(maxWidth: 440)
             .scaleEffect(isPressed && !reduceAnimation ? 1.04 : 1.0)
@@ -395,16 +395,16 @@ struct NowPlayingView: View {
             ZStack(alignment: .top) {
                 portraitArtwork(track: track, width: size.width, height: heroHeight)
 
-                // Top luminance scrim for grabber & origin caption readability
+                // Subtle top luminance scrim (kept light so full-bleed artwork stays crisp)
                 LinearGradient(
                     colors: [
-                        (style.isLightMode ? Color.white : Color.black).opacity(0.42),
+                        (style.isLightMode ? Color.white : Color.black).opacity(0.18),
                         .clear
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 92)
+                .frame(height: 84)
                 .allowsHitTesting(false)
 
                 topOriginHeader(track: track)
@@ -758,8 +758,11 @@ struct NowPlayingView: View {
 
                 Text(NowPlayingOriginCaption.resolve(activeSourceName: preferences.activeSourceName, track: track))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(style.primaryForeground.opacity(0.84))
+                    .foregroundStyle(style.primaryForeground.opacity(0.92))
                     .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .rechordGlassCapsule(style: .clear, interactive: true)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 4)
@@ -852,14 +855,20 @@ struct NowPlayingView: View {
                 UISelectionFeedbackGenerator().selectionChanged()
                 playback.toggleShuffle()
             } label: {
-                Image(systemName: "shuffle")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(playback.queue.isShuffled ? style.accentForeground : style.secondaryForeground.opacity(0.82))
-                    .frame(width: 38, height: 38)
-                    .background(
-                        playback.queue.isShuffled ? style.glassDiscFill : Color.clear,
-                        in: Circle()
-                    )
+                Group {
+                    if playback.queue.isShuffled {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(style.accentForeground)
+                            .frame(width: 38, height: 38)
+                            .rechordGlassCircle(style: .clear, interactive: true)
+                    } else {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(style.secondaryForeground.opacity(0.82))
+                            .frame(width: 38, height: 38)
+                    }
+                }
             }
             .buttonStyle(.plain)
             .accessibilityLabel(playback.queue.isShuffled ? "Shuffle On" : "Shuffle Off")
@@ -887,22 +896,28 @@ struct NowPlayingView: View {
                 UISelectionFeedbackGenerator().selectionChanged()
                 playback.cycleRepeatMode()
             } label: {
-                Image(systemName: playback.queue.repeatMode.systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(playback.queue.repeatMode != .off ? style.accentForeground : style.secondaryForeground.opacity(0.82))
-                    .frame(width: 38, height: 38)
-                    .background(
-                        playback.queue.repeatMode != .off ? style.glassDiscFill : Color.clear,
-                        in: Circle()
-                    )
-                    .overlay(alignment: .bottom) {
-                        if playback.queue.repeatMode != .off {
-                            Circle()
-                                .fill(style.accentForeground)
-                                .frame(width: 4, height: 4)
-                                .offset(y: -4)
-                        }
+                Group {
+                    if playback.queue.repeatMode != .off {
+                        Image(systemName: playback.queue.repeatMode.systemImage)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(style.accentForeground)
+                            .frame(width: 38, height: 38)
+                            .rechordGlassCircle(style: .clear, interactive: true)
+                    } else {
+                        Image(systemName: playback.queue.repeatMode.systemImage)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(style.secondaryForeground.opacity(0.82))
+                            .frame(width: 38, height: 38)
                     }
+                }
+                .overlay(alignment: .bottom) {
+                    if playback.queue.repeatMode != .off {
+                        Circle()
+                            .fill(style.accentForeground)
+                            .frame(width: 4, height: 4)
+                            .offset(y: -4)
+                    }
+                }
             }
             .buttonStyle(.plain)
             .accessibilityLabel(repeatButtonAccessibilityLabel)

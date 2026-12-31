@@ -390,7 +390,6 @@ struct AudioSourceSpecPill: View {
         )
         let isProminent = model.tier == .hiResLossless || model.tier == .lossless
         let fillOpacity: Double = isProminent ? (isLightMode ? 0.13 : 0.16) : (isLightMode ? 0.08 : 0.10)
-        let strokeOpacity: Double = isProminent ? 0.40 : 0.18
 
         Button(action: onTap) {
             HStack(spacing: 5) {
@@ -423,13 +422,10 @@ struct AudioSourceSpecPill: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(
-                (isProminent ? accent : secondaryForeground).opacity(fillOpacity),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder((isProminent ? accent : secondaryForeground).opacity(strokeOpacity), lineWidth: 0.6)
+            .rechordGlassCapsule(
+                style: .clear,
+                interactive: true,
+                tint: (isProminent ? accent : secondaryForeground).opacity(fillOpacity)
             )
             .contentShape(Capsule())
         }
@@ -476,13 +472,10 @@ struct AudioOutputRoutePill: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(
-                secondaryForeground.opacity(isLightMode ? 0.10 : 0.12),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(secondaryForeground.opacity(0.18), lineWidth: 0.5)
+            .rechordGlassCapsule(
+                style: .clear,
+                interactive: true,
+                tint: secondaryForeground.opacity(isLightMode ? 0.10 : 0.12)
             )
             .contentShape(Capsule())
         }

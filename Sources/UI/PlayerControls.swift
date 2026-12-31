@@ -421,74 +421,85 @@ struct GlassDiscPair: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            if let track, track.isOnline, let videoId = track.youtubeVideoId, !videoId.isEmpty {
-                TrackDownloadStatusButton(
-                    track: track,
-                    foregroundColor: style.primaryForeground,
-                    discFill: style.glassDiscFill,
-                    discStroke: style.glassDiscStroke,
-                    size: 36,
-                    iconSize: 15
-                )
-            }
-
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                onToggleLike()
-            } label: {
-                Image(systemName: isLiked ? "star.fill" : "star")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(isLiked ? (style.isLightMode ? .white : .black) : style.primaryForeground)
-                    .frame(width: 36, height: 36)
-                    .background(isLiked ? style.accentForeground : style.glassDiscFill, in: Circle())
-                    .overlay(Circle().strokeBorder(style.glassDiscStroke, lineWidth: 0.6))
-                    .scaleEffect(isLiked && !reduceAnimation ? 1.06 : 1.0)
-                    .animation(reduceAnimation ? nil : .spring(response: 0.28, dampingFraction: 0.62), value: isLiked)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isLiked ? "Remove from Favorites" : "Favorite")
-            .accessibilityIdentifier("now_playing_like_button")
-
-            Menu {
-                Button {
-                    onOpenAudioPipeline()
-                } label: {
-                    Label("Audio Pipeline", systemImage: "waveform.path.ecg")
-                }
-
-                Button {
-                    onToggleArtworkStyle()
-                } label: {
-                    Label(
-                        isFramedArtwork ? "Full-Bleed Artwork" : "Framed Artwork",
-                        systemImage: isFramedArtwork ? "rectangle.inset.filled" : "photo.artframe"
+        ReChordGlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                if let track, track.isOnline, let videoId = track.youtubeVideoId, !videoId.isEmpty {
+                    TrackDownloadStatusButton(
+                        track: track,
+                        foregroundColor: style.primaryForeground,
+                        discFill: style.glassDiscFill,
+                        discStroke: style.glassDiscStroke,
+                        size: 36,
+                        iconSize: 15
                     )
                 }
 
-                Divider()
-
                 Button {
-                    onOpenLyrics()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onToggleLike()
                 } label: {
-                    Label("Expanded Lyrics", systemImage: "quote.bubble")
+                    Group {
+                        if isLiked {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(style.isLightMode ? .white : .black)
+                                .frame(width: 36, height: 36)
+                                .background(style.accentForeground, in: Circle())
+                                .overlay(Circle().strokeBorder(style.glassDiscStroke, lineWidth: 0.6))
+                        } else {
+                            Image(systemName: "star")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(style.primaryForeground)
+                                .frame(width: 36, height: 36)
+                                .rechordGlassCircle(style: .clear, interactive: true)
+                        }
+                    }
+                    .scaleEffect(isLiked && !reduceAnimation ? 1.06 : 1.0)
+                    .animation(reduceAnimation ? nil : .spring(response: 0.28, dampingFraction: 0.62), value: isLiked)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isLiked ? "Remove from Favorites" : "Favorite")
+                .accessibilityIdentifier("now_playing_like_button")
 
-                Button {
-                    onOpenQueue()
+                Menu {
+                    Button {
+                        onOpenAudioPipeline()
+                    } label: {
+                        Label("Audio Pipeline", systemImage: "waveform.path.ecg")
+                    }
+
+                    Button {
+                        onToggleArtworkStyle()
+                    } label: {
+                        Label(
+                            isFramedArtwork ? "Full-Bleed Artwork" : "Framed Artwork",
+                            systemImage: isFramedArtwork ? "rectangle.inset.filled" : "photo.artframe"
+                        )
+                    }
+
+                    Divider()
+
+                    Button {
+                        onOpenLyrics()
+                    } label: {
+                        Label("Expanded Lyrics", systemImage: "quote.bubble")
+                    }
+
+                    Button {
+                        onOpenQueue()
+                    } label: {
+                        Label("View Queue", systemImage: "list.bullet")
+                    }
                 } label: {
-                    Label("View Queue", systemImage: "list.bullet")
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(style.primaryForeground)
+                        .frame(width: 36, height: 36)
+                        .rechordGlassCircle(style: .clear, interactive: true)
                 }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(style.primaryForeground)
-                    .frame(width: 36, height: 36)
-                    .background(style.glassDiscFill, in: Circle())
-                    .overlay(Circle().strokeBorder(style.glassDiscStroke, lineWidth: 0.6))
+                .accessibilityLabel("More Track Options")
+                .accessibilityIdentifier("now_playing_more_button")
             }
-            .accessibilityLabel("More Track Options")
-            .accessibilityIdentifier("now_playing_more_button")
         }
     }
 }
@@ -538,7 +549,7 @@ struct SyncedLyricStripView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(style.glassDiscFill.opacity(0.65), in: Capsule())
+            .rechordGlassCapsule(style: .clear, interactive: true)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

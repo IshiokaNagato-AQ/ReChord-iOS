@@ -548,7 +548,7 @@ struct ReChordLogoMark: View {
     }
 }
 
-/// Circular translucent glass button used in top bars and detached Search.
+/// Circular translucent Liquid Glass button used in top bars and detached Search.
 struct ReChordGlassCircleButton: View {
     let systemImage: String
     let label: String
@@ -558,30 +558,29 @@ struct ReChordGlassCircleButton: View {
     let action: () -> Void
 
     @Environment(\.rechordPalette) private var palette
-    @Environment(\.rechordReduceBlur) private var reduceBlur
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(isActive ? palette.onPrimary : palette.glassContent)
-                .frame(width: size, height: size)
-                .background {
-                    if isActive {
-                        Circle().fill(palette.primary)
-                    } else if reduceBlur {
-                        Circle().fill(palette.surface)
-                    } else {
-                        Circle()
-                            .fill(.ultraThinMaterial)
-                            .overlay(Circle().fill(palette.glassTint))
-                    }
+            Group {
+                if isActive {
+                    Image(systemName: systemImage)
+                        .font(.system(size: iconSize, weight: .semibold))
+                        .foregroundStyle(palette.onPrimary)
+                        .frame(width: size, height: size)
+                        .background(Circle().fill(palette.primary))
+                        .overlay(
+                            Circle()
+                                .stroke(palette.glassEdge, lineWidth: 0.8)
+                        )
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.system(size: iconSize, weight: .semibold))
+                        .foregroundStyle(palette.glassContent)
+                        .frame(width: size, height: size)
+                        .rechordGlassCircle(style: .regular, interactive: true)
                 }
-                .overlay(
-                    Circle()
-                        .stroke(palette.glassEdge, lineWidth: 0.8)
-                )
-                .shadow(color: .black.opacity(palette.isDark ? 0.45 : 0.14), radius: 10, y: 4)
+            }
+            .shadow(color: .black.opacity(palette.isDark ? 0.45 : 0.14), radius: 10, y: 4)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

@@ -61,16 +61,7 @@ public struct TrackDownloadStatusButton: View {
                     showRemoveConfirm = true
                 }
             } label: {
-                ZStack {
-                    if let discFill {
-                        Circle()
-                            .fill(discFill)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(discStroke ?? .clear, lineWidth: 0.6)
-                            )
-                    }
-
+                let core = ZStack {
                     switch status {
                     case .notDownloaded:
                         Image(systemName: "arrow.down.circle")
@@ -109,6 +100,14 @@ public struct TrackDownloadStatusButton: View {
                     }
                 }
                 .frame(width: size, height: size)
+
+                Group {
+                    if discFill != nil {
+                        core.rechordGlassCircle(style: .clear, interactive: true)
+                    } else {
+                        core
+                    }
+                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -207,11 +206,7 @@ struct MultiSelectActionBar: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(palette.glassEdge, lineWidth: 0.7)
-        )
+        .rechordGlass(cornerRadius: 18, style: .regular)
         .padding(.horizontal, 16)
     }
 }

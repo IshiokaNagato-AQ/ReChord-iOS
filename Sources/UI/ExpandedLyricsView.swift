@@ -356,11 +356,7 @@ struct ExpandedLyricsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(glassSurfaceBackground(cornerRadius: 24))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.7)
-        )
+        .rechordGlass(cornerRadius: 24, style: .regular)
         .shadow(color: .black.opacity(effectiveTheme.isLightMode ? 0.08 : 0.24), radius: 12, y: 4)
     }
 
@@ -487,11 +483,7 @@ struct ExpandedLyricsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(glassSurfaceBackground(cornerRadius: 18))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.6)
-        )
+        .rechordGlass(cornerRadius: 18, style: .regular)
         .accessibilityIdentifier("lyrics_offset_controls")
     }
 
@@ -506,12 +498,7 @@ struct ExpandedLyricsView: View {
                 .foregroundStyle(effectiveTheme.primaryForeground)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(glassSurfaceBackground(cornerRadius: 22))
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.8)
-                )
+                .rechordGlassCapsule(style: .prominent, interactive: true)
                 .shadow(color: .black.opacity(effectiveTheme.isLightMode ? 0.10 : 0.34), radius: 14, y: 6)
         }
         .buttonStyle(.plain)
@@ -975,7 +962,7 @@ struct ExpandedLyricsView: View {
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(effectiveTheme.accentForeground)
                         .frame(width: 40, height: 40)
-                        .background(effectiveTheme.glassDiscFill, in: Circle())
+                        .rechordGlassCircle(style: .clear, interactive: true)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Hide Lyrics")
@@ -1006,7 +993,7 @@ struct ExpandedLyricsView: View {
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(effectiveTheme.primaryForeground.opacity(0.88))
                         .frame(width: 40, height: 40)
-                        .background(effectiveTheme.glassDiscFill, in: Circle())
+                        .rechordGlassCircle(style: .clear, interactive: true)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Show Queue")
@@ -1015,11 +1002,7 @@ struct ExpandedLyricsView: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 12)
-        .background(glassSurfaceBackground(cornerRadius: 24))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.7)
-        )
+        .rechordGlass(cornerRadius: 24, style: .regular)
         .shadow(color: .black.opacity(effectiveTheme.isLightMode ? 0.10 : 0.30), radius: 16, y: 6)
     }
 
@@ -1088,11 +1071,7 @@ struct ExpandedLyricsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(glassSurfaceBackground(cornerRadius: 20))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(effectiveTheme.glassDiscStroke, lineWidth: 0.7)
-        )
+        .rechordGlass(cornerRadius: 20, style: .regular)
     }
 
     private func circularPlayPauseButton(diameter: CGFloat, iconSize: CGFloat) -> some View {
@@ -1127,22 +1106,6 @@ struct ExpandedLyricsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isPlaying ? "Pause" : "Play")
-    }
-
-    @ViewBuilder
-    private func glassSurfaceBackground(cornerRadius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if reduceBlur {
-            shape.fill(effectiveTheme.isLightMode ? Color.white.opacity(0.92) : Color.black.opacity(0.76))
-        } else if effectiveTheme.isLightMode {
-            shape
-                .fill(.regularMaterial)
-                .overlay(shape.fill(effectiveTheme.glassDiscFill.opacity(0.45)))
-        } else {
-            shape
-                .fill(.ultraThinMaterial)
-                .overlay(shape.fill(Color.black.opacity(0.28)))
-        }
     }
 }
 

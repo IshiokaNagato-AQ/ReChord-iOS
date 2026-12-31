@@ -91,4 +91,50 @@ final class ReChordThemeTests: XCTestCase {
         XCTAssertLessThanOrEqual(bounds.maxX, rect.maxX + 0.5)
         XCTAssertLessThanOrEqual(bounds.maxY, rect.maxY + 0.5)
     }
+
+    func testLiquidGlassSpecOpticalHierarchyAcrossThemes() {
+        for isDark in [true, false] {
+            let amoledModes = isDark ? [false, true] : [false]
+            for isAmoled in amoledModes {
+                let clearSpec = ReChordLiquidGlassSpec.resolve(style: .clear, isDark: isDark, isAmoled: isAmoled)
+                let regularSpec = ReChordLiquidGlassSpec.resolve(style: .regular, isDark: isDark, isAmoled: isAmoled)
+                let prominentSpec = ReChordLiquidGlassSpec.resolve(style: .prominent, isDark: isDark, isAmoled: isAmoled)
+
+                XCTAssertLessThan(clearSpec.tintOpacity, regularSpec.tintOpacity)
+                XCTAssertLessThan(regularSpec.tintOpacity, prominentSpec.tintOpacity)
+
+                for spec in [clearSpec, regularSpec, prominentSpec] {
+                    XCTAssertGreaterThan(spec.topRimOpacity, spec.midRimOpacity)
+                    XCTAssertGreaterThan(spec.bottomRimOpacity, spec.midRimOpacity)
+                    XCTAssertGreaterThan(spec.causticOpacity, 0)
+                    XCTAssertLessThanOrEqual(spec.topRimOpacity, 1.0)
+                    XCTAssertGreaterThan(spec.rimLineWidth, 0.5)
+                }
+            }
+        }
+
+        let darkRegular = ReChordLiquidGlassSpec.resolve(style: .regular, isDark: true, isAmoled: false)
+        let amoledRegular = ReChordLiquidGlassSpec.resolve(style: .regular, isDark: true, isAmoled: true)
+        XCTAssertGreaterThanOrEqual(amoledRegular.tintOpacity, darkRegular.tintOpacity)
+    }
+
+    func testHeroArtworkResolutionPreservesFullPhotoQuality() throws {
+        let gUrl = try XCTUnwrap(URL(string: "https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"))
+        XCTAssertEqual(
+            ArtworkURLResolver.resolvedURL(from: gUrl, tier: .hero).absoluteString,
+            "https://lh3.googleusercontent.com/abc=s0"
+        )
+
+        let spUrl = try XCTUnwrap(URL(string: "https://i.scdn.co/image/ab67616d000048511234567890abcdef"))
+        XCTAssertEqual(
+            ArtworkURLResolver.resolvedURL(from: spUrl, tier: .hero).absoluteString,
+            "https://i.scdn.co/image/ab67616d0000b2731234567890abcdef"
+        )
+
+        let ytUrl = try XCTUnwrap(URL(string: "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"))
+        XCTAssertEqual(
+            ArtworkURLResolver.resolvedURL(from: ytUrl, tier: .hero).absoluteString,
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+        )
+    }
 }

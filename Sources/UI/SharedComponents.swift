@@ -69,37 +69,279 @@ public struct SquirclePillShape: Shape, Sendable {
     }
 }
 
-// MARK: - Glass Surface Modifier
+// MARK: - Liquid Glass Surface System
+
+/// Visual density tier for ReChord's Liquid Glass chrome surfaces.
+/// Always applied strictly to floating chrome and controls — never to album artwork.
+public enum ReChordLiquidGlassStyle: String, CaseIterable, Equatable, Sendable {
+    /// Standard floating chrome (navigation bar, mini player, glass docks, circle buttons).
+    case regular
+    /// Slightly higher contrast tint for prominent floating banners and active pills.
+    case prominent
+    /// Lightest optical glass for compact overlays over artwork or mesh backdrops.
+    case clear
+}
+
+/// Deterministic optical glass parameters for iOS 17–18 Liquid Glass rendering and unit testing.
+public struct ReChordLiquidGlassSpec: Equatable, Sendable {
+    public let tintOpacity: Double
+    public let topRimOpacity: Double
+    public let midRimOpacity: Double
+    public let bottomRimOpacity: Double
+    public let causticOpacity: Double
+    public let rimLineWidth: CGFloat
+
+    public static func resolve(
+        style: ReChordLiquidGlassStyle,
+        isDark: Bool,
+        isAmoled: Bool
+    ) -> ReChordLiquidGlassSpec {
+        switch (style, isDark) {
+        case (.regular, true):
+            return ReChordLiquidGlassSpec(
+                tintOpacity: isAmoled ? 0.85 : 0.72,
+                topRimOpacity: 0.42,
+                midRimOpacity: 0.12,
+                bottomRimOpacity: 0.24,
+                causticOpacity: 0.16,
+                rimLineWidth: 0.85
+            )
+        case (.regular, false):
+            return ReChordLiquidGlassSpec(
+                tintOpacity: 0.62,
+                topRimOpacity: 0.85,
+                midRimOpacity: 0.28,
+                bottomRimOpacity: 0.50,
+                causticOpacity: 0.34,
+                rimLineWidth: 0.85
+            )
+        case (.prominent, true):
+            return ReChordLiquidGlassSpec(
+                tintOpacity: isAmoled ? 0.92 : 0.82,
+                topRimOpacity: 0.48,
+                midRimOpacity: 0.15,
+                bottomRimOpacity: 0.28,
+                causticOpacity: 0.20,
+                rimLineWidth: 0.95
+            )
+        case (.prominent, false):
+            return ReChordLiquidGlassSpec(
+                tintOpacity: 0.76,
+                topRimOpacity: 0.90,
+                midRimOpacity: 0.34,
+                bottomRimOpacity: 0.55,
+                causticOpacity: 0.40,
+                rimLineWidth: 0.95
+            )
+        case (.clear, true):
+            return ReChordLiquidGlassSpec(
+                tintOpacity: isAmoled ? 0.55 : 0.42,
+                topRimOpacity: 0.36,
+                midRimOpacity: 0.10,
+                bottomRimOpacity: 0.20,
+                causticOpacity: 0.13,
+                rimLineWidth: 0.75
+            )
+        case (.clear, false):
+            return ReChordLiquidGlassSpec(
+                tintOpacity: 0.40,
+                topRimOpacity: 0.78,
+                midRimOpacity: 0.24,
+                bottomRimOpacity: 0.44,
+                causticOpacity: 0.28,
+                rimLineWidth: 0.75
+            )
+        }
+    }
+}
+
+/// Groups adjacent Liquid Glass controls so iOS 26+ renders shared optical refraction and morphing,
+/// while passing through cleanly on iOS 17–18 and when `Reduce Blur` is enabled.
+public struct ReChordGlassEffectContainer<Content: View>: View {
+    let spacing: CGFloat?
+    let content: Content
+
+    @Environment(\.rechordReduceBlur) private var reduceBlur
+
+    public init(spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    @ViewBuilder
+    public var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), !reduceBlur {
+            GlassEffectContainer(spacing: spacing) {
+                content
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
 
 public struct ReChordGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
     let shape: S
+    let style: ReChordLiquidGlassStyle
+    let interactive: Bool
+    let tint: Color?
+
     @Environment(\.rechordPalette) private var palette
     @Environment(\.rechordReduceBlur) private var reduceBlur
 
+    public init(
+        shape: S,
+        style: ReChordLiquidGlassStyle = .regular,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) {
+        self.shape = shape
+        self.style = style
+        self.interactive = interactive
+        self.tint = tint
+    }
+
+    private var isAmoled: Bool {
+        palette.isDark && palette.backgroundHex == 0x000000 && palette.surfaceHex == 0x000000
+    }
+
+    @ViewBuilder
     public func body(content: Content) -> some View {
-        content
-            .background {
-                if reduceBlur {
-                    shape.fill(palette.surface)
-                } else {
+        if reduceBlur {
+            content
+                .background {
+                    shape.fill(tint ?? palette.surface)
+                }
+                .overlay {
                     shape
-                        .fill(.ultraThinMaterial)
-                        .overlay(shape.fill(palette.glassTint))
+                        .strokeBorder(palette.glassEdge, lineWidth: 0.6)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                content
+                    .glassEffect(resolvedNativeGlass, in: shape)
+            } else {
+                opticalLiquidGlass(content: content)
+            }
+            #else
+            opticalLiquidGlass(content: content)
+            #endif
+        }
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private var resolvedNativeGlass: Glass {
+        var glass: Glass = (style == .clear) ? .clear : .regular
+        if let tint {
+            glass = glass.tint(tint)
+        } else if style == .prominent {
+            glass = glass.tint(palette.glassTint)
+        }
+        if interactive {
+            glass = glass.interactive()
+        }
+        return glass
+    }
+    #endif
+
+    private func opticalLiquidGlass(content: Content) -> some View {
+        let spec = ReChordLiquidGlassSpec.resolve(
+            style: style,
+            isDark: palette.isDark,
+            isAmoled: isAmoled
+        )
+        let baseMaterial: Material = palette.isDark ? .ultraThinMaterial : .thinMaterial
+        let tintColor = tint ?? palette.glassTint
+
+        return content
+            .background {
+                ZStack {
+                    shape.fill(baseMaterial)
+                    shape.fill(tintColor.opacity(spec.tintOpacity))
+                    shape.fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(spec.causticOpacity), location: 0.0),
+                                .init(color: Color.white.opacity(spec.causticOpacity * 0.28), location: 0.22),
+                                .init(color: .clear, location: 0.50),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
                 }
             }
-            .overlay(
-                shape.strokeBorder(palette.glassEdge, lineWidth: 0.5)
-            )
+            .overlay {
+                shape
+                    .strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(spec.topRimOpacity), location: 0.0),
+                                .init(color: Color.white.opacity(spec.midRimOpacity), location: 0.48),
+                                .init(color: Color.white.opacity(spec.bottomRimOpacity), location: 1.0),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: spec.rimLineWidth
+                    )
+                    .allowsHitTesting(false)
+            }
     }
 }
 
 public extension View {
-    func rechordGlass(cornerRadius: CGFloat = ReChordRadius.tile) -> some View {
-        modifier(ReChordGlassSurfaceModifier(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)))
+    func rechordGlass(
+        cornerRadius: CGFloat = ReChordRadius.tile,
+        style: ReChordLiquidGlassStyle = .regular,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(
+            ReChordGlassSurfaceModifier(
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                style: style,
+                interactive: interactive,
+                tint: tint
+            )
+        )
     }
 
-    func rechordGlassCapsule() -> some View {
-        modifier(ReChordGlassSurfaceModifier(shape: Capsule()))
+    func rechordGlassCapsule(
+        style: ReChordLiquidGlassStyle = .regular,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(
+            ReChordGlassSurfaceModifier(
+                shape: Capsule(),
+                style: style,
+                interactive: interactive,
+                tint: tint
+            )
+        )
+    }
+
+    func rechordGlassCircle(
+        style: ReChordLiquidGlassStyle = .regular,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        modifier(
+            ReChordGlassSurfaceModifier(
+                shape: Circle(),
+                style: style,
+                interactive: interactive,
+                tint: tint
+            )
+        )
     }
 }
 

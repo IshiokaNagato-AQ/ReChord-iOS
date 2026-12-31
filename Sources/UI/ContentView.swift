@@ -317,80 +317,82 @@ private struct FloatingGlassNavBar: View {
     @Environment(\.rechordReduceAnimation) private var reduceAnimation
 
     var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                ForEach(ReChordTab.pillTabs) { tab in
-                    let isSelected = selectedTab == tab
-                    Button {
-                        if selectedTab == tab {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            onReselectTab(tab)
-                            return
-                        }
-                        UISelectionFeedbackGenerator().selectionChanged()
-                        if reduceAnimation {
-                            selectedTab = tab
-                        } else {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+        ReChordGlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    ForEach(ReChordTab.pillTabs) { tab in
+                        let isSelected = selectedTab == tab
+                        Button {
+                            if selectedTab == tab {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onReselectTab(tab)
+                                return
+                            }
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            if reduceAnimation {
                                 selectedTab = tab
+                            } else {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                                    selectedTab = tab
+                                }
                             }
-                        }
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: tab.systemImage)
-                                .font(.system(size: 19, weight: .semibold))
-                                .scaleEffect(isSelected && !reduceAnimation ? 1.06 : 1.0)
-                                .frame(width: 24, height: 22, alignment: .center)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.system(size: 19, weight: .semibold))
+                                    .scaleEffect(isSelected && !reduceAnimation ? 1.06 : 1.0)
+                                    .frame(width: 24, height: 22, alignment: .center)
 
-                            Text(tab.title)
-                                .rechordTypography(ReChordTypography.tabLabel)
-                                .lineLimit(1)
-                                .frame(height: 13, alignment: .center)
-                        }
-                        .foregroundStyle(isSelected ? palette.glassContent : palette.glassContent.opacity(0.62))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background {
-                            if isSelected {
-                                Capsule()
-                                    .fill(palette.glassIndicator)
-                                    .matchedGeometryEffect(id: "rechordActivePill", in: pillNamespace)
+                                Text(tab.title)
+                                    .rechordTypography(ReChordTypography.tabLabel)
+                                    .lineLimit(1)
+                                    .frame(height: 13, alignment: .center)
                             }
+                            .foregroundStyle(isSelected ? palette.glassContent : palette.glassContent.opacity(0.62))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 54)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(palette.glassIndicator)
+                                        .matchedGeometryEffect(id: "rechordActivePill", in: pillNamespace)
+                                }
+                            }
+                            .contentShape(Capsule())
                         }
-                        .contentShape(Capsule())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(tab.title)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityIdentifier("tab_\(tab.title.lowercased())")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(tab.title)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .accessibilityIdentifier("tab_\(tab.title.lowercased())")
                 }
-            }
-            .padding(4)
-            .rechordGlassCapsule()
-            .shadow(color: .black.opacity(palette.isDark ? 0.50 : 0.14), radius: 16, y: 8)
+                .padding(4)
+                .rechordGlassCapsule(style: .regular, interactive: true)
+                .shadow(color: .black.opacity(palette.isDark ? 0.50 : 0.14), radius: 16, y: 8)
 
-            ReChordGlassCircleButton(
-                systemImage: "magnifyingglass",
-                label: "Search",
-                size: 58,
-                iconSize: 20,
-                isActive: selectedTab == .search
-            ) {
-                if selectedTab == .search {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onReselectTab(.search)
-                    return
-                }
-                UISelectionFeedbackGenerator().selectionChanged()
-                if reduceAnimation {
-                    selectedTab = .search
-                } else {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                ReChordGlassCircleButton(
+                    systemImage: "magnifyingglass",
+                    label: "Search",
+                    size: 58,
+                    iconSize: 20,
+                    isActive: selectedTab == .search
+                ) {
+                    if selectedTab == .search {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onReselectTab(.search)
+                        return
+                    }
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    if reduceAnimation {
                         selectedTab = .search
+                    } else {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                            selectedTab = .search
+                        }
                     }
                 }
+                .accessibilityIdentifier("tab_search")
             }
-            .accessibilityIdentifier("tab_search")
         }
         .frame(maxWidth: 440)
         .padding(.horizontal, ReChordSpacing.navBarGutter)
